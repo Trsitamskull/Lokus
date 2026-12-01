@@ -14,6 +14,13 @@
     BookOpen,
     Lightbulb,
     Gauge,
+    Plus,
+    Pencil,
+    Pause,
+    Play,
+    RotateCcw,
+    ArrowLeftRight,
+    Check,
   } from "@lucide/svelte";
   import { MODELOS_GEMINI, MODELOS_OPENAI } from "../constants.js";
 
@@ -26,12 +33,18 @@
     mostrarGeminiKey = $bindable(false),
     diagnosticoIa = null,
     cargandoDiagnosticoIa = false,
+    ambitoDiagnosticoIa = "*",
     defensorArchivo = "",
     consolidandoIa = false,
     onRefrescarDiagnosticoIa = null,
     onConsolidarMemoriaIa = null,
+    onAgregarHechoIa = null,
     onEliminarHechoIa = null,
     onEliminarItemPlaybookIa = null,
+    onGestionarCriterioIa = null,
+    onEliminarAliasIa = null,
+    onConfigurarCompletitudCampoIa = null,
+    onReiniciarMemoriaAmbito = null,
     onGuardarConfigIa,
     onCerrar,
   } = $props();
@@ -39,6 +52,16 @@
   let tabActiva = $state("conexion");
   let consolidandoAmbito = $state("");
   let eliminandoId = $state("");
+  let nuevoHechoAmbito = $state("*");
+  let nuevoHechoCategoria = $state("observaciones");
+  let nuevoHechoTexto = $state("");
+  let agregandoHecho = $state(false);
+  let editandoCriterioKey = $state("");
+  let textoEdicionCriterio = $state("");
+  let procesandoCriterioKey = $state("");
+  let procesandoCompletitudCampo = $state("");
+  let confirmandoReinicioAmbito = $state(false);
+  let reiniciandoAmbito = $state(false);
   let tabConexionEl = $state(null);
   let tabAprendizajeEl = $state(null);
 
@@ -64,6 +87,7 @@
     realizada: "Realizada (SI/NO)",
     motivo: "Motivo de aplazamiento",
     observaciones: "Observaciones",
+    completitud: "Completitud / Campos obligatorios",
     general: "General",
   };
 
@@ -160,28 +184,34 @@
       (diagnosticoIa?.patrones_abreviacion?.length ?? 0)
   );
 
-  let preferenciasLista = $derived.by(() => {
-    const p = diagnosticoIa?.preferencias_estilo;
-    if (!p) return [];
-    return [
-      {
-        label: "Incluir causas secundarias en observaciones",
-        pct: Math.round((p.incluir_causas_secundarias_prob ?? 0) * 100),
-      },
-      {
-        label: "Mencionar reprogramación en observaciones",
-        pct: Math.round((p.incluir_reprogramacion_prob ?? 0) * 100),
-      },
-      {
-        label: 'Tratar "se fija nueva fecha" como NO realizada',
-        pct: Math.round((p.se_fija_aplazamiento_prob ?? 0) * 100),
-      },
-      {
-        label: "Marcar audiencia instalada y reprogramada como SI",
-        pct: Math.round((p.instalada_reprogramada_si_prob ?? 0) * 100),
-      },
-    ];
+  let ambitoEfectivo = $derived(
+    String(diagnosticoIa?.ambito_activo || ambitoDiagnosticoIa || "*").trim() || "*"
+  );
+
+  let opcionesAmbito = $derived.by(() => {
+    const mapa = new Map();
+    mapa.set("*", "General (todos los defensores)");
+    const defArch = String(defensorArchivo || "").trim();
+    if (defArch) {
+      mapa.set(defArch.toLowerCase(), defArch);
+    }
+    for (const d of diagnosticoIa?.defensores_resumen ?? []) {
+      const clave = String(d?.clave || "").trim();
+      if (clave && clave !== "*") {
+        mapa.set(clave, d.nombre || clave);
+      }
+    }
+    for (const p of diagnosticoIa?.presiones_por_defensor ?? []) {
+      const clave = String(p?.clave || "").trim();
+      if (clave && clave !== "*" && !mapa.has(clave)) {
+        mapa.set(clave, p.nombre || clave);
+      }
+    }
+    return Array.from(mapa.entries()).map(([clave, nombre]) => ({ clave, nombre }));
   });
+
+  let criteriosDinamicos = $derived(diagnosticoIa?.criterios_dinamicos ?? []);
+  let completitudCampos = $derived(diagnosticoIa?.completitud_campos ?? []);
 
   function etiquetaAmbitoMemoria(ambito) {
     const a = String(ambito || "").trim();
@@ -190,6 +220,117 @@
       (d) => d.clave === a || d.nombre === a
     );
     return encontrado?.nombre || a;
+  }
+
+  function etiquetaTipoCriterio(c) {
+    if (c?.tipo_objeto === "heuristica") return "Ajuste automático";
+    if (c?.tipo_objeto === "hecho") {
+      return c?.origen === "usuario_directo" ? "Fijado por ti" : "Criterio aprendido";
+    }
+    if (c?.tipo_objeto === "playbook") return "Guía aprendida";
+    if (c?.tipo_objeto === "regla") {
+      return c?.origen === "base_invariante" ? "Regla inicial" : "Aprendida de tus ediciones";
+    }
+    return "Criterio";
+  }
+
+  function claveCriterio(c) {
+    return `${c?.tipo_objeto || ""}:${c?.id || ""}:${c?.ambito || "*"}`;
+  }
+
+  function destinoMoverAmbito(c) {
+    const act = String(c?.ambito || "*").trim() || "*";
+    if (act !== "*") return "*";
+    if (ambitoEfectivo !== "*") return ambitoEfectivo;
+    const defArch = String(defensorArchivo || "").trim();
+    return defArch || "*";
+  }
+
+  function iniciarEdicionCriterio(c) {
+    editandoCriterioKey = claveCriterio(c);
+    textoEdicionCriterio = String(c?.texto || "");
+  }
+
+  function cancelarEdicionCriterio() {
+    editandoCriterioKey = "";
+    textoEdicionCriterio = "";
+  }
+
+  async function manejarAccionCriterio(c, accion, textoNuevo = null, ambitoNuevo = null) {
+    if (!onGestionarCriterioIa || procesandoCriterioKey) return;
+    const k = claveCriterio(c);
+    procesandoCriterioKey = k;
+    try {
+      const ok = await onGestionarCriterioIa({
+        accion,
+        tipoObjeto: c.tipo_objeto,
+        id: c.id,
+        textoNuevo,
+        ambitoNuevo,
+        ambitoActual: ambitoEfectivo,
+      });
+      if (ok && accion === "editar") {
+        cancelarEdicionCriterio();
+      }
+    } finally {
+      procesandoCriterioKey = "";
+    }
+  }
+
+  async function manejarCambiarAmbito(e) {
+    const nuevo = String(e?.currentTarget?.value || "*").trim() || "*";
+    confirmandoReinicioAmbito = false;
+    cancelarEdicionCriterio();
+    if (nuevo !== "*") {
+      nuevoHechoAmbito = nuevo;
+    } else {
+      nuevoHechoAmbito = "*";
+    }
+    await onRefrescarDiagnosticoIa?.(nuevo);
+  }
+
+  async function manejarReiniciarAmbito() {
+    if (!onReiniciarMemoriaAmbito || reiniciandoAmbito) return;
+    reiniciandoAmbito = true;
+    try {
+      const ok = await onReiniciarMemoriaAmbito(ambitoEfectivo);
+      if (ok) {
+        confirmandoReinicioAmbito = false;
+      }
+    } finally {
+      reiniciandoAmbito = false;
+    }
+  }
+
+  async function manejarConfigCompletitud(campo, modo) {
+    if (!onConfigurarCompletitudCampoIa || procesandoCompletitudCampo) return;
+    procesandoCompletitudCampo = campo;
+    try {
+      await onConfigurarCompletitudCampoIa({
+        ambito: ambitoEfectivo,
+        campo,
+        modo,
+      });
+    } finally {
+      procesandoCompletitudCampo = "";
+    }
+  }
+
+  async function manejarEliminarAlias(a) {
+    if (!onEliminarAliasIa || !a || eliminandoId) return;
+    const key = `alias:${a.campo}:${a.entrada_norm}:${a.canonico}`;
+    eliminandoId = key;
+    try {
+      await onEliminarAliasIa({
+        campo: a.campo,
+        entradaNorm: a.entrada_norm,
+        canonico: a.canonico,
+        defensorAlcance: a.defensor_alcance || "*",
+        ambitoActual: ambitoEfectivo,
+      });
+    } finally {
+      eliminandoId = "";
+    }
   }
 
   let playbookItemsActivos = $derived.by(() =>
@@ -244,6 +385,25 @@
       await onEliminarHechoIa(hechoId);
     } finally {
       eliminandoId = "";
+    }
+  }
+
+  async function manejarAgregarHecho(e) {
+    e?.preventDefault();
+    const texto = nuevoHechoTexto.trim();
+    if (!texto || !onAgregarHechoIa || agregandoHecho) return;
+    agregandoHecho = true;
+    try {
+      const ok = await onAgregarHechoIa({
+        ambito: nuevoHechoAmbito,
+        categoria: nuevoHechoCategoria,
+        contenido: texto,
+      });
+      if (ok !== false) {
+        nuevoHechoTexto = "";
+      }
+    } finally {
+      agregandoHecho = false;
     }
   }
 
@@ -502,15 +662,15 @@
       </section>
 
       <section class="ia-config-section">
-        <h3 class="ia-section-title">Cómo aprende Lokus de tus correcciones</h3>
+        <h3 class="ia-section-title">Cómo aprende Lokus mientras trabajas</h3>
 
         <div class="ia-config-toggles">
           <label class="delete-archive-check">
             <input type="checkbox" bind:checked={settings.consolidacion_ia_activa} />
             <div>
-              <strong>Organizar memoria automáticamente</strong>
+              <strong>Organizar lo aprendido automáticamente</strong>
               <div class="shortcut-hint">
-                Cuando acumulas varias correcciones, Lokus pide a la IA resumir lo aprendido y eliminar reglas repetidas en segundo plano.
+                Cuando acumulas varias correcciones, Lokus resume tus preferencias y elimina criterios repetidos en segundo plano.
               </div>
             </div>
           </label>
@@ -518,9 +678,9 @@
           <label class="delete-archive-check">
             <input type="checkbox" bind:checked={settings.usar_resumen_consolidado} />
             <div>
-              <strong>Usar resúmenes aprendidos al autocompletar</strong>
+              <strong>Recordar tu estilo al llenar audiencias</strong>
               <div class="shortcut-hint">
-                Incluye el resumen del defensor activo y las reglas generales al extraer cada audiencia. Desactívalo si prefieres extraer sin historial previo.
+                Aplica tus criterios y los del defensor activo tanto en Audiencias como en Procesos Masivos. Desactívalo si prefieres empezar sin historial previo.
               </div>
             </div>
           </label>
@@ -533,7 +693,7 @@
           class="inline-action-link"
           onclick={() => (tabActiva = "aprendizaje")}
         >
-          Ver precisión y memoria aprendida
+          Ver lo que ha aprendido Lokus
         </button>
       </div>
     </div>
@@ -544,21 +704,78 @@
       aria-labelledby="ia-tab-aprendizaje"
       class="ia-tab-panel"
     >
-      <div class="ia-learn-header">
+      <section class="ia-scope-card">
+        <div class="ia-learn-header">
+          <div class="ia-scope-heading">
+            <span class="field-label">Memoria de</span>
+            <select
+              class="input ia-scope-select"
+              aria-label="Ámbito de memoria de la IA"
+              value={ambitoEfectivo}
+              onchange={manejarCambiarAmbito}
+              disabled={cargandoDiagnosticoIa || consolidandoIa || reiniciandoAmbito}
+            >
+              {#each opcionesAmbito as op (op.clave)}
+                <option value={op.clave}>{op.nombre}</option>
+              {/each}
+            </select>
+          </div>
+          <div class="ia-scope-toolbar">
+            <button
+              type="button"
+              class="btn btn-subtle ia-diag-refresh-btn"
+              disabled={cargandoDiagnosticoIa || consolidandoIa}
+              onclick={() => onRefrescarDiagnosticoIa?.(ambitoEfectivo)}
+              title="Vuelve a leer las estadísticas guardadas en este equipo. No consume IA ni internet."
+            >
+              <RefreshCw size={12} />
+              <span>{cargandoDiagnosticoIa ? "Cargando..." : "Recargar"}</span>
+            </button>
+            {#if onReiniciarMemoriaAmbito && !confirmandoReinicioAmbito}
+              <button
+                type="button"
+                class="btn btn-subtle ia-reset-scope-btn"
+                disabled={cargandoDiagnosticoIa || consolidandoIa || reiniciandoAmbito}
+                onclick={() => (confirmandoReinicioAmbito = true)}
+                title="Olvida reglas, hábitos y preferencias previas de este ámbito"
+              >
+                <RotateCcw size={12} />
+                <span>Reiniciar ámbito</span>
+              </button>
+            {/if}
+          </div>
+        </div>
         <p class="shortcut-hint">
-          Resumen de lo que la IA ha aprendido con tus audiencias y correcciones.
+          Todo lo que ajustes aquí aplica a <strong>{etiquetaAmbitoMemoria(ambitoEfectivo)}</strong>.
+          Nada es definitivo: puedes editar, pausar o borrar cualquier criterio en cualquier momento.
         </p>
-        <button
-          type="button"
-          class="btn btn-subtle ia-diag-refresh-btn"
-          disabled={cargandoDiagnosticoIa || consolidandoIa}
-          onclick={() => onRefrescarDiagnosticoIa?.()}
-          title="Vuelve a leer las estadísticas guardadas en este equipo. No consume IA ni internet."
-        >
-          <RefreshCw size={12} />
-          <span>{cargandoDiagnosticoIa ? "Cargando..." : "Recargar datos"}</span>
-        </button>
-      </div>
+      </section>
+
+      {#if confirmandoReinicioAmbito}
+        <div class="ia-reset-confirm-bar" role="alert">
+          <span class="ia-reset-confirm-text">
+            ¿Reiniciar memoria de <strong>{etiquetaAmbitoMemoria(ambitoEfectivo)}</strong>? Se limpiarán sus criterios y preferencias acumuladas.
+          </span>
+          <div class="ia-reset-confirm-actions">
+            <button
+              type="button"
+              class="btn btn-subtle"
+              disabled={reiniciandoAmbito}
+              onclick={() => (confirmandoReinicioAmbito = false)}
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger"
+              disabled={reiniciandoAmbito}
+              onclick={manejarReiniciarAmbito}
+            >
+              {reiniciandoAmbito ? "Reiniciando..." : "Confirmar reinicio"}
+            </button>
+          </div>
+        </div>
+      {/if}
 
       {#if !diagnosticoIa}
         <p class="ia-diag-empty">
@@ -610,13 +827,241 @@
           </div>
         {/if}
 
+        {#if onAgregarHechoIa}
+          <section class="ia-guide-card">
+            <h3 class="ia-diag-subtitle ia-subtitle-with-icon">
+              <Lightbulb size={13} />
+              <span>Enséñale una instrucción a la IA</span>
+            </h3>
+            <p class="ia-diag-help-note">
+              Escribe en español normal cómo quieres que Lokus llene o interprete un campo. Aplica desde la siguiente audiencia.
+            </p>
+            <form class="ia-add-fact-form" onsubmit={manejarAgregarHecho}>
+              <div class="ia-add-fact-row">
+                <select
+                  class="input ia-add-fact-select"
+                  aria-label="Alcance del criterio"
+                  bind:value={nuevoHechoAmbito}
+                >
+                  <option value="*">Aplicar a: Todos los defensores</option>
+                  {#if defensorArchivo}
+                    <option value={defensorArchivo}>Solo: {defensorArchivo}</option>
+                  {/if}
+                </select>
+                <select
+                  class="input ia-add-fact-select"
+                  aria-label="Campo del criterio"
+                  bind:value={nuevoHechoCategoria}
+                >
+                  <option value="observaciones">Campo: Observaciones</option>
+                  <option value="juzgado">Campo: Juzgado</option>
+                  <option value="realizada">Campo: Realizada (SI/NO)</option>
+                  <option value="motivo">Campo: Motivo de aplazamiento</option>
+                  <option value="tipo">Campo: Tipo de audiencia</option>
+                  <option value="completitud">Campo: Qué datos exigir en Masivos</option>
+                  <option value="general">Campo: General</option>
+                </select>
+              </div>
+              <div class="ia-add-fact-row">
+                <input
+                  type="text"
+                  class="input ia-add-fact-input"
+                  aria-label="Nuevo criterio permanente para la IA"
+                  placeholder="Ej: No incluir fechas de aplazamiento futuro en observaciones"
+                  bind:value={nuevoHechoTexto}
+                  maxlength="240"
+                />
+                <button
+                  type="submit"
+                  class="btn btn-solid ia-add-fact-btn"
+                  disabled={agregandoHecho || !nuevoHechoTexto.trim()}
+                >
+                  <Plus size={13} />
+                  <span>{agregandoHecho ? "Guardando..." : "Guardar criterio"}</span>
+                </button>
+              </div>
+            </form>
+          </section>
+        {/if}
+
+        <section class="ia-diag-section">
+          <h3 class="ia-diag-subtitle">
+            Reglas y ajustes activos ({criteriosDinamicos.length})
+          </h3>
+          <p class="ia-diag-help-note">
+            Son las preferencias y reglas que Lokus aplica hoy en <strong>{etiquetaAmbitoMemoria(ambitoEfectivo)}</strong>. Puedes editarlas, pausarlas o borrarlas aquí mismo.
+          </p>
+          {#if criteriosDinamicos.length > 0}
+            <ul class="ia-diag-rules-list">
+              {#each criteriosDinamicos as c (claveCriterio(c))}
+                {@const keyCrit = claveCriterio(c)}
+                {@const editandoEste = editandoCriterioKey === keyCrit}
+                {@const destinoMover = destinoMoverAmbito(c)}
+                {@const puedeMoverReal = c.puede_mover && destinoMover !== (c.ambito || "*")}
+                <li class="ia-diag-rule-item {c.activo ? '' : 'is-paused'}">
+                  <div class="ia-diag-rule-head">
+                    <div class="ia-diag-chips">
+                      <span class="ia-diag-pill {c.activo ? 'is-ok' : 'is-warn'}">
+                        {c.activo ? "Activa" : "En pausa"}
+                      </span>
+                      <span class="ia-diag-pill {c.ambito === '*' ? 'is-neutral' : 'is-info'}">
+                        {etiquetaAmbitoMemoria(c.ambito)}
+                      </span>
+                      <span class="ia-diag-pill is-neutral">
+                        {etiquetaTipoCriterio(c)} · {etiquetaCampoDiagnostico(c.categoria)}
+                      </span>
+                    </div>
+                    {#if onGestionarCriterioIa}
+                      <div class="ia-crit-actions">
+                        {#if c.puede_editar && !editandoEste}
+                          <button
+                            type="button"
+                            class="btn btn-subtle ia-crit-btn"
+                            aria-label="Editar criterio"
+                            disabled={Boolean(procesandoCriterioKey)}
+                            onclick={() => iniciarEdicionCriterio(c)}
+                          >
+                            <Pencil size={11} />
+                            <span>Editar</span>
+                          </button>
+                        {/if}
+                        {#if c.puede_invertir}
+                          <button
+                            type="button"
+                            class="btn btn-subtle ia-crit-btn"
+                            aria-label={c.activo ? "Pausar o invertir heurística" : "Reactivar heurística"}
+                            disabled={Boolean(procesandoCriterioKey)}
+                            onclick={() => manejarAccionCriterio(c, "invertir")}
+                          >
+                            {#if c.activo}
+                              <Pause size={11} />
+                              <span>Pausar</span>
+                            {:else}
+                              <Play size={11} />
+                              <span>Activar</span>
+                            {/if}
+                          </button>
+                        {:else if c.puede_pausar}
+                          <button
+                            type="button"
+                            class="btn btn-subtle ia-crit-btn"
+                            aria-label={c.activo ? "Pausar criterio" : "Reactivar criterio"}
+                            disabled={Boolean(procesandoCriterioKey)}
+                            onclick={() => manejarAccionCriterio(c, c.activo ? "pausar" : "reactivar")}
+                          >
+                            {#if c.activo}
+                              <Pause size={11} />
+                              <span>Pausar</span>
+                            {:else}
+                              <Play size={11} />
+                              <span>Activar</span>
+                            {/if}
+                          </button>
+                        {/if}
+                        {#if puedeMoverReal}
+                          <button
+                            type="button"
+                            class="btn btn-subtle ia-crit-btn"
+                            aria-label="Cambiar alcance del criterio"
+                            title={destinoMover === "*" ? "Aplicar a todos los defensores" : `Mover solo a ${etiquetaAmbitoMemoria(destinoMover)}`}
+                            disabled={Boolean(procesandoCriterioKey)}
+                            onclick={() => manejarAccionCriterio(c, "mover_ambito", null, destinoMover)}
+                          >
+                            <ArrowLeftRight size={11} />
+                            <span>{destinoMover === "*" ? "A todos" : "Solo defensor"}</span>
+                          </button>
+                        {/if}
+                        {#if c.puede_olvidar}
+                          <button
+                            type="button"
+                            class="btn btn-subtle ia-crit-btn ia-crit-forget-btn"
+                            aria-label="Olvidar criterio"
+                            disabled={Boolean(procesandoCriterioKey)}
+                            onclick={() => manejarAccionCriterio(c, "olvidar")}
+                          >
+                            <Trash2 size={11} />
+                            <span>Olvidar</span>
+                          </button>
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
+                  {#if editandoEste}
+                    <div class="ia-crit-edit-row">
+                      <input
+                        type="text"
+                        class="input ia-crit-edit-input"
+                        aria-label="Editar texto del criterio"
+                        bind:value={textoEdicionCriterio}
+                        maxlength="240"
+                      />
+                      <button
+                        type="button"
+                        class="btn btn-solid ia-crit-save-btn"
+                        aria-label="Guardar edición de criterio"
+                        disabled={Boolean(procesandoCriterioKey) || textoEdicionCriterio.trim().length < 6}
+                        onclick={() => manejarAccionCriterio(c, "editar", textoEdicionCriterio)}
+                      >
+                        <Check size={12} />
+                        <span>Guardar</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-subtle ia-crit-cancel-btn"
+                        onclick={cancelarEdicionCriterio}
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  {:else}
+                    <p class="ia-diag-rule-text">{c.texto}</p>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {:else}
+            <p class="ia-diag-empty">
+              Todavía no hay reglas ni ajustes guardados para este ámbito.
+            </p>
+          {/if}
+
+          {#if totalAbrevAprendidas > 0}
+            <div class="ia-abrev-block">
+              <span class="field-label">Abreviaciones y siglas que Lokus ya reconoce</span>
+              <div class="ia-diag-chips">
+                {#each diagnosticoIa.alias_validados ?? [] as a}
+                  <span class="ia-diag-pill ia-alias-pill">
+                    <span>{a.entrada_norm} &rarr; {a.canonico}</span>
+                    {#if onEliminarAliasIa}
+                      <button
+                        type="button"
+                        class="ia-pill-remove-btn"
+                        aria-label="Olvidar abreviación {a.entrada_norm}"
+                        title="Olvidar esta abreviación"
+                        onclick={() => manejarEliminarAlias(a)}
+                      >
+                        <X size={10} />
+                      </button>
+                    {/if}
+                  </span>
+                {/each}
+                {#each diagnosticoIa.patrones_abreviacion ?? [] as pat}
+                  <span class="ia-diag-pill is-info">
+                    {pat.patron_entrada} &rarr; {pat.patron_canonico}
+                  </span>
+                {/each}
+              </div>
+            </div>
+          {/if}
+        </section>
+
         <section class="ia-consolidate-card">
           <h3 class="ia-diag-subtitle">
             <Sparkles size={13} />
             <span>Resumir y ordenar memoria</span>
           </h3>
           <p class="shortcut-hint">
-            Usa la IA para compactar tus correcciones acumuladas en un resumen breve, eliminar duplicados y mejorar futuras extracciones.
+            Pide a la IA compactar tus correcciones acumuladas en un resumen breve y eliminar reglas duplicadas.
           </p>
 
           <div class="ia-consolidate-actions">
@@ -672,292 +1117,334 @@
               Requiere una clave API configurada en Conexión y ajustes.
             </p>
           {/if}
-        </section>
 
-        {#if diagnosticoIa.metricas_por_campo?.length > 0}
-          <section class="ia-diag-section">
-            <h3 class="ia-diag-subtitle">Precisión por campo</h3>
-            <p class="ia-diag-help-note">
-              <strong>Acierto reciente</strong> muestra qué tan bien acertó en las últimas audiencias.
-              <strong>Fiabilidad mínima</strong> es una estimación prudente que sube conforme acumula más evaluaciones.
-            </p>
-            <div class="ia-diag-table-wrap">
-              <table class="ia-diag-table">
-                <thead>
-                  <tr>
-                    <th>Campo</th>
-                    <th class="num">Revisadas</th>
-                    <th class="num">Acierto reciente</th>
-                    <th class="num">Fiabilidad mínima</th>
-                    <th>Estado</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {#each diagnosticoIa.metricas_por_campo as m}
-                    {@const estado = obtenerEstadoCampo(m)}
-                    <tr>
-                      <td>{etiquetaCampoDiagnostico(m.campo)}</td>
-                      <td class="num" title="{m.aciertos} aciertos · {m.correcciones} correcciones">
-                        {m.evaluaciones}
-                      </td>
-                      <td class="num {m.evaluaciones === 0 ? 'is-muted' : ''}">
-                        {m.evaluaciones === 0 ? "—" : `${Math.round((m.precision_ewma ?? 0) * 100)}%`}
-                      </td>
-                      <td class="num {m.evaluaciones === 0 ? 'is-muted' : ''}">
-                        {m.evaluaciones === 0 ? "—" : `${Math.round((m.confianza_q10 ?? 0) * 100)}%`}
-                      </td>
-                      <td>
-                        <span class="ia-diag-pill {estado.clase}" title={estado.detalle}>
-                          {estado.texto}
-                        </span>
-                      </td>
-                    </tr>
-                  {/each}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        {/if}
-
-        {#if preferenciasLista.length > 0}
-          <section class="ia-diag-section">
-            <h3 class="ia-diag-subtitle">Criterios aprendidos</h3>
-            <p class="ia-diag-help-note">
-              Tendencia aprendida según tus correcciones previas (0% = evita aplicarlo, 100% = lo aplica siempre).
-            </p>
-            <div class="ia-prefs-list">
-              {#each preferenciasLista as pref}
-                <div class="ia-pref-item">
-                  <div class="ia-pref-head">
-                    <span class="ia-pref-label">{pref.label}</span>
-                    <span class="ia-pref-pct">{pref.pct}%</span>
-                  </div>
-                  <div class="ia-pref-bar" aria-hidden="true">
-                    <div class="ia-pref-fill" style="width: {pref.pct}%"></div>
-                  </div>
-                </div>
-              {/each}
-            </div>
-          </section>
-        {/if}
-
-        <section class="ia-diag-section ia-efficiency-section">
-          <h3 class="ia-diag-subtitle ia-subtitle-with-icon">
-            <Gauge size={13} />
-            <span>Eficiencia de caché y verificación</span>
-          </h3>
-          <div class="ia-diag-metrics-row">
-            <div
-              class="ia-diag-metric-box"
-              title="Tokens reutilizados desde caché: {eficienciaIa.tokensCacheados} de {eficienciaIa.tokensEntrada} tokens de entrada"
-            >
-              <span class="ia-diag-metric-label">Tokens cacheados</span>
-              <span class="ia-diag-metric-value">
-                {eficienciaIa.pctCache !== null ? `${eficienciaIa.pctCache}%` : "Sin datos"}
-              </span>
-            </div>
-            <div
-              class="ia-diag-metric-box"
-              title="Autoverificaciones disparadas en {eficienciaIa.extracciones} extracciones medidas"
-            >
-              <span class="ia-diag-metric-label">Autoverificaciones</span>
-              <span class="ia-diag-metric-value">{eficienciaIa.autoverifDisparadas}</span>
-            </div>
-            <div
-              class="ia-diag-metric-box"
-              title="Veces en que la autoverificación ajustó al menos un campo antes de mostrar el resultado"
-            >
-              <span class="ia-diag-metric-label">Corregidas por revisión</span>
-              <span class="ia-diag-metric-value">{eficienciaIa.autoverifCambios}</span>
-            </div>
-          </div>
-        </section>
-
-        <section class="ia-diag-section ia-playbook-section">
-          <h3 class="ia-diag-subtitle ia-subtitle-with-icon">
-            <BookOpen size={13} />
-            <span>Playbook estructurado ({playbookItemsActivos.length})</span>
-          </h3>
-          {#if playbookPorSeccion.length > 0}
-            <div class="ia-playbook-groups">
-              {#each playbookPorSeccion as grupo}
-                <div class="ia-playbook-group">
-                  <h4 class="ia-playbook-group-title">
-                    {grupo.titulo} ({grupo.items.length})
-                  </h4>
-                  <ul class="ia-diag-rules-list">
-                    {#each grupo.items as it (it.id)}
-                      <li class="ia-diag-rule-item">
-                        <div class="ia-diag-rule-head">
-                          <div class="ia-diag-chips">
-                            <span class="ia-diag-pill {it.ambito === '*' ? 'is-ok' : 'is-info'}">
-                              {etiquetaAmbitoMemoria(it.ambito)}
-                            </span>
-                            <span class="ia-diag-pill is-neutral">
-                              {it.util ?? 0} útil · {it.danino ?? 0} revisar
-                            </span>
-                          </div>
-                          {#if onEliminarItemPlaybookIa}
-                            <button
-                              type="button"
-                              class="mini-icon-btn ia-item-remove-btn"
-                              aria-label="Retirar ítem del Playbook"
-                              title="Retirar este ítem del Playbook"
-                              disabled={eliminandoId === it.id || consolidandoIa}
-                              onclick={() => manejarEliminarItemPlaybook(it.id)}
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          {/if}
-                        </div>
-                        <p class="ia-diag-rule-text">{it.texto}</p>
-                      </li>
-                    {/each}
-                  </ul>
-                </div>
-              {/each}
-            </div>
-          {:else}
-            <p class="ia-diag-empty">
-              Aún no hay ítems en el Playbook estructurado. Al consolidar correcciones se organizan por sección aquí.
-            </p>
-          {/if}
-        </section>
-
-        <section class="ia-diag-section ia-facts-section">
-          <h3 class="ia-diag-subtitle ia-subtitle-with-icon">
-            <Lightbulb size={13} />
-            <span>Hechos aprendidos ({hechosActivos.length})</span>
-          </h3>
-          {#if hechosActivos.length > 0}
-            <ul class="ia-diag-rules-list">
-              {#each hechosActivos as hecho (hecho.id)}
-                <li class="ia-diag-rule-item">
-                  <div class="ia-diag-rule-head">
-                    <div class="ia-diag-chips">
-                      <span class="ia-diag-pill {hecho.ambito === '*' ? 'is-ok' : 'is-info'}">
-                        {etiquetaAmbitoMemoria(hecho.ambito)}
-                      </span>
-                      {#if hecho.categoria}
-                        <span class="ia-diag-pill is-neutral">
-                          {etiquetaCampoDiagnostico(hecho.categoria)}
-                        </span>
-                      {/if}
-                    </div>
-                    {#if onEliminarHechoIa}
-                      <button
-                        type="button"
-                        class="mini-icon-btn ia-item-remove-btn"
-                        aria-label="Olvidar hecho aprendido"
-                        title="Olvidar este hecho"
-                        disabled={eliminandoId === hecho.id || consolidandoIa}
-                        onclick={() => manejarEliminarHecho(hecho.id)}
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    {/if}
-                  </div>
-                  <p class="ia-diag-rule-text">{hecho.contenido}</p>
-                </li>
-              {/each}
-            </ul>
-          {:else}
-            <p class="ia-diag-empty">
-              Aún no hay hechos aprendidos. Responde aclaraciones o consolida la memoria para guardar criterios puntuales.
-            </p>
-          {/if}
-        </section>
-
-        <section class="ia-diag-section">
-          <h3 class="ia-diag-subtitle">Perfiles resumidos</h3>
-          {#if diagnosticoIa.perfiles_sinteticos?.length > 0}
-            <ul class="ia-diag-rules-list">
-              {#each diagnosticoIa.perfiles_sinteticos as p}
-                <li class="ia-diag-rule-item">
-                  <div class="ia-diag-rule-head">
-                    <span class="ia-diag-pill {p.ambito === '*' ? 'is-ok' : 'is-info'}">
-                      {p.ambito === "*" ? "General (todos los defensores)" : (p.nombre_mostrar || p.ambito)}
-                    </span>
-                    <span class="ia-diag-rule-meta">
-                      v{p.version ?? 1}{p.ultima_actualizacion ? ` · ${p.ultima_actualizacion.slice(0, 10)}` : ""}
-                    </span>
-                  </div>
-                  <p class="ia-diag-rule-text">{p.resumen}</p>
-                </li>
-              {/each}
-            </ul>
-          {:else}
-            <p class="ia-diag-empty">
-              Aún no se han generado perfiles resumidos. Usa los botones de consolidación arriba cuando acumules correcciones.
-            </p>
-          {/if}
-        </section>
-
-        {#if diagnosticoIa.reglas_destacadas?.length > 0 || totalAbrevAprendidas > 0}
-          <section class="ia-diag-section">
-            <h3 class="ia-diag-subtitle">
-              Reglas y abreviaciones en memoria ({diagnosticoIa.reglas_destacadas?.length ?? 0})
-            </h3>
-            {#if diagnosticoIa.reglas_destacadas?.length > 0}
+          <div class="ia-resumen-inline">
+            <h4 class="ia-playbook-group-title">Perfiles resumidos</h4>
+            {#if diagnosticoIa.perfiles_sinteticos?.length > 0}
               <ul class="ia-diag-rules-list">
-                {#each diagnosticoIa.reglas_destacadas as r}
-                  {@const estRegla = formatoReglaEstado(r.estado)}
+                {#each diagnosticoIa.perfiles_sinteticos as p}
                   <li class="ia-diag-rule-item">
                     <div class="ia-diag-rule-head">
-                      <span class="ia-diag-pill {estRegla.clase}">
-                        {estRegla.texto}
+                      <span class="ia-diag-pill {p.ambito === '*' ? 'is-ok' : 'is-info'}">
+                        {p.ambito === "*" ? "General (todos los defensores)" : (p.nombre_mostrar || p.ambito)}
                       </span>
                       <span class="ia-diag-rule-meta">
-                        {etiquetaCampoDiagnostico(r.campo_objetivo)}
-                        {#if r.defensor_alcance && r.defensor_alcance !== "*"}
-                          · {r.defensor_alcance}
-                        {/if}
-                        · Fiabilidad {Math.round((r.confianza_q10 ?? 0) * 100)}%
-                        · {r.aciertos_directos} de {r.impresiones} aciertos
+                        v{p.version ?? 1}{p.ultima_actualizacion ? ` · ${p.ultima_actualizacion.slice(0, 10)}` : ""}
                       </span>
                     </div>
-                    <p class="ia-diag-rule-text">{r.regla}</p>
+                    <p class="ia-diag-rule-text">{p.resumen}</p>
                   </li>
                 {/each}
               </ul>
+            {:else}
+              <p class="ia-diag-empty">
+                Aún no hay resúmenes generados. Pulsa uno de los botones de arriba cuando acumules correcciones.
+              </p>
             {/if}
+          </div>
+        </section>
 
-            {#if totalAbrevAprendidas > 0}
-              <div class="ia-diag-chips">
-                {#each diagnosticoIa.alias_validados ?? [] as a}
-                  <span class="ia-diag-pill">
-                    {a.entrada_norm} &rarr; {a.canonico}
-                  </span>
-                {/each}
-                {#each diagnosticoIa.patrones_abreviacion ?? [] as pat}
-                  <span class="ia-diag-pill is-info">
-                    {pat.patron_entrada} &rarr; {pat.patron_canonico}
-                  </span>
-                {/each}
-              </div>
-            {/if}
-          </section>
-        {/if}
+        {#if diagnosticoIa.metricas_por_campo?.length > 0 || diagnosticoIa.metricas_por_modelo?.length > 0}
+          <details class="ia-tech-details ia-perf-details">
+            <summary class="ia-perf-summary">
+              <span>Precisión por campo y modelos usados ({precisionGlobalTexto})</span>
+              <ChevronDown size={13} class="ia-diag-chevron" />
+            </summary>
+            <div class="ia-diag-body ia-adv-stack">
+              {#if diagnosticoIa.metricas_por_campo?.length > 0}
+                <section class="ia-diag-section">
+                  <h3 class="ia-diag-subtitle">Precisión por campo</h3>
+                  <p class="ia-diag-help-note">
+                    <strong>Acierto reciente</strong> muestra qué tan bien acertó en las últimas audiencias.
+                    <strong>Fiabilidad mínima</strong> es una estimación prudente que sube conforme acumula más evaluaciones.
+                  </p>
+                  <div class="ia-diag-table-wrap">
+                    <table class="ia-diag-table">
+                      <thead>
+                        <tr>
+                          <th>Campo</th>
+                          <th class="num">Revisadas</th>
+                          <th class="num">Acierto reciente</th>
+                          <th class="num">Fiabilidad mínima</th>
+                          <th>Estado</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {#each diagnosticoIa.metricas_por_campo as m}
+                          {@const estado = obtenerEstadoCampo(m)}
+                          <tr>
+                            <td>{etiquetaCampoDiagnostico(m.campo)}</td>
+                            <td class="num" title="{m.aciertos} aciertos · {m.correcciones} correcciones">
+                              {m.evaluaciones}
+                            </td>
+                            <td class="num {m.evaluaciones === 0 ? 'is-muted' : ''}">
+                              {m.evaluaciones === 0 ? "—" : `${Math.round((m.precision_ewma ?? 0) * 100)}%`}
+                            </td>
+                            <td class="num {m.evaluaciones === 0 ? 'is-muted' : ''}">
+                              {m.evaluaciones === 0 ? "—" : `${Math.round((m.confianza_q10 ?? 0) * 100)}%`}
+                            </td>
+                            <td>
+                              <span class="ia-diag-pill {estado.clase}" title={estado.detalle}>
+                                {estado.texto}
+                              </span>
+                            </td>
+                          </tr>
+                        {/each}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              {/if}
 
-        {#if diagnosticoIa.metricas_por_modelo?.length > 0}
-          <section class="ia-diag-section">
-            <h3 class="ia-diag-subtitle">Modelos evaluados</h3>
-            <div class="ia-diag-chips">
-              {#each diagnosticoIa.metricas_por_modelo as mod}
-                <span class="ia-diag-pill">
-                  {mod.clave} · {Math.round((mod.precision_media ?? 0) * 100)}% acierto ({mod.aciertos}/{mod.evaluaciones})
-                </span>
-              {/each}
+              {#if diagnosticoIa.metricas_por_modelo?.length > 0}
+                <section class="ia-diag-section">
+                  <h3 class="ia-diag-subtitle">Modelos evaluados</h3>
+                  <div class="ia-diag-chips">
+                    {#each diagnosticoIa.metricas_por_modelo as mod}
+                      <span class="ia-diag-pill">
+                        {mod.clave} · {Math.round((mod.precision_media ?? 0) * 100)}% acierto ({mod.aciertos}/{mod.evaluaciones})
+                      </span>
+                    {/each}
+                  </div>
+                </section>
+              {/if}
             </div>
-          </section>
+          </details>
         {/if}
 
-        <details class="ia-tech-details">
+        <details class="ia-tech-details ia-advanced-details">
           <summary class="ia-tech-summary">
-            <span>Detalles técnicos avanzados</span>
+            <span>Detalles técnicos y memoria interna (avanzado)</span>
             <ChevronDown size={13} class="ia-diag-chevron" />
           </summary>
-          <div class="ia-diag-body">
+          <div class="ia-diag-body ia-adv-stack">
+            <section class="ia-diag-section ia-efficiency-section">
+              <h3 class="ia-diag-subtitle ia-subtitle-with-icon">
+                <Gauge size={13} />
+                <span>Eficiencia de caché y verificación</span>
+              </h3>
+              <div class="ia-diag-metrics-row">
+                <div
+                  class="ia-diag-metric-box"
+                  title="Tokens reutilizados desde caché: {eficienciaIa.tokensCacheados} de {eficienciaIa.tokensEntrada} tokens de entrada"
+                >
+                  <span class="ia-diag-metric-label">Tokens cacheados</span>
+                  <span class="ia-diag-metric-value">
+                    {eficienciaIa.pctCache !== null ? `${eficienciaIa.pctCache}%` : "Sin datos"}
+                  </span>
+                </div>
+                <div
+                  class="ia-diag-metric-box"
+                  title="Autoverificaciones disparadas en {eficienciaIa.extracciones} extracciones medidas"
+                >
+                  <span class="ia-diag-metric-label">Autoverificaciones</span>
+                  <span class="ia-diag-metric-value">{eficienciaIa.autoverifDisparadas}</span>
+                </div>
+                <div
+                  class="ia-diag-metric-box"
+                  title="Veces en que la autoverificación ajustó al menos un campo antes de mostrar el resultado"
+                >
+                  <span class="ia-diag-metric-label">Corregidas por revisión</span>
+                  <span class="ia-diag-metric-value">{eficienciaIa.autoverifCambios}</span>
+                </div>
+              </div>
+            </section>
+
+            <section class="ia-diag-section ia-playbook-section">
+              <h3 class="ia-diag-subtitle ia-subtitle-with-icon">
+                <BookOpen size={13} />
+                <span>Playbook estructurado ({playbookItemsActivos.length})</span>
+              </h3>
+              {#if playbookPorSeccion.length > 0}
+                <div class="ia-playbook-groups">
+                  {#each playbookPorSeccion as grupo}
+                    <div class="ia-playbook-group">
+                      <h4 class="ia-playbook-group-title">
+                        {grupo.titulo} ({grupo.items.length})
+                      </h4>
+                      <ul class="ia-diag-rules-list">
+                        {#each grupo.items as it (it.id)}
+                          <li class="ia-diag-rule-item">
+                            <div class="ia-diag-rule-head">
+                              <div class="ia-diag-chips">
+                                <span class="ia-diag-pill {it.ambito === '*' ? 'is-ok' : 'is-info'}">
+                                  {etiquetaAmbitoMemoria(it.ambito)}
+                                </span>
+                                <span class="ia-diag-pill is-neutral">
+                                  {it.util ?? 0} útil · {it.danino ?? 0} revisar
+                                </span>
+                              </div>
+                              {#if onEliminarItemPlaybookIa}
+                                <button
+                                  type="button"
+                                  class="mini-icon-btn ia-item-remove-btn"
+                                  aria-label="Retirar ítem del Playbook"
+                                  title="Retirar este ítem del Playbook"
+                                  disabled={eliminandoId === it.id || consolidandoIa}
+                                  onclick={() => manejarEliminarItemPlaybook(it.id)}
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              {/if}
+                            </div>
+                            <p class="ia-diag-rule-text">{it.texto}</p>
+                          </li>
+                        {/each}
+                      </ul>
+                    </div>
+                  {/each}
+                </div>
+              {:else}
+                <p class="ia-diag-empty">
+                  Aún no hay ítems en el Playbook estructurado. Al consolidar correcciones se organizan por sección aquí.
+                </p>
+              {/if}
+            </section>
+
+            <section class="ia-diag-section ia-facts-section">
+              <h3 class="ia-diag-subtitle ia-subtitle-with-icon">
+                <Lightbulb size={13} />
+                <span>Hechos aprendidos ({hechosActivos.length})</span>
+              </h3>
+              {#if hechosActivos.length > 0}
+                <ul class="ia-diag-rules-list">
+                  {#each hechosActivos as hecho (hecho.id)}
+                    <li class="ia-diag-rule-item">
+                      <div class="ia-diag-rule-head">
+                        <div class="ia-diag-chips">
+                          <span class="ia-diag-pill {hecho.ambito === '*' ? 'is-ok' : 'is-info'}">
+                            {etiquetaAmbitoMemoria(hecho.ambito)}
+                          </span>
+                          {#if hecho.categoria}
+                            <span class="ia-diag-pill is-neutral">
+                              {etiquetaCampoDiagnostico(hecho.categoria)}
+                            </span>
+                          {/if}
+                          {#if hecho.origen === "usuario_directo"}
+                            <span class="ia-diag-pill is-ok">Fijado por ti</span>
+                          {/if}
+                        </div>
+                        {#if onEliminarHechoIa}
+                          <button
+                            type="button"
+                            class="mini-icon-btn ia-item-remove-btn"
+                            aria-label="Olvidar hecho aprendido"
+                            title="Olvidar este hecho"
+                            disabled={eliminandoId === hecho.id || consolidandoIa}
+                            onclick={() => manejarEliminarHecho(hecho.id)}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        {/if}
+                      </div>
+                      <p class="ia-diag-rule-text">{hecho.contenido}</p>
+                    </li>
+                  {/each}
+                </ul>
+              {:else}
+                <p class="ia-diag-empty">
+                  Aún no hay hechos individuales registrados en memoria.
+                </p>
+              {/if}
+            </section>
+
+            {#if diagnosticoIa.reglas_destacadas?.length > 0}
+              <section class="ia-diag-section">
+                <h3 class="ia-diag-subtitle">
+                  Reglas internas en memoria ({diagnosticoIa.reglas_destacadas?.length ?? 0})
+                </h3>
+                <ul class="ia-diag-rules-list">
+                  {#each diagnosticoIa.reglas_destacadas as r}
+                    {@const estRegla = formatoReglaEstado(r.estado)}
+                    <li class="ia-diag-rule-item">
+                      <div class="ia-diag-rule-head">
+                        <span class="ia-diag-pill {estRegla.clase}">
+                          {estRegla.texto}
+                        </span>
+                        <span class="ia-diag-rule-meta">
+                          {etiquetaCampoDiagnostico(r.campo_objetivo)}
+                          {#if r.defensor_alcance && r.defensor_alcance !== "*"}
+                            · {r.defensor_alcance}
+                          {/if}
+                          · Fiabilidad {Math.round((r.confianza_q10 ?? 0) * 100)}%
+                          · {r.aciertos_directos} de {r.impresiones} aciertos
+                        </span>
+                      </div>
+                      <p class="ia-diag-rule-text">{r.regla}</p>
+                    </li>
+                  {/each}
+                </ul>
+              </section>
+            {/if}
+
+            {#if completitudCampos.length > 0}
+              <section class="ia-masivo-rules-card">
+                <div class="ia-section-head-inline">
+                  <h3 class="ia-diag-subtitle">Anulación manual de campos en Masivos (opcional)</h3>
+                </div>
+                <p class="ia-diag-help-note">
+                  Normalmente no necesitas tocar esto: Lokus aprende automáticamente qué te falta según los casos que pasas con «Enviar así» o descartas con «Falta info».
+                </p>
+                <div class="ia-mode-legend">
+                  <div class="ia-mode-legend-item">
+                    <strong>Automático:</strong> Aprende de tus decisiones reales en lotes y audiencias.
+                  </div>
+                  <div class="ia-mode-legend-item">
+                    <strong>Exigir:</strong> Fuerza a separar en «Falta información» si falta el campo.
+                  </div>
+                  <div class="ia-mode-legend-item">
+                    <strong>Opcional:</strong> Nunca frena el caso aunque venga vacío.
+                  </div>
+                </div>
+                <div class="ia-completeness-list">
+                  {#each completitudCampos as fc (fc.campo)}
+                    <div class="ia-completeness-row">
+                      <div class="ia-completeness-info">
+                        <span class="ia-completeness-name">{etiquetaCampoDiagnostico(fc.campo)}</span>
+                        <span class="ia-completeness-meta">
+                          {#if (fc.muestras ?? 0) > 0}
+                            Presente en el {Math.round((fc.tasa_presencia ?? 0) * 100)}% de tus casos · {fc.muestras} registros
+                          {:else}
+                            Sin historial previo aún
+                          {/if}
+                        </span>
+                      </div>
+                      <div
+                        class="segmented-control segmented-control-3 ia-completeness-seg"
+                        role="group"
+                        aria-label="Modo de completitud para {etiquetaCampoDiagnostico(fc.campo)}"
+                      >
+                        <button
+                          type="button"
+                          class="seg-btn {(fc.modo_usuario || 'auto') === 'auto' ? 'active' : ''}"
+                          disabled={procesandoCompletitudCampo === fc.campo}
+                          onclick={() => manejarConfigCompletitud(fc.campo, "auto")}
+                        >
+                          Automático
+                        </button>
+                        <button
+                          type="button"
+                          class="seg-btn {fc.modo_usuario === 'exigir' ? 'active' : ''}"
+                          disabled={procesandoCompletitudCampo === fc.campo}
+                          onclick={() => manejarConfigCompletitud(fc.campo, "exigir")}
+                        >
+                          Exigir
+                        </button>
+                        <button
+                          type="button"
+                          class="seg-btn {fc.modo_usuario === 'opcional' ? 'active' : ''}"
+                          disabled={procesandoCompletitudCampo === fc.campo}
+                          onclick={() => manejarConfigCompletitud(fc.campo, "opcional")}
+                        >
+                          Opcional
+                        </button>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              </section>
+            {/if}
+
             <div class="ia-diag-metrics-row">
               <div class="ia-diag-metric-box">
                 <span class="ia-diag-metric-label">Ejemplos de acierto</span>

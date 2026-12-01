@@ -643,7 +643,7 @@ fn escribir_defensor_en_hoja(ws: &mut Worksheet, defensor: &str) {
         .set_value_string(valor);
 }
 
-fn crear_copia_plantilla_en(destino: &Path, defensor: Option<&str>) -> Result<(), String> {
+pub(crate) fn crear_copia_plantilla_en(destino: &Path, defensor: Option<&str>) -> Result<(), String> {
     if destino.exists() {
         return Err("Ya existe un archivo con ese nombre.".to_string());
     }
@@ -1463,7 +1463,7 @@ fn guardar_nueva_audiencia_en_con_defensor(
 }
 
 #[cfg(test)]
-fn guardar_nueva_audiencia_en(
+pub(crate) fn guardar_nueva_audiencia_en(
     ruta: &Path,
     datos: &AudienciaInput,
     permitir_duplicado: bool,
@@ -1674,6 +1674,190 @@ pub fn eliminar_registro_audiencia(
     let ruta = ruta_archivo(nombre_archivo)?;
     let (totales, anterior, defensor) =
         eliminar_registro_en_con_anterior(&ruta, fila_excel, radicado_esperado)?;
+    let base = obtener_carpeta_archivos();
+    let _ = actualizar_priors_incremental_con_defensor_en(&base, &defensor, anterior.as_ref(), None);
+    let _ = crate::uso_catalogos::registrar_delta_audiencia_actual(anterior.as_ref(), None);
+    Ok(totales)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct CapacidadPlanilla {
+    pub registros_actuales: usize,
+    pub capacidad_maxima: usize,
+    pub disponibles: usize,
+}
+
+fn norm_huella_campo(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_lowercase()
+}
+
+pub fn calcular_huella_audiencia(datos: &AudienciaInput) -> String {
+    let real = datos.realizada.trim().to_uppercase();
+    let motivo_norm = if real == "NO" {
+        mapear_motivo_a_indice(&datos.motivo)
+            .map(|idx| norm_huella_campo(MOTIVOS_LABELS[idx]))
+            .unwrap_or_else(|| norm_huella_campo(&datos.motivo))
+    } else {
+        String::new()
+    };
+    let payload = [
+        norm_huella_campo(&datos.radicado),
+        norm_huella_campo(&datos.tipo),
+        norm_huella_campo(&datos.fecha),
+        norm_huella_campo(&datos.hora),
+        norm_huella_campo(&datos.juzgado),
+        real.to_lowercase(),
+        motivo_norm,
+        norm_huella_campo(&datos.observaciones),
+    ]
+    .join("\x1f");
+
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0xaf63bd4c8601b7df;
+    for b in payload.as_bytes() {
+        h1 ^= u64::from(*b);
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= u64::from(*b).wrapping_add(0x9e);
+        h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}{:016x}", h1, h2)
+}
+
+pub fn obtener_capacidad_planilla_en(ruta: &Path) -> Result<CapacidadPlanilla, String> {
+    if !ruta.exists() {
+        return Err("La planilla seleccionada no existe.".to_string());
+    }
+    let book = reader::xlsx::read(ruta)
+        .map_err(|e| format!("Error al abrir el archivo Excel: {}", e))?;
+    let ws = book
+        .get_sheet(&0)
+        .ok_or_else(|| "No se pudo acceder a la hoja de trabajo".to_string())?;
+    let capacidad_maxima = (FILA_MAXIMA_DATOS - FILA_INICIO_DATOS + 1) as usize;
+    let mut registros_actuales = 0usize;
+    for row in FILA_INICIO_DATOS..=FILA_MAXIMA_DATOS {
+        if !leer_celda(ws, 2, row).is_empty() {
+            registros_actuales += 1;
+        }
+    }
+    Ok(CapacidadPlanilla {
+        registros_actuales,
+        capacidad_maxima,
+        disponibles: capacidad_maxima.saturating_sub(registros_actuales),
+    })
+}
+
+pub fn obtener_capacidad_planilla(nombre_archivo: &str) -> Result<CapacidadPlanilla, String> {
+    let ruta = ruta_archivo(nombre_archivo)?;
+    obtener_capacidad_planilla_en(&ruta)
+}
+
+fn resolver_fila_por_huella_en(ws: &Worksheet, huella: &str) -> Option<(u32, String)> {
+    let objetivo = huella.trim();
+    if objetivo.is_empty() {
+        return None;
+    }
+    for row in FILA_INICIO_DATOS..=FILA_MAXIMA_DATOS {
+        if let Some(reg) = leer_registro_en_fila_para_priors(ws, row) {
+            if calcular_huella_audiencia(&reg) == objetivo {
+                return Some((row, reg.radicado));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn actualizar_audiencia_por_huella_en_con_anterior(
+    ruta: &Path,
+    huella_actual: &str,
+    datos: &AudienciaInput,
+    permitir_duplicado: bool,
+) -> Result<(TotalesExcel, Option<AudienciaInput>, String, String), String> {
+    if !ruta.exists() {
+        return Err("El archivo seleccionado no existe.".to_string());
+    }
+    let book = reader::xlsx::read(ruta)
+        .map_err(|e| format!("Error al abrir el archivo Excel: {}", e))?;
+    let ws = book
+        .get_sheet(&0)
+        .ok_or_else(|| "No se pudo acceder a la hoja de trabajo".to_string())?;
+    let (fila_excel, radicado_esperado) = resolver_fila_por_huella_en(ws, huella_actual)
+        .ok_or_else(|| {
+            "No se encontró el registro en la planilla (pudo haberse editado o eliminado fuera de este lote)."
+                .to_string()
+        })?;
+    drop(book);
+
+    let (totales, anterior, defensor) = actualizar_audiencia_en_con_anterior(
+        ruta,
+        fila_excel,
+        &radicado_esperado,
+        datos,
+        permitir_duplicado,
+    )?;
+    let nueva_huella = calcular_huella_audiencia(datos);
+    Ok((totales, anterior, defensor, nueva_huella))
+}
+
+pub fn actualizar_audiencia_por_huella(
+    nombre_archivo: &str,
+    huella_actual: &str,
+    datos: &AudienciaInput,
+    permitir_duplicado: bool,
+) -> Result<(TotalesExcel, String), String> {
+    let _ = crate::uso_catalogos::asegurar_uso_inicializado_actual();
+    let ruta = ruta_archivo(nombre_archivo)?;
+    let (totales, anterior, defensor, nueva_huella) =
+        actualizar_audiencia_por_huella_en_con_anterior(
+            &ruta,
+            huella_actual,
+            datos,
+            permitir_duplicado,
+        )?;
+    let base = obtener_carpeta_archivos();
+    let _ = actualizar_priors_incremental_con_defensor_en(
+        &base,
+        &defensor,
+        anterior.as_ref(),
+        Some(datos),
+    );
+    let _ = crate::uso_catalogos::registrar_delta_audiencia_actual(anterior.as_ref(), Some(datos));
+    Ok((totales, nueva_huella))
+}
+
+pub(crate) fn eliminar_registro_por_huella_en_con_anterior(
+    ruta: &Path,
+    huella_actual: &str,
+) -> Result<(TotalesExcel, Option<AudienciaInput>, String), String> {
+    if !ruta.exists() {
+        return Err("El archivo seleccionado no existe.".to_string());
+    }
+    let book = reader::xlsx::read(ruta)
+        .map_err(|e| format!("Error al abrir el archivo Excel: {}", e))?;
+    let ws = book
+        .get_sheet(&0)
+        .ok_or_else(|| "No se pudo acceder a la hoja de trabajo".to_string())?;
+    let (fila_excel, radicado_esperado) = resolver_fila_por_huella_en(ws, huella_actual)
+        .ok_or_else(|| {
+            "No se encontró el registro en la planilla para deshacer el envío."
+                .to_string()
+        })?;
+    drop(book);
+
+    eliminar_registro_en_con_anterior(ruta, fila_excel, &radicado_esperado)
+}
+
+pub fn eliminar_registro_por_huella(
+    nombre_archivo: &str,
+    huella_actual: &str,
+) -> Result<TotalesExcel, String> {
+    let _ = crate::uso_catalogos::asegurar_uso_inicializado_actual();
+    let ruta = ruta_archivo(nombre_archivo)?;
+    let (totales, anterior, defensor) =
+        eliminar_registro_por_huella_en_con_anterior(&ruta, huella_actual)?;
     let base = obtener_carpeta_archivos();
     let _ = actualizar_priors_incremental_con_defensor_en(&base, &defensor, anterior.as_ref(), None);
     let _ = crate::uso_catalogos::registrar_delta_audiencia_actual(anterior.as_ref(), None);
@@ -4026,5 +4210,70 @@ mod tests {
         assert!(top_juzgados_frecuentes_defensor(&priors, "Dra. Ana Pérez", 0).is_empty());
         assert!(top_juzgados_frecuentes_defensor(&priors, "", 20).is_empty());
         assert!(top_juzgados_frecuentes_defensor(&priors, "Desconocido", 20).is_empty());
+    }
+
+    #[test]
+    fn test_huella_y_capacidad_inmune_a_reordenamiento() {
+        let dir = preparar_temp_dir("huella_reorden");
+        let ruta = dir.join("enero_test.xlsx");
+        crear_copia_plantilla_en(&ruta, Some("Dra. Luisa Gómez")).unwrap();
+
+        let aud_objetivo = AudienciaInput {
+            radicado: "200016001075202600020 JUAN LOPEZ".into(),
+            tipo: "Audiencia preparatoria".into(),
+            fecha: "05/01/2026".into(),
+            hora: "14:00".into(),
+            juzgado: "Juzgado 2 Penal del Circuito".into(),
+            realizada: "SI".into(),
+            motivo: String::new(),
+            observaciones: "Celebrada".into(),
+        };
+        guardar_nueva_audiencia_en(&ruta, &aud_objetivo, false).unwrap();
+        let huella_obj = calcular_huella_audiencia(&aud_objetivo);
+
+        let cap1 = obtener_capacidad_planilla_en(&ruta).unwrap();
+        assert_eq!(cap1.capacidad_maxima, 100);
+        assert_eq!(cap1.registros_actuales, 1);
+        assert_eq!(cap1.disponibles, 99);
+
+        // Insertar audiencia más reciente: reordenar_y_recalcular desplazará `aud_objetivo` de la fila 11 a la 12
+        let aud_reciente = AudienciaInput {
+            radicado: "200016001075202600010 MARIA DIAZ".into(),
+            tipo: "Audiencia de acusación".into(),
+            fecha: "20/01/2026".into(),
+            hora: "08:30".into(),
+            juzgado: "Juzgado 1 Penal del Circuito".into(),
+            realizada: "NO".into(),
+            motivo: "Fiscalía".into(),
+            observaciones: "Sin delegado".into(),
+        };
+        guardar_nueva_audiencia_en(&ruta, &aud_reciente, false).unwrap();
+        let (regs_antes, _, _) = leer_archivo_en(&ruta).unwrap();
+        assert_eq!(regs_antes.len(), 2);
+        assert_eq!(regs_antes[1].radicado, aud_objetivo.radicado);
+        assert_eq!(regs_antes[1].fila_excel, 12);
+
+        // Editar usando huella debe modificar fila 12 (aud_objetivo) sin corromper fila 11 (aud_reciente)
+        let mut aud_editada = aud_objetivo.clone();
+        aud_editada.observaciones = "Editada por huella".into();
+        let (_, _, _, nueva_huella) = actualizar_audiencia_por_huella_en_con_anterior(
+            &ruta,
+            &huella_obj,
+            &aud_editada,
+            false,
+        )
+        .unwrap();
+        let (regs_edit, _, _) = leer_archivo_en(&ruta).unwrap();
+        assert_eq!(regs_edit[0].radicado, aud_reciente.radicado);
+        assert_eq!(regs_edit[1].observaciones, "Editada por huella");
+
+        // Deshacer / eliminar por huella
+        let (tot_del, _, _) = eliminar_registro_por_huella_en_con_anterior(&ruta, &nueva_huella).unwrap();
+        assert_eq!(tot_del.num_registros, 1);
+        let cap2 = obtener_capacidad_planilla_en(&ruta).unwrap();
+        assert_eq!(cap2.registros_actuales, 1);
+        assert_eq!(cap2.disponibles, 99);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

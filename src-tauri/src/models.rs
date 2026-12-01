@@ -12,13 +12,14 @@ pub const MOTIVOS_LABELS: [&str; 8] = [
     "Defensor Público",
 ];
 
-pub const TIPOS_AUDIENCIA: [&str; 27] = [
+pub const TIPOS_AUDIENCIA: [&str; 30] = [
     "Alegatos de conclusión",
     "Aplicación principio de oportunidad",
     "Audiencia concentrada",
     "Audiencia de acusación",
     "Audiencia de celebración de preacuerdo",
     "Audiencia de conciliación",
+    "Audiencia de conexidad",
     "Audiencia de continuación de juicio oral",
     "Audiencia de control de legalidad",
     "Audiencia de formulación de acusación",
@@ -26,7 +27,9 @@ pub const TIPOS_AUDIENCIA: [&str; 27] = [
     "Audiencia de imputación",
     "Audiencia de incidente de reparación integral",
     "Audiencia de juicio oral",
+    "Audiencia de juzgamiento",
     "Audiencia de lectura de decisión",
+    "Audiencia de lectura de sentencia",
     "Audiencia de libertad por vencimiento de términos",
     "Audiencia de medidas de aseguramiento",
     "Audiencia de nulidad",
@@ -51,7 +54,7 @@ pub const HORAS_RAPIDAS: [(&str, &str); 6] = [
     ("15:00", "3:00 PM"),
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct AudienciaInput {
     pub radicado: String,
     pub tipo: String,

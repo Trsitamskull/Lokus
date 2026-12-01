@@ -1,6 +1,6 @@
 [package]
 name = "lokus-audiencias"
-version = "5.4.1"
+version = "5.5.0"
 description = "Gestor de Audiencias Judiciales - Sistema Profesional en Rust + Tauri"
 authors = ["Jose David Bustamante Sánchez"]
 edition = "2021"
@@ -34,3 +34,14 @@ dirs = "5"
 thiserror = "2"
 base64 = "0.22"
 flate2 = "1.1"
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
+quick-xml = { version = "0.37", default-features = false }
+pdf-extract = "0.12"
+
+# Reduce drásticamente el tamaño de target/debug (~900 MB por .a en cada build);
+# cambia a debug = true si alguna vez necesitas depurar variables locales en GDB/LLDB.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

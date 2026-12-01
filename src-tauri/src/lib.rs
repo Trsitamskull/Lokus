@@ -4,6 +4,7 @@ pub mod config;
 pub mod estadistica_ia;
 pub mod excel;
 pub mod ingesta;
+pub mod masivo;
 pub mod models;
 pub mod paquete;
 pub mod patrones_abreviacion;
@@ -16,20 +17,23 @@ use ai::{
     extraer_datos_audiencia_ia_con_defensor, AiAudienciaOutput,
 };
 use aprendizaje::{
-    aplicar_analisis_cluster_ia, aplicar_analisis_en, aplicar_consolidacion_ia,
-    combinar_resumen_con_uso, descartar_aclaracion_en, eliminar_hecho_semantico,
-    eliminar_item_playbook, evaluar_y_preparar_consolidacion_ia, exportar_aprendizaje_ia,
+    agregar_hecho_usuario, aplicar_analisis_cluster_ia, aplicar_analisis_en,
+    aplicar_consolidacion_ia, combinar_resumen_con_uso, configurar_completitud_campo_ia,
+    descartar_aclaracion_en, eliminar_alias_ia, eliminar_hecho_semantico, eliminar_item_playbook,
+    evaluar_y_preparar_consolidacion_ia, exportar_aprendizaje_ia, gestionar_criterio_ia,
     guardar_nota_aclaracion_en, intentar_reservar_cluster_induccion,
     intentar_reservar_consolidacion, liberar_cluster_induccion, liberar_consolidacion,
     marcar_dato_externo_en, migrar_defensor_en_memoria, obtener_cluster_listo_para_inducir_ia,
-    obtener_diagnostico_aprendizaje, obtener_resumen_aprendizaje, preparar_lote_consolidacion_en,
-    registrar_resultado_ia_completo, ruta_memoria, DiagnosticoAprendizaje,
+    obtener_diagnostico_aprendizaje, obtener_diagnostico_aprendizaje_ambito,
+    obtener_resumen_aprendizaje, preparar_lote_consolidacion_en, registrar_descarte_falta_info,
+    registrar_resultado_ia_rl, reiniciar_memoria_ambito, ruta_memoria, DiagnosticoAprendizaje,
     PrediccionLocalResumen, ResumenAprendizaje, TelemetriaDisparoConsolidacion,
 };
 use sync_drive::{
     completar_auth_google_drive_android, conectar_google_drive_desde_token,
-    conectar_google_drive_desktop, desconectar_google_drive, guardar_config_drive_sync,
-    obtener_estado_drive_sync, preparar_auth_google_drive_android, sincronizar_google_drive,
+    conectar_google_drive_desktop, debe_sincronizar_al_cerrar, desconectar_google_drive,
+    guardar_config_drive_sync, obtener_estado_drive_sync, preparar_auth_google_drive_android,
+    sincronizar_al_cerrar_si_habilitado, sincronizar_al_salir_o_fondo, sincronizar_google_drive,
     EstadoDriveSync, InicioAuthAndroid, ResultadoDriveSync,
 };
 use config::{
@@ -43,11 +47,13 @@ use excel::{
     eliminar_carpeta_con_opciones, eliminar_estadistica_archivada, eliminar_registro_audiencia,
     guardar_color_carpeta, guardar_nueva_audiencia, guardar_orden_carpetas, invalidar_priors_en,
     leer_archivo_completo, listar_archivos, listar_carpetas, listar_respaldos, mover_archivo,
-    obtener_carpeta_archivos, obtener_colores_carpetas, obtener_estadisticas_globales,
-    obtener_orden_carpetas, renombrar_archivo, renombrar_carpeta, restaurar_respaldo,
-    validar_color_carpeta, RespaldoInfo,
+    obtener_capacidad_planilla, obtener_carpeta_archivos, obtener_colores_carpetas,
+    obtener_estadisticas_globales, obtener_orden_carpetas, renombrar_archivo, renombrar_carpeta,
+    restaurar_respaldo, validar_color_carpeta, CapacidadPlanilla, RespaldoInfo,
 };
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::Emitter;
 use models::{
     es_alcance_general, normalizar_clave_defensor, validar_audiencia, AudienciaInput,
     EstadisticasGlobales, RegistroAudiencia, TotalesExcel,
@@ -396,17 +402,24 @@ async fn cmd_registrar_resultado_ia(
     reglas_inyectadas: Option<Vec<String>>,
     defensor: Option<String>,
     prediccion_local: Option<PrediccionLocalResumen>,
+    raw_llm: Option<AudienciaInput>,
+    heuristicas_aplicadas: Option<Vec<String>>,
+    comentario_usuario: Option<String>,
 ) -> Result<ResumenAprendizaje, String> {
     let reglas_ids = reglas_inyectadas.unwrap_or_default();
+    let heur_ids = heuristicas_aplicadas.unwrap_or_default();
     let def_para_bg = defensor.clone();
     let resumen = ejecutar_en_hilo_io(move || {
-        let (res, _) = registrar_resultado_ia_completo(
+        let (res, _) = registrar_resultado_ia_rl(
             &texto,
             &prediccion,
             &final_usuario,
             &reglas_ids,
             defensor.as_deref(),
             prediccion_local.as_ref(),
+            raw_llm.as_ref(),
+            &heur_ids,
+            comentario_usuario.as_deref(),
         )?;
         Ok(combinar_con_uso_actual(res))
     })
@@ -562,8 +575,10 @@ async fn cmd_resumen_aprendizaje_ia() -> Result<ResumenAprendizaje, String> {
 }
 
 #[tauri::command]
-async fn cmd_diagnostico_aprendizaje_ia() -> Result<DiagnosticoAprendizaje, String> {
-    ejecutar_en_hilo_io(|| Ok(obtener_diagnostico_aprendizaje())).await
+async fn cmd_diagnostico_aprendizaje_ia(
+    ambito: Option<String>,
+) -> Result<DiagnosticoAprendizaje, String> {
+    ejecutar_en_hilo_io(move || Ok(obtener_diagnostico_aprendizaje_ambito(ambito.as_deref()))).await
 }
 
 #[tauri::command]
@@ -614,6 +629,16 @@ async fn cmd_obtener_estadisticas(
 }
 
 #[tauri::command]
+async fn cmd_agregar_hecho_ia(
+    ambito: Option<String>,
+    categoria: String,
+    contenido: String,
+) -> Result<DiagnosticoAprendizaje, String> {
+    ejecutar_en_hilo_io(move || agregar_hecho_usuario(ambito.as_deref(), &categoria, &contenido))
+        .await
+}
+
+#[tauri::command]
 async fn cmd_eliminar_hecho_ia(hecho_id: String) -> Result<DiagnosticoAprendizaje, String> {
     ejecutar_en_hilo_io(move || eliminar_hecho_semantico(&hecho_id)).await
 }
@@ -621,6 +646,86 @@ async fn cmd_eliminar_hecho_ia(hecho_id: String) -> Result<DiagnosticoAprendizaj
 #[tauri::command]
 async fn cmd_eliminar_item_playbook_ia(item_id: String) -> Result<DiagnosticoAprendizaje, String> {
     ejecutar_en_hilo_io(move || eliminar_item_playbook(&item_id)).await
+}
+
+#[tauri::command]
+async fn cmd_gestionar_criterio_ia(
+    accion: String,
+    tipo_objeto: String,
+    id: String,
+    texto_nuevo: Option<String>,
+    ambito_nuevo: Option<String>,
+    ambito_actual: Option<String>,
+) -> Result<DiagnosticoAprendizaje, String> {
+    ejecutar_en_hilo_io(move || {
+        gestionar_criterio_ia(
+            &accion,
+            &tipo_objeto,
+            &id,
+            texto_nuevo.as_deref(),
+            ambito_nuevo.as_deref(),
+            ambito_actual.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn cmd_eliminar_alias_ia(
+    campo: String,
+    entrada_norm: String,
+    canonico: String,
+    defensor_alcance: String,
+    ambito_actual: Option<String>,
+) -> Result<DiagnosticoAprendizaje, String> {
+    ejecutar_en_hilo_io(move || {
+        eliminar_alias_ia(
+            &campo,
+            &entrada_norm,
+            &canonico,
+            &defensor_alcance,
+            ambito_actual.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn cmd_configurar_completitud_campo_ia(
+    ambito: Option<String>,
+    campo: String,
+    modo: String,
+) -> Result<DiagnosticoAprendizaje, String> {
+    ejecutar_en_hilo_io(move || configurar_completitud_campo_ia(ambito.as_deref(), &campo, &modo))
+        .await
+}
+
+#[tauri::command]
+async fn cmd_reiniciar_memoria_ambito(
+    ambito: Option<String>,
+) -> Result<DiagnosticoAprendizaje, String> {
+    ejecutar_en_hilo_io(move || reiniciar_memoria_ambito(ambito.as_deref())).await
+}
+
+#[tauri::command]
+async fn cmd_registrar_descarte_falta_info_ia(
+    texto: String,
+    prediccion: AudienciaInput,
+    defensor: Option<String>,
+    prediccion_local: Option<PrediccionLocalResumen>,
+    comentario_usuario: Option<String>,
+) -> Result<ResumenAprendizaje, String> {
+    ejecutar_en_hilo_io(move || {
+        let res = registrar_descarte_falta_info(
+            &texto,
+            &prediccion,
+            defensor.as_deref(),
+            prediccion_local.as_ref(),
+            comentario_usuario.as_deref(),
+        )?;
+        Ok(combinar_con_uso_actual(res))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -677,13 +782,154 @@ async fn cmd_sincronizar_drive() -> Result<ResultadoDriveSync, String> {
     sincronizar_google_drive().await
 }
 
+#[tauri::command]
+async fn cmd_sincronizar_drive_al_cerrar(forzar: Option<bool>) -> Result<bool, String> {
+    sincronizar_al_salir_o_fondo(forzar.unwrap_or(true)).await
+}
+
+#[tauri::command]
+async fn cmd_obtener_capacidad_planilla(nombre_archivo: String) -> Result<CapacidadPlanilla, String> {
+    ejecutar_en_hilo_io(move || obtener_capacidad_planilla(&nombre_archivo)).await
+}
+
+#[tauri::command]
+async fn cmd_preparar_lote_masivo(
+    archivo_destino: String,
+    texto_directo: Option<String>,
+    archivo_nombre: Option<String>,
+    archivo_b64: Option<String>,
+    archivos: Option<Vec<masivo::ArchivoMasivoInput>>,
+) -> Result<masivo::LoteMasivo, String> {
+    masivo::preparar_lote_masivo(
+        archivo_destino,
+        texto_directo,
+        archivo_nombre,
+        archivo_b64,
+        archivos,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn cmd_procesar_lote_masivo(app: tauri::AppHandle) -> Result<masivo::LoteMasivo, String> {
+    masivo::procesar_lote_masivo(app).await
+}
+
+#[tauri::command]
+async fn cmd_obtener_lote_masivo_activo() -> Result<Option<masivo::LoteMasivo>, String> {
+    ejecutar_en_hilo_io(|| Ok(masivo::obtener_lote_masivo_activo())).await
+}
+
+#[tauri::command]
+async fn cmd_enviar_caso_masivo(
+    caso_id: String,
+    datos_finales: AudienciaInput,
+    comentario_usuario: Option<String>,
+    permitir_duplicado: bool,
+) -> Result<masivo::ResultadoEnvioMasivo, String> {
+    ejecutar_en_hilo_io(move || {
+        masivo::enviar_caso_masivo(&caso_id, datos_finales, comentario_usuario, permitir_duplicado)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn cmd_rechazar_caso_masivo(
+    caso_id: String,
+    comentario_usuario: Option<String>,
+) -> Result<masivo::LoteMasivo, String> {
+    ejecutar_en_hilo_io(move || masivo::rechazar_caso_masivo(&caso_id, comentario_usuario)).await
+}
+
+#[tauri::command]
+async fn cmd_confirmar_duplicado_masivo(
+    caso_id: String,
+    comentario_usuario: Option<String>,
+) -> Result<masivo::LoteMasivo, String> {
+    ejecutar_en_hilo_io(move || {
+        masivo::confirmar_duplicado_caso_masivo(&caso_id, comentario_usuario)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn cmd_reevaluar_pendientes_masivo(
+    app: tauri::AppHandle,
+) -> Result<masivo::LoteMasivo, String> {
+    masivo::reevaluar_pendientes_masivo(app).await
+}
+
+#[tauri::command]
+async fn cmd_editar_recien_enviado_masivo(
+    caso_id: String,
+    datos_finales: AudienciaInput,
+    comentario_usuario: Option<String>,
+    permitir_duplicado: bool,
+) -> Result<masivo::ResultadoEnvioMasivo, String> {
+    ejecutar_en_hilo_io(move || {
+        masivo::editar_recien_enviado_masivo(
+            &caso_id,
+            datos_finales,
+            comentario_usuario,
+            permitir_duplicado,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn cmd_deshacer_envio_masivo(
+    caso_id: String,
+) -> Result<masivo::ResultadoEnvioMasivo, String> {
+    ejecutar_en_hilo_io(move || masivo::deshacer_envio_masivo(&caso_id)).await
+}
+
+#[tauri::command]
+async fn cmd_limpiar_lote_masivo() -> Result<(), String> {
+    ejecutar_en_hilo_io(masivo::limpiar_lote_masivo).await
+}
+
+#[cfg(not(mobile))]
+static CIERRE_SYNC_EN_CURSO: AtomicBool = AtomicBool::new(false);
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .setup(|app| {
-            rutas::inicializar_rutas_tauri(app);
-            Ok(())
-        })
+    let builder = tauri::Builder::default().setup(|app| {
+        rutas::inicializar_rutas_tauri(app);
+        Ok(())
+    });
+
+    #[cfg(not(mobile))]
+    let builder = builder.on_window_event(|window, event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            if !debe_sincronizar_al_cerrar() {
+                return;
+            }
+            if CIERRE_SYNC_EN_CURSO.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            api.prevent_close();
+            let _ = window.emit("drive://sincronizando-cierre", true);
+            let win = window.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = sincronizar_al_cerrar_si_habilitado().await;
+                let _ = win.destroy();
+            });
+        }
+    });
+
+    #[cfg(mobile)]
+    let builder = builder.on_window_event(|_window, event| {
+        if let tauri::WindowEvent::Focused(false) = event {
+            if debe_sincronizar_al_cerrar() {
+                tauri::async_runtime::spawn(async move {
+                    let _ = sincronizar_al_salir_o_fondo(false).await;
+                });
+            }
+        }
+    });
+
+    builder
         .invoke_handler(tauri::generate_handler![
             cmd_listar_archivos,
             cmd_listar_carpetas,
@@ -731,8 +977,14 @@ pub fn run() {
             cmd_importar_paquete,
             cmd_leer_archivo_exportado,
             cmd_limpiar_archivo_exportado,
+            cmd_agregar_hecho_ia,
             cmd_eliminar_hecho_ia,
             cmd_eliminar_item_playbook_ia,
+            cmd_gestionar_criterio_ia,
+            cmd_eliminar_alias_ia,
+            cmd_configurar_completitud_campo_ia,
+            cmd_reiniciar_memoria_ambito,
+            cmd_registrar_descarte_falta_info_ia,
             cmd_obtener_estado_drive,
             cmd_guardar_config_drive,
             cmd_conectar_drive_desktop,
@@ -741,6 +993,18 @@ pub fn run() {
             cmd_conectar_drive_token,
             cmd_desconectar_drive,
             cmd_sincronizar_drive,
+            cmd_sincronizar_drive_al_cerrar,
+            cmd_obtener_capacidad_planilla,
+            cmd_preparar_lote_masivo,
+            cmd_procesar_lote_masivo,
+            cmd_obtener_lote_masivo_activo,
+            cmd_enviar_caso_masivo,
+            cmd_rechazar_caso_masivo,
+            cmd_confirmar_duplicado_masivo,
+            cmd_reevaluar_pendientes_masivo,
+            cmd_editar_recien_enviado_masivo,
+            cmd_deshacer_envio_masivo,
+            cmd_limpiar_lote_masivo,
         ])
         .run(tauri::generate_context!())
         .expect("error al ejecutar la aplicación Tauri");

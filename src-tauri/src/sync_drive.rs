@@ -72,7 +72,21 @@ const MAX_ARCHIVO_REMOTO_BYTES: usize = 64 * 1024 * 1024;
 static BLOQUEO_DRIVE_CONFIG: Mutex<()> = Mutex::new(());
 static CONTADOR_SYNC: AtomicU64 = AtomicU64::new(1);
 static SYNC_EN_CURSO: AtomicBool = AtomicBool::new(false);
+static ULTIMO_SYNC_EXITOSO_MS: AtomicU64 = AtomicU64::new(0);
 static PENDIENTE_OAUTH_ANDROID: Mutex<Option<EstadoOauthPendiente>> = Mutex::new(None);
+
+const COOLDOWN_SYNC_FONDO_MS: u64 = 12_000;
+
+fn ahora_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+fn debe_omitir_por_cooldown_sync(ultimo_ms: u64, ahora_ms: u64, cooldown_ms: u64, forzar: bool) -> bool {
+    !forzar && ultimo_ms > 0 && ahora_ms.saturating_sub(ultimo_ms) < cooldown_ms
+}
 
 #[derive(Debug, Clone)]
 struct EstadoOauthPendiente {
@@ -2237,6 +2251,48 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
     Ok(res)
 }
 
+/// Determina si la app debe intentar una sincronización automática en la nube al cerrarse.
+pub fn debe_sincronizar_al_cerrar_en(ruta_cfg: &Path) -> bool {
+    let cfg = cargar_config_drive_en(ruta_cfg);
+    cfg.auto_sync && (!cfg.refresh_token.trim().is_empty() || !cfg.access_token.trim().is_empty())
+}
+
+/// Versión por defecto para comprobar sincronización automática al cerrar desde el punto de entrada Tauri.
+pub fn debe_sincronizar_al_cerrar() -> bool {
+    debe_sincronizar_al_cerrar_en(&ruta_config_drive_sync())
+}
+
+/// Sincroniza en la nube al salir o pasar a segundo plano cuando `auto_sync` está activo.
+/// Espera si ya hay una sincronización en curso y aplica un timeout acotado para no bloquear la salida.
+/// Si `forzar == false`, respeta un enfriamiento corto para evitar duplicados entre `onPause`, `onStop` y `Focused(false)`.
+pub async fn sincronizar_al_salir_o_fondo(forzar: bool) -> Result<bool, String> {
+    if !debe_sincronizar_al_cerrar() {
+        return Ok(false);
+    }
+    if SYNC_EN_CURSO.load(Ordering::SeqCst) {
+        let mut espera_ms = 0u64;
+        while SYNC_EN_CURSO.load(Ordering::SeqCst) && espera_ms < 6000 {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            espera_ms += 150;
+        }
+        return Ok(true);
+    }
+    let ultimo_ms = ULTIMO_SYNC_EXITOSO_MS.load(Ordering::SeqCst);
+    if debe_omitir_por_cooldown_sync(ultimo_ms, ahora_epoch_ms(), COOLDOWN_SYNC_FONDO_MS, forzar) {
+        return Ok(false);
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(12), sincronizar_google_drive()).await {
+        Ok(Ok(_)) => Ok(true),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("Tiempo de espera agotado al sincronizar antes de salir.".to_string()),
+    }
+}
+
+/// Versión de cierre forzado invocada al cerrar ventana o salir explícitamente.
+pub async fn sincronizar_al_cerrar_si_habilitado() -> Result<bool, String> {
+    sincronizar_al_salir_o_fondo(true).await
+}
+
 /// Ejecuta una sincronización real contra Google Drive (`appDataFolder`) usando las rutas activas
 /// de Lokus, renovando el `access_token` automáticamente si está vencido.
 pub async fn sincronizar_google_drive() -> Result<ResultadoDriveSync, String> {
@@ -2271,6 +2327,7 @@ pub async fn sincronizar_google_drive() -> Result<ResultadoDriveSync, String> {
             if res.config_fusionada {
                 guardar_settings(&settings)?;
             }
+            ULTIMO_SYNC_EXITOSO_MS.store(ahora_epoch_ms(), Ordering::SeqCst);
             Ok(res)
         }
         Err(err) => {
@@ -2695,5 +2752,40 @@ mod tests {
 
         let _ = fs::remove_dir_all(&pc);
         let _ = fs::remove_dir_all(&cel);
+    }
+
+    #[test]
+    fn test_debe_sincronizar_al_cerrar_respeta_auto_sync_y_credenciales() {
+        let dir = std::env::temp_dir().join(format!(
+            "lokus_close_sync_{}_{}",
+            std::process::id(),
+            CONTADOR_SYNC.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let ruta_cfg = dir.join("drive_sync.json");
+
+        // Desconectado -> false
+        assert!(!debe_sincronizar_al_cerrar_en(&ruta_cfg));
+
+        // Conectado con auto_sync = false -> false
+        let mut cfg = ConfigDriveSyncLocal {
+            auto_sync: false,
+            refresh_token: "rt-demo".into(),
+            ..Default::default()
+        };
+        guardar_config_drive_en(&ruta_cfg, &cfg).unwrap();
+        assert!(!debe_sincronizar_al_cerrar_en(&ruta_cfg));
+
+        // Conectado con auto_sync = true -> true
+        cfg.auto_sync = true;
+        guardar_config_drive_en(&ruta_cfg, &cfg).unwrap();
+        assert!(debe_sincronizar_al_cerrar_en(&ruta_cfg));
+
+        // Cooldown pasivo evita duplicados inmediatos pero forzar=true siempre permite salir sincronizado
+        assert!(debe_omitir_por_cooldown_sync(100_000, 105_000, 12_000, false));
+        assert!(!debe_omitir_por_cooldown_sync(100_000, 105_000, 12_000, true));
+        assert!(!debe_omitir_por_cooldown_sync(100_000, 115_000, 12_000, false));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

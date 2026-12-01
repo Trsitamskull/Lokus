@@ -2269,6 +2269,33 @@ pub fn resolver_abreviaciones_y_patrones_en_texto(
     let cat_tipo = construir_mapa_catalogo_tipos(settings, priors);
 
     let mut candidatos: Vec<CandidatoSpan> = Vec::new();
+    let mut retractados_def: BTreeSet<(String, Vec<SegmentoPatron>, String)> = BTreeSet::new();
+    let mut activos_def: BTreeSet<(String, Vec<SegmentoPatron>)> = BTreeSet::new();
+    if !def_clave.is_empty() {
+        for a in &combinados {
+            if !matches!(a.campo.as_str(), "juzgado" | "tipo") {
+                continue;
+            }
+            if !coincide_alcance_defensor(&a.defensor_alcance, &def_clave) {
+                continue;
+            }
+            let segs = clave_estructural_alias(&a.entrada_norm);
+            if segs.is_empty() {
+                continue;
+            }
+            if a.beta > a.alpha {
+                retractados_def.insert((
+                    a.campo.clone(),
+                    segs,
+                    normalizar_clave_entidad(&a.canonico),
+                ));
+            } else if !es_identidad_alias(&a.entrada_norm, &a.canonico)
+                && limite_inferior_bayesiano(a.alpha, a.beta) >= UMBRAL_Q10_ALIAS_EXACTO
+            {
+                activos_def.insert((a.campo.clone(), segs));
+            }
+        }
+    }
 
     // 1. Coincidencias de alias exactos validados (q10 >= 0.30, no-identidad)
     for a in &combinados {
@@ -2290,6 +2317,14 @@ pub fn resolver_abreviaciones_y_patrones_en_texto(
         let segs_alias = clave_estructural_alias(&a.entrada_norm);
         if segs_alias.is_empty() || es_patron_hora_ambigua(&segs_alias) {
             continue;
+        }
+        if es_gen && !es_def && !def_clave.is_empty() {
+            let norm_canon = normalizar_clave_entidad(&a.canonico);
+            if retractados_def.contains(&(a.campo.clone(), segs_alias.clone(), norm_canon))
+                || activos_def.contains(&(a.campo.clone(), segs_alias.clone()))
+            {
+                continue;
+            }
         }
         let abrev_norm = canonizar_entrada_alias_general(&a.entrada_norm);
         let ya_calificado = a.campo == "juzgado" && termina_en_calificador_terminal(&segs_alias);
@@ -3681,5 +3716,65 @@ mod tests {
             );
             assert!(r_v.exactas.is_empty() && r_v.inferidas.is_empty(), "{}: {:?}", vacio, r_v);
         }
+    }
+
+    #[test]
+    fn test_retraccion_defensor_bloquea_alias_global_exacto() {
+        let base = MemoriaAprendizaje::default();
+        let settings = AppSettings::default();
+        let priors = IndicePriorsExcel::default();
+        let mut mem = MemoriaAprendizaje::default();
+        let def = "Dra. Elena Retractora";
+
+        // Alias global "*" consolidado para J10M
+        mem.tabla_alias.push(AliasEstadistico {
+            campo: "juzgado".into(),
+            entrada_norm: "j10m".into(),
+            canonico: "Juzgado 10 Penal Municipal de Valledupar".into(),
+            alpha: 5.0,
+            beta: 1.2,
+            defensor_alcance: "*".into(),
+            defensores_confirmantes: vec!["def_a".into(), "def_b".into()],
+            ultima_actualizacion: "2026-12-01T08:00:00Z".into(),
+        });
+
+        // La defensora retractó ese mismo alias en su cuaderno privado (beta > alpha)
+        mem.tabla_alias.push(AliasEstadistico {
+            campo: "juzgado".into(),
+            entrada_norm: "j10m".into(),
+            canonico: "Juzgado 10 Penal Municipal de Valledupar".into(),
+            alpha: 1.0,
+            beta: 4.5,
+            defensor_alcance: normalizar_clave_defensor(def),
+            defensores_confirmantes: vec![normalizar_clave_defensor(def)],
+            ultima_actualizacion: "2026-12-01T09:00:00Z".into(),
+        });
+
+        let res_def = resolver_abreviaciones_y_patrones_en_texto(
+            "Audiencia ante J10M a las 09:00",
+            &base,
+            &mem,
+            &settings,
+            &priors,
+            Some(def),
+        );
+        assert!(
+            res_def.exactas.is_empty(),
+            "Una retracción del defensor debe bloquear el alias '*' exacto: {:?}",
+            res_def.exactas
+        );
+
+        let res_otro = resolver_abreviaciones_y_patrones_en_texto(
+            "Audiencia ante J10M a las 09:00",
+            &base,
+            &mem,
+            &settings,
+            &priors,
+            Some("Dr. Otro Defensor"),
+        );
+        assert_eq!(
+            res_otro.exactas.first().map(|e| e.2.as_str()),
+            Some("Juzgado 10 Penal Municipal de Valledupar")
+        );
     }
 }

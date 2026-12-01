@@ -1,7 +1,7 @@
 {
   "name": "lokus-audiencias-ui",
   "private": true,
-  "version": "5.4.1",
+  "version": "5.5.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,7 +11,8 @@
     "android:configure": "node scripts/configure-android.mjs",
     "android:init": "tauri android init --ci && node scripts/configure-android.mjs",
     "android:build": "node scripts/configure-android.mjs && tauri android build --target aarch64 --apk --ci",
-    "test:ui": "playwright test"
+    "test:ui": "playwright test",
+    "clean:rust": "cargo clean --manifest-path src-tauri/Cargo.toml -p lokus-audiencias --profile dev"
   },
   "dependencies": {
     "@lucide/svelte": "^1.74.0",

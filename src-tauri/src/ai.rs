@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -7,24 +8,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::aprendizaje::{
-    cargar_memoria_local_snapshot, formatear_playbook_y_hechos_para_prompt, memoria_base_embebida,
-    obtener_contexto_prompt_con_traza_y_defensor, preferencias_efectivas_con_base_para_defensor,
-    quitar_tildes, registrar_telemetria_extraccion, AnalisisCorreccionIa, CorreccionIa,
-    LoteConsolidacion, MemoriaAprendizaje, PrediccionLocalResumen, PreferenciasEstilo,
-    ResultadoConsolidacionIa,
+    cargar_memoria_local_snapshot, formatear_contexto_prompt_con_detalle_para_defensor,
+    formatear_playbook_y_hechos_para_prompt, heuristica_activa_para_defensor,
+    memoria_base_embebida, observacion_contiene_reprogramacion_futura,
+    preferencias_efectivas_con_base_para_defensor, quitar_tildes, registrar_telemetria_extraccion,
+    AnalisisCorreccionIa, CorreccionIa, LoteConsolidacion, MemoriaAprendizaje,
+    PrediccionLocalResumen, PreferenciasEstilo, ResultadoConsolidacionIa,
 };
-use crate::config::{cargar_settings, guardar_settings};
+use crate::config::{cargar_settings, guardar_settings, AppSettings};
 use crate::estadistica_ia::{
-    juzgados_base, resolver_alias_exacto_validado_con_base_para_defensor, resolver_hora_con_prior,
-    seleccionar_candidatos_prompt_con_base_para_defensor, CandidatosPrompt,
-    MotorEstadisticoLocal,
+    evaluar_confianza_y_suficiencia, juzgados_base,
+    resolver_alias_exacto_validado_con_base_para_defensor, resolver_hora_con_prior,
+    seleccionar_candidatos_prompt_con_base_para_defensor, texto_contiene_indicio_juzgado,
+    CandidatosPrompt, MotorEstadisticoLocal,
 };
 use crate::excel::cargar_priors_actuales;
 use crate::models::{
     es_solo_sigla_corta_juzgado, extraer_numeros_radicado, extraer_siglas_cortas_juzgado,
-    mapear_motivo_a_indice, normalizar_clave_catalogo, normalizar_texto_sin_tildes,
-    texto_indica_instalacion_efectiva, texto_indica_no_instalacion, IndicePriorsExcel,
-    MOTIVOS_LABELS, TIPOS_AUDIENCIA,
+    mapear_motivo_a_indice, normalizar_clave_catalogo, normalizar_clave_defensor,
+    normalizar_texto_sin_tildes, texto_indica_instalacion_efectiva, texto_indica_no_instalacion,
+    AudienciaInput, IndicePriorsExcel, MOTIVOS_LABELS, TIPOS_AUDIENCIA,
 };
 use crate::patrones_abreviacion::{
     resolver_abreviacion_exacta_unica_en_texto, sigla_desnuda_sin_calificador_en_texto,
@@ -48,6 +51,22 @@ pub struct AiAudienciaOutput {
     pub ejemplos_inyectados: Vec<String>,
     #[serde(default)]
     pub prediccion_local: Option<PrediccionLocalResumen>,
+    #[serde(default)]
+    pub raw_llm: Option<AudienciaInput>,
+    #[serde(default)]
+    pub heuristicas_aplicadas: Vec<String>,
+    #[serde(default)]
+    pub confianza_global: f64,
+    #[serde(default)]
+    pub confianza_por_campo: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub campos_baja_confianza: Vec<String>,
+    #[serde(default)]
+    pub prob_subible: f64,
+    #[serde(default)]
+    pub banda_triaje: String,
+    #[serde(default)]
+    pub pregunta_falta_info: String,
 }
 
 fn http_client() -> &'static reqwest::Client {
@@ -1009,7 +1028,7 @@ fn formatear_candidatos_prompt(cands: Option<&CandidatosPrompt>) -> String {
             ));
         }
         bloques.push(format!(
-            "- Proceso conocido en memoria por radicado (freq={}, radicado={:?}, {}). Úsalo como referencia salvo cambio explícito en el texto.",
+            "- Proceso conocido en memoria por radicado (freq={}, radicado={:?}, {}). Úsalo como referencia para procesado/tipo; NO rellenes 'juzgado' desde aquí si el texto actual no menciona ningún despacho ni sigla.",
             proc_hab.frecuencia,
             proc_hab.radicado_completo,
             extras.join(", ")
@@ -1049,7 +1068,7 @@ fn formatear_candidatos_prompt(cands: Option<&CandidatosPrompt>) -> String {
     }
     if !c.juzgados_top.is_empty() {
         bloques.push(format!(
-            "- Juzgados candidatos más probables (normaliza hacia la forma exacta si coincide, respetando siglas como CTO/MPAL/PCTO): {}",
+            "- Juzgados candidatos más probables (úsalos SOLO para normalizar si el texto SÍ nombra o abrevia un juzgado; PROHIBIDO inventarlos si el texto no menciona despacho): {}",
             c.juzgados_top.join(" | ")
         ));
     }
@@ -1139,24 +1158,71 @@ fn construir_prompt_con_candidatos_y_catalogo(
     )
 }
 
+#[inline]
+fn prob_preferencia(alpha: f64, beta: f64) -> f64 {
+    alpha / (alpha + beta).max(1.0)
+}
+
+fn construir_politica_observaciones_prompt(pref: &PreferenciasEstilo) -> String {
+    let p_reprog = prob_preferencia(
+        pref.incluir_reprogramacion_alpha,
+        pref.incluir_reprogramacion_beta,
+    );
+    let p_causas = prob_preferencia(
+        pref.incluir_causas_secundarias_alpha,
+        pref.incluir_causas_secundarias_beta,
+    );
+    let p_inst_si = prob_preferencia(
+        pref.instalada_reprogramada_si_alpha,
+        pref.instalada_reprogramada_si_beta,
+    );
+    let mut lineas = vec![
+        "   - Resume de forma concisa el resultado real de la audiencia y su causa principal (o \"\" si no hay detalles).".to_string(),
+    ];
+    if p_reprog < 0.45 {
+        lineas.push(
+            "   - PROHIBIDO INCLUIR FECHAS FUTURAS / REPROGRAMACIÓN (política aprendida del usuario): omite por completo la nueva fecha/hora de aplazamiento y evita frases como \"nueva fecha por auto\", \"se reprogramará para...\" o \"reprogramada para...\"; limítate al resultado y causa actual."
+                .to_string(),
+        );
+    } else {
+        lineas.push(
+            "   - Incluye fechas de reprogramación o incidencias técnicas cuando el texto las reporte."
+                .to_string(),
+        );
+    }
+    if p_causas < 0.45 {
+        lineas.push("   - Omite causas secundarias colaterales; conserva solo el motivo principal.".to_string());
+    }
+    if p_inst_si >= 0.50 {
+        lineas.push(
+            "   - Criterio aprendido de realización: si la audiencia efectivamente se instaló o desarrolló y luego se suspendió/continuó, marca \"se_realizo\": \"SI\"."
+                .to_string(),
+        );
+    }
+    lineas.join("\n")
+}
+
 fn construir_system_prompt_extraccion(
     tipos_usuario: &[String],
     top_juzgados_defensor: &[(String, u32)],
     resumen_general: Option<&str>,
     resumen_defensor: Option<&str>,
     hechos_semanticos: &[String],
+    pref_efectiva: &PreferenciasEstilo,
 ) -> String {
     let catalogo_tipos = construir_catalogo_tipos_para_prompt(tipos_usuario);
+    let politica_obs = construir_politica_observaciones_prompt(pref_efectiva);
     let bloque_top_juzgados = if top_juzgados_defensor.is_empty() {
         String::new()
     } else {
+        // Sin contadores volátiles ({} usos) para mantener estable el prefix cache entre audiencias
         let lista: Vec<String> = top_juzgados_defensor
             .iter()
             .take(20)
-            .map(|(j, freq)| format!("- {} ({} usos)", j, freq))
+            .map(|(j, _freq)| format!("- {}", j))
             .collect();
         format!(
-            "\nDESPACHOS MÁS FRECUENTES DE ESTE DEFENSOR (priorízalos al normalizar siglas o nombres parciales):\n{}\n",
+            "\nDESPACHOS MÁS FRECUENTES DE ESTE DEFENSOR (solo para normalizar siglas/nombres cuando el texto SÍ mencione un juzgado; PROHIBIDO elegir alguno si el texto no menciona juzgado):\n{}\n",
             lista.join("\n")
         )
     };
@@ -1181,13 +1247,13 @@ fn construir_system_prompt_extraccion(
         .collect();
     if !hechos_limpios.is_empty() {
         bloque_resumenes.push_str(&format!(
-            "\nHECHOS SEMÁNTICOS APRENDIDOS (MEMORIA VERIFICADA):\n{}\n",
+            "\nHECHOS SEMÁNTICOS APRENDIDOS (MEMORIA VERIFICADA DEL ÁMBITO — TIENEN PRIORIDAD SOBRE CONVENCIONES GENERALES):\n{}\n",
             hechos_limpios.join("\n")
         ));
     }
 
     format!(
-        r#"Eres un asistente jurídico experto en audiencias judiciales en Colombia, optimizado con memoria y patrones reales de defensores públicos.
+        r#"Eres un asistente jurídico experto en audiencias judiciales en Colombia, optimizado con memoria y patrones reales por defensor público.
 Analiza el texto recibido (en estilo ESTRUCTURADO descriptivo o COMPACTO telegráfico) y devuelve ÚNICAMENTE un objeto JSON válido con esta estructura exacta:
 
 {{
@@ -1200,47 +1266,44 @@ Analiza el texto recibido (en estilo ESTRUCTURADO descriptivo o COMPACTO telegr�
   "juzgado": "Nombre del juzgado o despacho judicial (o \"\" si no se menciona)",
   "se_realizo": "SI o NO (o \"\" si el texto no permite determinarlo)",
   "motivo": "Si se_realizo es NO, elegir SOLO UNO entre: Juez, Fiscalía, Usuario, INPEC, Víctima, ICBF, Defensor Confianza, Defensor Público. Si es SI, dejar \"\"",
-  "observaciones": "Resumen breve y profesional de detalles relevantes, fechas de reprogramación o incidencias (o \"\" si no hay detalles adicionales)"
+  "observaciones": "Resumen breve y profesional del resultado, causa e incidencias pertinentes según la política activa (o \"\" si no hay detalles adicionales)",
+  "confianza_llm": 0.92,
+  "campos_dudosos": [],
+  "posible_falta_info": false,
+  "pregunta_falta_info": ""
 }}
 
 CATÁLOGO COMPLETO DE TIPOS DE AUDIENCIA DEL FORMULARIO (elige el nombre EXACTO cuando coincida, o "" si el texto no indica tipo):
 {catalogo_tipos}
-{bloque_top_juzgados}
-REGLAS CRÍTICAS DE EXTRACCIÓN:
+
+REGLAS DE EXTRACCIÓN (PREFIJO BASE; SI UN HECHO, PLAYBOOK O CRITERIO DEL DEFENSOR INDICA LO CONTRARIO, OBEDECE AL CRITERIO DEL DEFENSOR):
 1. CAMPOS OPCIONALES AUSENTES:
    - Si un dato opcional (`tipo_audiencia`, `juzgado`, `fecha`, `hora`, `minuto`, `observaciones`) NO aparece en el texto, devuelve SIEMPRE cadena vacía `""`. Nunca escribas textos de relleno como "No especificado", "N/A", "Ninguno" ni "Sin datos".
 2. RADICADO Y PROCESADO:
    - Busca números largos (19 a 23 dígitos, ej: "200016001075202255547") o formatos cortos ("2024-00236", "2019-00542").
    - Si hay ambos (nombre y radicado), devuélvelos juntos en `"radicado"` como `"NOMBRE - RADICADO"`.
-   - Si NO hay número de radicado pero SÍ aparece uno o varios nombres de procesados/imputados/acusados/indiciados/usuarios, DEBES escribir ese nombre o todos los nombres en `"radicado"` (ej: `"JUAN PEREZ"` o `"FERNANDO JULIO CASUIL Y SHARLES DE JESUS LOPEZ JIMENEZ"`). Nunca dejes `"radicado"` vacío ni añadas textos como `"Sin radicado"`.
-   - Si hay varios procesados con radicado, inclúyelos todos (ej: `"FERNANDO JULIO CASUIL Y SHARLES DE JESUS LOPEZ JIMENEZ - 20001..."`).
+   - Si NO hay número de radicado pero SÍ aparece uno o varios nombres de procesados/imputados/acusados/indiciados/usuarios, escribe ese nombre o todos los nombres en `"radicado"` (ej: `"JUAN PEREZ"`). Nunca añadas textos como `"Sin radicado"`.
    - Nunca pongas el nombre del Defensor Público, juez o fiscal en `"radicado"`.
 3. FECHA Y HORA MILITAR (24h):
    - Convierte cualquier fecha ("24 de junio", "JUNIO 24") a DD/MM/YYYY usando el año de referencia indicado por el usuario si no aparece año en el texto.
    - Convierte horas PM a formato 24h ("09:30 am" -> hora: "09", minuto: "30"; "2:30 PM" -> hora: "14", minuto: "30"). Si no hay hora, deja "hora": "" y "minuto": "".
-4. TIPOS DE AUDIENCIA (ESTILO ESTRUCTURADO Y COMPACTO):
-   - "INICIA JUICIO" o "CONTINUA JUICIO" -> "Audiencia de juicio oral"
-   - "ACUSACION" -> "Audiencia de acusación"
-   - "PREPARATORIA" -> "Audiencia preparatoria"
+4. TIPOS DE AUDIENCIA (CONVENCIÓN BASE REVOCABLE POR DEFENSOR):
+   - Salvo que los criterios/ejemplos del defensor pidan un nombre más específico (ej. "continuación de juicio oral" o "formulación de acusación"), usa por defecto: "INICIA JUICIO"/"CONTINUA JUICIO" -> "Audiencia de juicio oral", "ACUSACION" -> "Audiencia de acusación", "PREPARATORIA" -> "Audiencia preparatoria".
    - Si corresponde a uno del CATÁLOGO COMPLETO anterior, devuélvelo con su nombre exacto (incluyendo tildes). Si es un tipo distinto no listado arriba, escribe su nombre real (nunca escribas "Otra").
-5. REALIZACIÓN Y JERARQUÍA DE MOTIVOS:
-   - FRACASO (SIEMPRE "se_realizo": "NO"): "se reprogramó", "será reprogramada", "se aplaza", "solicita aplazamiento", "se suspende", "se fija nueva fecha", "FRACSA", "FRACASA".
-   - ÉXITO ("se_realizo": "SI", "motivo": ""): "se realizó con normalidad", "sin novedad", "se efectuó", "se emitió sentido de fallo", "se dio lectura", o si dice "¿Se realizó?: Sí" y la audiencia continuó pese a la ausencia de un tercero (incluso si se fija fecha posterior para continuar o leer fallo).
-   - Si "se_realizo" es "NO", usa EXCLUSIVAMENTE uno de estos 8 valores en "motivo" (nunca pongas frases descriptivas en "motivo"):
-     1) "Juez": despacho en otra audiencia, ambos despachos ocupados, juez en vacaciones/comisión, sin titular, error en la agenda, no notificaron al procesado.
-     2) "Fiscalía": fiscal no se conectó / no compareció / no vino, fiscal reemplazado, no conoce la carpeta, solicitud de fiscalía, posible preacuerdo.
-     3) "Defensor Público": primera persona ("solicité reprogramar", "pedí aplazamiento", "no pude contactar al procesado", "me fue imposible asistir") cuando NO exista una causa principal anterior (Juez/Fiscalía/INPEC/Usuario) que haya originado esa solicitud.
-     4) "Defensor Confianza": abogado contractual, abogado privado, "def. confianza", "el abogado del procesado no compareció".
-     5) "Usuario": procesado no compareció, usuario ausente, problemas técnicos del usuario.
-     6) "INPEC": INPEC no trasladó al detenido, problemas de traslado.
-     7) "Víctima": víctima no compareció.
-     8) "ICBF": representante del ICBF no compareció.
-   - Si concurren una causa principal (ej. Fiscalía no se conectó) y una reacción del defensor ("por eso solicité reprogramar"), el "motivo" principal es la causa ("Fiscalía") y la reacción va a "observaciones".
-6. JUZGADOS Y ABREVIACIONES AMBIGUAS:
-   - Para abreviaciones ambiguas como "CTO" / "Cto" (que puede significar Circuito o Conocimiento) o PCTO, MANTÉN la abreviación original tal cual ("Juzgado 3 Cto Penal" -> "Juzgado 3 Cto Penal"); no adivines su expansión.
-7. OBSERVACIONES:
-   - Incluye fechas de reprogramación, causas secundarias o incidencias técnicas. Si no hay detalles adicionales, deja el campo vacío "".
-{bloque_resumenes}"#
+5. REALIZACIÓN Y JERARQUÍA DE MOTIVOS (CONVENCIÓN BASE REVOCABLE POR DEFENSOR):
+   - Por defecto, salvo que el defensor indique otro criterio: suele ser `"se_realizo": "NO"` cuando indica aplazamiento/suspensión/reprogramación/fracaso, y `"SI"` (`"motivo": ""`) cuando indica realización con normalidad, emisión de fallo o práctica efectiva de prueba aunque luego se fije continuación.
+   - Si "se_realizo" es "NO", usa EXCLUSIVAMENTE uno de estos 8 valores en "motivo" (nunca frases descriptivas): Juez, Fiscalía, Defensor Público, Defensor Confianza, Usuario, INPEC, Víctima, ICBF.
+   - Si concurren una causa principal (ej. Fiscalía no se conectó) y una reacción del defensor ("por eso solicité reprogramar"), el "motivo" principal por defecto es la causa externa ("Fiscalía") y la reacción va a "observaciones".
+6. JUZGADOS Y ABREVIACIONES:
+   - PROHIBIDO INVENTAR JUZGADO: si el texto no menciona explícitamente un juzgado, tribunal, despacho numerado o sigla de despacho (ej. J3PCA, J2PM), devuelve SIEMPRE `"juzgado": ""`. Nunca copies un juzgado desde la lista de frecuentes ni desde el historial.
+   - Para abreviaciones ambiguas como "CTO" / "Cto" o PCTO: si el historial o hechos del defensor enseñan una expansión específica para ese defensor, aplícala; de lo contrario conserva la abreviación original tal cual ("Juzgado 3 Cto Penal").
+7. INCERTIDUMBRE Y POSIBLE FALTA DE INFORMACIÓN:
+   - `confianza_llm`: número entre 0.0 y 1.0 estimando tu certeza global real.
+   - `campos_dudosos`: nombres de campos con ambigüedad o baja certeza (`"radicado"`, `"tipo"`, `"fecha"`, `"hora"`, `"juzgado"`, `"realizada"`, `"motivo"`, `"observaciones"`).
+   - `posible_falta_info`: `true` si el texto luce incompleto, cortado, es un borrador ("pendiente", "por verificar") o faltan datos mínimos (procesado/radicado, resultado SI/NO o motivo cuando fracasó); si todo lo esencial está claro, `false`.
+   - `pregunta_falta_info`: pregunta breve y directa al usuario solo cuando `posible_falta_info` es `true` (ej. "No indica si la audiencia se realizó o se aplazó; ¿completar o descartar?"); si no, `""`.
+8. OBSERVACIONES (POLÍTICA ACTIVA):
+{politica_obs}{bloque_top_juzgados}{bloque_resumenes}"#
     )
 }
 
@@ -1277,6 +1340,7 @@ fn construir_prompt_con_candidatos_y_resumenes(
         resumen_general,
         resumen_defensor,
         &[],
+        &PreferenciasEstilo::default(),
     );
     let usr = construir_prompt_usuario_extraccion(
         texto_preprocesado,
@@ -1324,7 +1388,14 @@ pub(crate) fn esquema_extraccion_audiencia_openai() -> Value {
                             "Defensor Público"
                         ]
                     },
-                    "observaciones": { "type": "string" }
+                    "observaciones": { "type": "string" },
+                    "confianza_llm": { "type": "number" },
+                    "campos_dudosos": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "posible_falta_info": { "type": "boolean" },
+                    "pregunta_falta_info": { "type": "string" }
                 },
                 "required": [
                     "analisis_breve",
@@ -1336,7 +1407,11 @@ pub(crate) fn esquema_extraccion_audiencia_openai() -> Value {
                     "juzgado",
                     "se_realizo",
                     "motivo",
-                    "observaciones"
+                    "observaciones",
+                    "confianza_llm",
+                    "campos_dudosos",
+                    "posible_falta_info",
+                    "pregunta_falta_info"
                 ],
                 "additionalProperties": false
             }
@@ -1376,7 +1451,14 @@ pub(crate) fn esquema_extraccion_audiencia_gemini() -> Value {
                     "Defensor Público"
                 ]
             },
-            "observaciones": { "type": "STRING" }
+            "observaciones": { "type": "STRING" },
+            "confianza_llm": { "type": "NUMBER" },
+            "campos_dudosos": {
+                "type": "ARRAY",
+                "items": { "type": "STRING" }
+            },
+            "posible_falta_info": { "type": "BOOLEAN" },
+            "pregunta_falta_info": { "type": "STRING" }
         },
         "required": [
             "analisis_breve",
@@ -1388,7 +1470,11 @@ pub(crate) fn esquema_extraccion_audiencia_gemini() -> Value {
             "juzgado",
             "se_realizo",
             "motivo",
-            "observaciones"
+            "observaciones",
+            "confianza_llm",
+            "campos_dudosos",
+            "posible_falta_info",
+            "pregunta_falta_info"
         ]
     })
 }
@@ -1809,6 +1895,7 @@ async fn enviar_peticion_openai(
     max_tokens: Option<u32>,
     reasoning_level: Option<&str>,
     response_format: Value,
+    prompt_cache_key: Option<&str>,
 ) -> Result<(reqwest::StatusCode, Value), String> {
     let sys = if system_prompt.trim().is_empty() {
         SYSTEM_PROMPT_EXTRACCION
@@ -1829,6 +1916,10 @@ async fn enviar_peticion_openai(
         ],
         "response_format": response_format
     });
+
+    if let Some(ck) = prompt_cache_key.map(str::trim).filter(|s| !s.is_empty()) {
+        body["prompt_cache_key"] = json!(ck);
+    }
 
     if let Some(mt) = max_tokens {
         body["max_completion_tokens"] = json!(mt);
@@ -1923,11 +2014,13 @@ async fn llamar_openai(
     max_tokens: Option<u32>,
     reasoning_level: Option<&str>,
     response_schema: Option<Value>,
+    prompt_cache_key: Option<&str>,
 ) -> Result<(Value, UsoTokensProveedor), String> {
     let formato_inicial = response_schema
         .clone()
         .unwrap_or_else(|| json!({ "type": "json_object" }));
     let mut esfuerzo_activo = reasoning_level;
+    let mut cache_key_activa = prompt_cache_key;
     let (mut status, mut json_resp) = enviar_peticion_openai(
         api_key,
         model,
@@ -1936,8 +2029,30 @@ async fn llamar_openai(
         max_tokens,
         esfuerzo_activo,
         formato_inicial.clone(),
+        cache_key_activa,
     )
     .await?;
+
+    if !status.is_success() && cache_key_activa.is_some() {
+        let msg_l = json_resp["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase();
+        if msg_l.contains("prompt_cache_key") || msg_l.contains("unknown parameter") {
+            cache_key_activa = None;
+            (status, json_resp) = enviar_peticion_openai(
+                api_key,
+                model,
+                system_prompt,
+                prompt,
+                max_tokens,
+                esfuerzo_activo,
+                formato_inicial.clone(),
+                None,
+            )
+            .await?;
+        }
+    }
 
     if !status.is_success() && esfuerzo_activo.is_some() {
         let msg = json_resp["error"]["message"].as_str().unwrap_or("");
@@ -1950,7 +2065,8 @@ async fn llamar_openai(
                 prompt,
                 max_tokens,
                 None,
-                formato_inicial,
+                formato_inicial.clone(),
+                cache_key_activa,
             )
             .await?;
         }
@@ -1967,6 +2083,7 @@ async fn llamar_openai(
                 max_tokens,
                 esfuerzo_activo,
                 json!({ "type": "json_object" }),
+                cache_key_activa,
             )
             .await?;
         }
@@ -2180,13 +2297,14 @@ async fn llamar_gemini(
     Ok((val, modelo_activo, uso))
 }
 
-async fn consultar_json_proveedor_con_opciones(
+async fn consultar_json_proveedor_con_cache(
     prompt: &str,
     system_prompt: &str,
     max_tokens: Option<u32>,
     reasoning_level: Option<&str>,
     openai_schema: Option<Value>,
     gemini_schema: Option<Value>,
+    prompt_cache_key: Option<&str>,
 ) -> Result<(Value, String, UsoTokensProveedor), String> {
     let settings = cargar_settings();
     if settings.provider == "gemini" {
@@ -2216,10 +2334,31 @@ async fn consultar_json_proveedor_con_opciones(
             max_tokens,
             reasoning_level,
             openai_schema,
+            prompt_cache_key,
         )
         .await?;
         Ok((val, format!("openai:{}", settings.openai_model.trim()), uso))
     }
+}
+
+async fn consultar_json_proveedor_con_opciones(
+    prompt: &str,
+    system_prompt: &str,
+    max_tokens: Option<u32>,
+    reasoning_level: Option<&str>,
+    openai_schema: Option<Value>,
+    gemini_schema: Option<Value>,
+) -> Result<(Value, String, UsoTokensProveedor), String> {
+    consultar_json_proveedor_con_cache(
+        prompt,
+        system_prompt,
+        max_tokens,
+        reasoning_level,
+        openai_schema,
+        gemini_schema,
+        None,
+    )
+    .await
 }
 
 async fn consultar_json_proveedor(prompt: &str) -> Result<Value, String> {
@@ -2475,15 +2614,15 @@ CORRECCIONES ANONIMIZADAS RECIENTES:
 
 INSTRUCCIONES:
 1. Operaciones delta permitidas en `acciones_reglas`:
-   - `"fusionar"`: agrupa `ids_origen` de reglas locales redundantes en una redacción más clara (nunca toques reglas `base_invariante` / `base-*`).
-   - `"conflicto"`: marca reglas locales obsoletas o contradictorias en `ids_origen` (requiere `confianza >= 0.75`; prohibido sobre `base_invariante`).
+   - `"fusionar"`: agrupa `ids_origen` de reglas redundantes en una redacción más clara (si una regla previa quedó obsoleta para este ámbito, puede incluirse).
+   - `"conflicto"`: marca reglas obsoletas o contradictorias en `ids_origen` (requiere `confianza >= 0.75`).
    - `"sintetizar"`: propone como máximo 2 reglas nuevas concisas (que no dupliquen reglas ya presentes) con `triggers` cortos útiles.
 2. Operaciones delta atómicas en `acciones_playbook` (evita reescribir todo desde cero; conserva ítems probados):
    - `"agregar"`: añade un nuevo ítem breve en una sección (`siglas_y_despachos`, `criterios_realizada_motivo`, `estilo_observaciones` o `trampas_frecuentes`) con `item_id: ""`.
    - `"reforzar"`: incrementa la utilidad de un ítem existente indicando su `item_id` (y su sección).
    - `"retirar"`: desactiva un ítem obsoleto o dañino indicando su `item_id`.
 3. Operaciones delta en `acciones_hechos` (hechos concretos y duraderos del ámbito, sin nombres de procesados ni radicados):
-   - `"agregar"`: guarda o actualiza un hecho concreto (`clave` corta única, `categoria`, `contenido`, `confianza` 0.0-1.0); si la clave ya existía, se reemplaza la versión anterior.
+   - `"agregar"`: extrae obligatoriamente cualquier preferencia o regla de estilo duradera que se repita en las correcciones recientes (ej. "En observaciones omitir fechas futuras de aplazamiento", "Dejar juzgado vacío si no aparece en el texto") con `clave` corta única, `categoria` (`observaciones`, `juzgado`, `motivo`, `realizada`, `tipo`), `contenido` y `confianza` (`0.8-1.0`); si la clave ya existía, reemplaza la versión anterior.
    - `"invalidar"`: desactiva un hecho obsoleto indicando su `clave`.
 4. `resumen_actualizado`: redacta además un resumen consolidado retrocompatible en secciones compactas (`Siglas y despachos`, `Criterios SI/NO y motivos`, `Estilo observaciones`, `Errores a evitar`) de máximo {} caracteres conservando los criterios duraderos previos. No incluyas nombres propios ni números de radicado.
 5. `sugerencias_build`: si detectas jerga recurrente o entidades faltantes útiles para futuras versiones del software, inclúyelas de forma anónima; si no hay, devuelve `[]`."#,
@@ -2658,6 +2797,7 @@ pub(crate) fn arbitrar_salida_hibrida_con_catalogos_y_defensor(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
     texto: &str,
@@ -2672,6 +2812,37 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
     juzgados_usuario: &[String],
     defensor: Option<&str>,
 ) -> AiAudienciaOutput {
+    let motor_pred =
+        motor.predecir_con_base_para_defensor(texto, memoria_base, memoria_local, priors, defensor);
+    arbitrar_salida_hibrida_con_base_catalogos_y_pred(
+        texto,
+        raw_json,
+        memoria_base,
+        memoria_local,
+        priors,
+        reglas_inyectadas,
+        ejemplos_inyectados,
+        motor_pred,
+        tipos_usuario,
+        juzgados_usuario,
+        defensor,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
+    texto: &str,
+    raw_json: &Value,
+    memoria_base: &MemoriaAprendizaje,
+    memoria_local: &MemoriaAprendizaje,
+    priors: &IndicePriorsExcel,
+    reglas_inyectadas: Vec<String>,
+    ejemplos_inyectados: Vec<String>,
+    mut motor_pred: PrediccionLocalResumen,
+    tipos_usuario: &[String],
+    juzgados_usuario: &[String],
+    defensor: Option<&str>,
+) -> AiAudienciaOutput {
     let get_str = |key: &str| -> String {
         raw_json
             .get(key)
@@ -2681,10 +2852,39 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
             .to_string()
     };
 
-    let motor_pred =
-        motor.predecir_con_base_para_defensor(texto, memoria_base, memoria_local, priors, defensor);
+    let confianza_llm = raw_json
+        .get("confianza_llm")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.75)
+        .clamp(0.0, 1.0);
+    let campos_dudosos: Vec<String> = raw_json
+        .get("campos_dudosos")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(normalizar_texto_sin_tildes)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let posible_falta_llm = raw_json
+        .get("posible_falta_info")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let pregunta_llm = limpiar_valor_opcional_vacio(&get_str("pregunta_falta_info"));
+
+    motor_pred.confianza_llm = confianza_llm;
+    motor_pred.campos_dudosos = campos_dudosos;
+    motor_pred.posible_falta_info = posible_falta_llm;
+    motor_pred.pregunta_falta_info = pregunta_llm.clone();
+
     let pref_efectiva =
         preferencias_efectivas_con_base_para_defensor(memoria_base, memoria_local, defensor);
+    let mut heuristicas_aplicadas: Vec<String> = Vec::new();
+    let heur_activa = |clave: &str| -> bool {
+        heuristica_activa_para_defensor(memoria_base, memoria_local, defensor, clave)
+    };
 
     let mut radicado = limpiar_ruido_sin_radicado(&get_str("radicado"));
     let mut proc_vinculado = None;
@@ -2751,8 +2951,8 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
     let (hora, minuto, _) = resolver_hora_con_prior(&hora_norm, &minuto_norm, texto, priors);
 
     let raw_juzgado = limpiar_valor_opcional_vacio(&get_str("juzgado"));
-    // Preserva abreviaciones CTO/MPAL/PCTO por defecto; sustituye solo si existe un alias validado
-    // (q10 >= 0.30, activable a partir de la 2.ª corrección consistente) o coincidencia exacta del catálogo.
+    let hay_indicio_juzgado = texto_contiene_indicio_juzgado(texto);
+    let gate_juzgado_on = heur_activa("gate_juzgado_sin_indicio");
     let juzgado_bruto = if raw_juzgado.is_empty() {
         let por_abrev_exacta = resolver_abreviacion_exacta_unica_en_texto(
             "juzgado",
@@ -2780,13 +2980,20 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
         });
         por_sigla
             .or_else(|| {
-                proc_vinculado
-                    .as_ref()
-                    .map(|p| p.juzgado_habitual.clone())
-                    .filter(|s| !s.is_empty())
+                if hay_indicio_juzgado || !gate_juzgado_on {
+                    proc_vinculado
+                        .as_ref()
+                        .map(|p| p.juzgado_habitual.clone())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| motor_pred.juzgado_sugerido.clone())
+                } else {
+                    None
+                }
             })
-            .or_else(|| motor_pred.juzgado_sugerido.clone())
             .unwrap_or_default()
+    } else if !hay_indicio_juzgado && gate_juzgado_on {
+        heuristicas_aplicadas.push("gate_juzgado_sin_indicio".to_string());
+        String::new()
     } else {
         resolver_alias_exacto_validado_con_base_para_defensor(
             memoria_base,
@@ -2797,8 +3004,6 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
             defensor,
         )
         .or_else(|| {
-            // Solo expande siglas cortas desnudas ("J4", "J04", "Jdo 4", "Juzgado 4");
-            // nunca sobreescribe calificadores explícitos como "J4 CTO", "J4 MPAL" o "J4 Circuito".
             es_solo_sigla_corta_juzgado(&raw_juzgado).and_then(|sigla| {
                 resolver_alias_exacto_validado_con_base_para_defensor(
                     memoria_base,
@@ -2810,14 +3015,50 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
                 )
             })
         })
-        .unwrap_or(raw_juzgado)
+        .unwrap_or(raw_juzgado.clone())
     };
+    if !juzgado_bruto.is_empty()
+        && normalizar_texto_sin_tildes(&juzgado_bruto).split_whitespace().any(|w| w == "cto")
+        && heur_activa("mantener_cto")
+    {
+        heuristicas_aplicadas.push("mantener_cto".to_string());
+    }
     let juzgado = normalizar_juzgado_catalogo(&juzgado_bruto, juzgados_usuario);
 
-    let mut se_realizo = get_str("se_realizo").to_uppercase();
-    if se_realizo == "SÍ" {
-        se_realizo = "SI".to_string();
+    let mut se_realizo_raw = get_str("se_realizo").to_uppercase();
+    if se_realizo_raw == "SÍ" {
+        se_realizo_raw = "SI".to_string();
     }
+    let mut se_realizo = se_realizo_raw.clone();
+
+    let raw_motivo = if !get_str("motivo").is_empty() {
+        get_str("motivo")
+    } else {
+        get_str("motivos")
+    };
+    let raw_obs_limpia = limpiar_observacion_vacia(get_str("observaciones"));
+
+    // Snapshot crudo del LLM (antes de heurísticas deterministas SI/NO, motivo y observaciones)
+    let raw_llm_snap = AudienciaInput {
+        radicado: radicado.clone(),
+        tipo: if !tipo_otra.is_empty() {
+            tipo_otra.clone()
+        } else {
+            tipo_audiencia.clone()
+        },
+        fecha: fecha.clone(),
+        hora: if !hora.is_empty() && !minuto.is_empty() {
+            format!("{}:{}", hora, minuto)
+        } else {
+            String::new()
+        },
+        juzgado: normalizar_juzgado_catalogo(&raw_juzgado, juzgados_usuario),
+        realizada: se_realizo_raw.clone(),
+        motivo: mapear_motivo_a_indice(&raw_motivo)
+            .map(|i| MOTIVOS_LABELS[i].to_string())
+            .unwrap_or_default(),
+        observaciones: raw_obs_limpia.clone(),
+    };
 
     let texto_norm = quitar_tildes(&texto.to_lowercase());
     let dice_si_realizada = [
@@ -2846,10 +3087,19 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
         se_realizo = "SI".to_string();
         regla_realizacion_fijada = true;
     } else if dice_si_realizada && tiene_motivo_explicito_fracaso {
-        // Caso contradictorio de legacy-python: dice "Sí" pero narra que fracasó
-        se_realizo = "NO".to_string();
-        regla_realizacion_fijada = true;
-    } else if detectar_patron_fracaso_con_preferencias(&texto_norm, &pref_efectiva) {
+        if heur_activa("patron_fracaso") {
+            if se_realizo != "NO" {
+                heuristicas_aplicadas.push("patron_fracaso".to_string());
+            }
+            se_realizo = "NO".to_string();
+            regla_realizacion_fijada = true;
+        }
+    } else if heur_activa("patron_fracaso")
+        && detectar_patron_fracaso_con_preferencias(&texto_norm, &pref_efectiva)
+    {
+        if se_realizo != "NO" {
+            heuristicas_aplicadas.push("patron_fracaso".to_string());
+        }
         se_realizo = "NO".to_string();
         regla_realizacion_fijada = true;
     }
@@ -2862,18 +3112,16 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
                 && motor_pred.realizadas_clases_vistas >= 2
                 && motor_pred.realizada_soporte_clase >= 5
                 && motor_pred.realizada_confianza >= 0.90
-                && motor_pred.knn_realizada_acuerdo;
+                && motor_pred.knn_realizada_acuerdo
+                && heur_activa("override_local_realizada");
             if (!valido_llm && motor_pred.realizada_confianza >= 0.55) || override_seguro {
+                if se_realizo != *pred_r {
+                    heuristicas_aplicadas.push("override_local_realizada".to_string());
+                }
                 se_realizo = pred_r.clone();
             }
         }
     }
-
-    let raw_motivo = if !get_str("motivo").is_empty() {
-        get_str("motivo")
-    } else {
-        get_str("motivos")
-    };
 
     let (motivo_inferido, motivos_secundarios) = inferir_motivos(texto);
     let mut motivo_final = String::new();
@@ -2891,13 +3139,12 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
             }
         }
 
-        // Arbitraje local sobre un motivo ya válido del LLM: exige consenso LogReg + k-NN,
-        // soporte balanceado en varias clases y ausencia de drift en el campo.
         let override_motivo_seguro = !motor_pred.drift_motivo
             && motor_pred.motivos_clases_vistas >= 2
             && motor_pred.motivo_soporte_clase >= 3
             && motor_pred.motivo_confianza >= 0.90
-            && motor_pred.knn_motivo_acuerdo;
+            && motor_pred.knn_motivo_acuerdo
+            && heur_activa("override_local_motivo");
         if override_motivo_seguro {
             if let Some(ref pred_m) = motor_pred.motivo {
                 if let Some(idx) = mapear_motivo_a_indice(pred_m) {
@@ -2909,26 +3156,33 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
                         "Juez" | "Fiscalía" | "Usuario" | "INPEC" | "Víctima" | "ICBF"
                     );
                     if !(es_reaccion && hay_causa_principal_expl) {
+                        if motivo_final != candidato {
+                            heuristicas_aplicadas.push("override_local_motivo".to_string());
+                        }
                         motivo_final = candidato.to_string();
                     }
                 }
             }
         }
 
-        // Invariante Defensoría 1: abogado contractual/privado/def. confianza -> Defensor Confianza
-        if motivo_final == "Defensor Público" && detectar_defensor_confianza(&texto_norm) {
+        if motivo_final == "Defensor Público"
+            && detectar_defensor_confianza(&texto_norm)
+            && heur_activa("invariante_defensor_confianza")
+        {
             motivo_final = "Defensor Confianza".to_string();
+            heuristicas_aplicadas.push("invariante_defensor_confianza".to_string());
         }
 
-        // Invariante Defensoría 2: causa principal prevalece sobre reacción del defensor
         if matches!(
             motivo_final.as_str(),
             "Defensor Público" | "Defensor Confianza"
         ) && matches!(
             motivo_inferido.as_str(),
             "Juez" | "Fiscalía" | "Usuario" | "INPEC" | "Víctima" | "ICBF"
-        ) {
+        ) && heur_activa("invariante_causa_principal")
+        {
             motivo_final = motivo_inferido.clone();
+            heuristicas_aplicadas.push("invariante_causa_principal".to_string());
         }
     }
 
@@ -2938,16 +3192,22 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
     let p_reprog = pref.incluir_reprogramacion_alpha
         / (pref.incluir_reprogramacion_alpha + pref.incluir_reprogramacion_beta).max(1.0);
 
-    let mut observaciones = limpiar_observacion_vacia(get_str("observaciones"));
-    if p_causas_sec >= 0.45 && !motivos_secundarios.is_empty() {
+    let mut observaciones = raw_obs_limpia;
+    if p_causas_sec >= 0.45
+        && !motivos_secundarios.is_empty()
+        && heur_activa("inyectar_causas_secundarias")
+    {
         let extra = format!("Causas secundarias: {}", motivos_secundarios.join(", "));
-        if observaciones.is_empty() {
-            observaciones = extra;
-        } else if !observaciones.contains("Causas secundarias") {
-            observaciones = format!("{}; {}", observaciones, extra);
+        if !observaciones.contains("Causas secundarias") {
+            observaciones = if observaciones.is_empty() {
+                extra
+            } else {
+                format!("{}; {}", observaciones, extra)
+            };
+            heuristicas_aplicadas.push("inyectar_causas_secundarias".to_string());
         }
     }
-    if se_realizo == "NO" && p_reprog >= 0.45 {
+    if se_realizo == "NO" && p_reprog >= 0.45 && heur_activa("inyectar_reprogramacion") {
         let fechas_reprog = extraer_fechas_reprogramacion(texto);
         if !fechas_reprog.is_empty()
             && !observaciones
@@ -2955,13 +3215,58 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
                 .contains(&fechas_reprog.to_lowercase())
         {
             let extra = format!("Reprogramada para: {}", fechas_reprog);
-            if observaciones.is_empty() {
-                observaciones = extra;
+            observaciones = if observaciones.is_empty() {
+                extra
             } else {
-                observaciones = format!("{}; {}", observaciones, extra);
-            }
+                format!("{}; {}", observaciones, extra)
+            };
+            heuristicas_aplicadas.push("inyectar_reprogramacion".to_string());
         }
     }
+
+    let salida_final_aud = AudienciaInput {
+        radicado: radicado.clone(),
+        tipo: if !tipo_otra.is_empty() {
+            tipo_otra.clone()
+        } else {
+            tipo_audiencia.clone()
+        },
+        fecha: fecha.clone(),
+        hora: if !hora.is_empty() && !minuto.is_empty() {
+            format!("{}:{}", hora, minuto)
+        } else {
+            String::new()
+        },
+        juzgado: juzgado.clone(),
+        realizada: se_realizo.clone(),
+        motivo: motivo_final.clone(),
+        observaciones: observaciones.clone(),
+    };
+
+    let eval_conf = evaluar_confianza_y_suficiencia(
+        memoria_base,
+        memoria_local,
+        texto,
+        &salida_final_aud,
+        Some(&motor_pred),
+        &pref_efectiva,
+        defensor,
+    );
+    let pregunta_final = if eval_conf.banda_triaje != "listo_revisar" {
+        if !pregunta_llm.is_empty() {
+            pregunta_llm
+        } else if !eval_conf.razones_incertidumbre.is_empty() {
+            format!(
+                "{} ¿Deseas completar los datos o descartarlo por falta de información?",
+                eval_conf.razones_incertidumbre.join(" ")
+            )
+        } else {
+            "Este texto parece incompleto; ¿deseas completar los campos faltantes o descartarlo?"
+                .to_string()
+        }
+    } else {
+        pregunta_llm
+    };
 
     AiAudienciaOutput {
         radicado,
@@ -2977,6 +3282,14 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
         reglas_inyectadas,
         ejemplos_inyectados,
         prediccion_local: Some(motor_pred),
+        raw_llm: Some(raw_llm_snap),
+        heuristicas_aplicadas,
+        confianza_global: eval_conf.confianza_global,
+        confianza_por_campo: eval_conf.confianza_por_campo,
+        campos_baja_confianza: eval_conf.campos_baja_confianza,
+        prob_subible: eval_conf.prob_subible,
+        banda_triaje: eval_conf.banda_triaje,
+        pregunta_falta_info: pregunta_final,
     }
 }
 
@@ -2985,6 +3298,7 @@ pub(crate) fn detectar_motivos_autoverificacion(
     raw_json: &Value,
     candidatos: &CandidatosPrompt,
     motor_pred: &PrediccionLocalResumen,
+    pref_efectiva: &PreferenciasEstilo,
 ) -> Vec<String> {
     let mut motivos = Vec::new();
     let get_s = |k: &str| {
@@ -2995,6 +3309,26 @@ pub(crate) fn detectar_motivos_autoverificacion(
             .trim()
             .to_string()
     };
+
+    let juzgado_llm = get_s("juzgado");
+    if !juzgado_llm.is_empty() && !texto_contiene_indicio_juzgado(texto) {
+        motivos.push(format!(
+            "El borrador incluyó juzgado='{}', pero el texto no menciona juzgado, sigla ni despacho judicial; debe quedar vacío (\"\").",
+            juzgado_llm
+        ));
+    }
+
+    let p_reprog = prob_preferencia(
+        pref_efectiva.incluir_reprogramacion_alpha,
+        pref_efectiva.incluir_reprogramacion_beta,
+    );
+    let obs_llm = get_s("observaciones");
+    if p_reprog < 0.45 && observacion_contiene_reprogramacion_futura(&obs_llm) {
+        motivos.push(
+            "La política aprendida omite fechas/avisos de reprogramación futura en observaciones; reescribe observaciones manteniendo solo motivo o hecho central sin fecha ni cita futura."
+                .to_string(),
+        );
+    }
 
     let mut realizada_llm = get_s("se_realizo").to_uppercase();
     if realizada_llm == "SÍ" {
@@ -3097,45 +3431,29 @@ pub(crate) fn autoverificacion_modifico_campos(borrador: &Value, verificado: &Va
     })
 }
 
-pub async fn extraer_datos_audiencia_ia(texto: &str) -> Result<AiAudienciaOutput, String> {
-    extraer_datos_audiencia_ia_con_defensor(texto, None).await
+pub(crate) struct ContextoExtraccionDefensor {
+    pub memoria_local: MemoriaAprendizaje,
+    pub memoria_base: &'static MemoriaAprendizaje,
+    pub settings: AppSettings,
+    pub priors: IndicePriorsExcel,
+    pub motor: MotorEstadisticoLocal,
+    pub system_prompt: String,
+    pub pref_efectiva: PreferenciasEstilo,
+    pub defensor: Option<String>,
+    pub cache_key: Option<String>,
+    pub modelo_actual: String,
 }
 
-pub async fn extraer_datos_audiencia_ia_con_defensor(
-    texto: &str,
+pub(crate) fn preparar_contexto_extraccion_defensor(
     defensor: Option<&str>,
-) -> Result<AiAudienciaOutput, String> {
-    if texto.trim().is_empty() {
-        return Err("Ingresa el texto de la audiencia para procesar.".to_string());
-    }
-
-    let current_year = Local::now().year();
-    let texto_pre = expandir_abreviaciones_y_compacto(texto, current_year);
-    let (contexto_aprendizaje, reglas_inyectadas, ejemplos_inyectados) =
-        obtener_contexto_prompt_con_traza_y_defensor(texto, defensor);
-
+) -> ContextoExtraccionDefensor {
     let memoria_local = cargar_memoria_local_snapshot();
     let memoria_base = memoria_base_embebida();
     let settings = cargar_settings();
     let priors = cargar_priors_actuales();
-    let candidatos = seleccionar_candidatos_prompt_con_base_para_defensor(
-        &texto_pre,
-        memoria_base,
-        &memoria_local,
-        &settings,
-        &priors,
-        defensor,
-    );
     let motor = MotorEstadisticoLocal::entrenar_desde_memorias_para_defensor(
         memoria_base,
         &memoria_local,
-        defensor,
-    );
-    let motor_pred = motor.predecir_con_base_para_defensor(
-        texto,
-        memoria_base,
-        &memoria_local,
-        &priors,
         defensor,
     );
     let top_juzgados = crate::excel::top_juzgados_frecuentes_defensor(
@@ -3149,44 +3467,116 @@ pub async fn extraer_datos_audiencia_ia_con_defensor(
         } else {
             (None, None, Vec::new())
         };
-
+    let pref_efectiva =
+        preferencias_efectivas_con_base_para_defensor(memoria_base, &memoria_local, defensor);
     let system_prompt = construir_system_prompt_extraccion(
         &settings.tipos_audiencia,
         &top_juzgados,
         resumen_general.as_deref(),
         resumen_defensor.as_deref(),
         &hechos_semanticos,
+        &pref_efectiva,
     );
+    let def_key_norm = defensor
+        .map(normalizar_clave_defensor)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "general".to_string());
+    let cache_key = Some(format!(
+        "lokus-ext-{}",
+        def_key_norm.replace(' ', "-")
+    ));
+    let modelo_actual = if settings.provider == "gemini" {
+        format!("gemini:{}", settings.gemini_model.trim())
+    } else {
+        format!("openai:{}", settings.openai_model.trim())
+    };
+    ContextoExtraccionDefensor {
+        memoria_local,
+        memoria_base,
+        settings,
+        priors,
+        motor,
+        system_prompt,
+        pref_efectiva,
+        defensor: defensor.map(|s| s.to_string()),
+        cache_key,
+        modelo_actual,
+    }
+}
+
+pub(crate) async fn extraer_datos_audiencia_con_contexto(
+    texto: &str,
+    ctx: &ContextoExtraccionDefensor,
+) -> Result<AiAudienciaOutput, String> {
+    if texto.trim().is_empty() {
+        return Err("Ingresa el texto de la audiencia para procesar.".to_string());
+    }
+
+    let current_year = Local::now().year();
+    let texto_pre = expandir_abreviaciones_y_compacto(texto, current_year);
+    let def_ref = ctx.defensor.as_deref();
+    let (contexto_aprendizaje, reglas_inyectadas, ejemplos_inyectados) =
+        formatear_contexto_prompt_con_detalle_para_defensor(
+            texto,
+            ctx.memoria_base,
+            &ctx.memoria_local,
+            Some(&ctx.modelo_actual),
+            def_ref,
+        );
+
+    let candidatos = seleccionar_candidatos_prompt_con_base_para_defensor(
+        &texto_pre,
+        ctx.memoria_base,
+        &ctx.memoria_local,
+        &ctx.settings,
+        &ctx.priors,
+        def_ref,
+    );
+    let motor_pred = ctx.motor.predecir_con_base_para_defensor(
+        texto,
+        ctx.memoria_base,
+        &ctx.memoria_local,
+        &ctx.priors,
+        def_ref,
+    );
+
     let user_prompt = construir_prompt_usuario_extraccion(
         &texto_pre,
         current_year,
         &contexto_aprendizaje,
         Some(&candidatos),
     );
-    let (mut raw_json, _, mut uso_total) = consultar_json_proveedor_con_opciones(
+    let (mut raw_json, _, mut uso_total) = consultar_json_proveedor_con_cache(
         &user_prompt,
-        &system_prompt,
+        &ctx.system_prompt,
         None,
         Some("low"),
         Some(esquema_extraccion_audiencia_openai()),
         Some(esquema_extraccion_audiencia_gemini()),
+        ctx.cache_key.as_deref(),
     )
     .await?;
 
-    let motivos_duda =
-        detectar_motivos_autoverificacion(texto, &raw_json, &candidatos, &motor_pred);
+    let motivos_duda = detectar_motivos_autoverificacion(
+        texto,
+        &raw_json,
+        &candidatos,
+        &motor_pred,
+        &ctx.pref_efectiva,
+    );
     let hubo_autoverificacion = !motivos_duda.is_empty();
     let mut autoverificacion_cambio = false;
     if hubo_autoverificacion {
         let prompt_verif =
             construir_prompt_verificacion_audiencia(&user_prompt, &raw_json, &motivos_duda);
-        if let Ok((verificado, _, uso_verif)) = consultar_json_proveedor_con_opciones(
+        if let Ok((verificado, _, uso_verif)) = consultar_json_proveedor_con_cache(
             &prompt_verif,
-            &system_prompt,
+            &ctx.system_prompt,
             None,
             Some("low"),
             Some(esquema_extraccion_audiencia_openai()),
             Some(esquema_extraccion_audiencia_gemini()),
+            ctx.cache_key.as_deref(),
         )
         .await
         {
@@ -3203,19 +3593,70 @@ pub async fn extraer_datos_audiencia_ia_con_defensor(
         autoverificacion_cambio,
     );
 
-    Ok(arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
+    Ok(arbitrar_salida_hibrida_con_base_catalogos_y_pred(
         texto,
         &raw_json,
-        memoria_base,
-        &memoria_local,
-        &priors,
+        ctx.memoria_base,
+        &ctx.memoria_local,
+        &ctx.priors,
         reglas_inyectadas,
         ejemplos_inyectados,
-        &motor,
-        &settings.tipos_audiencia,
-        &settings.juzgados,
-        defensor,
+        motor_pred,
+        &ctx.settings.tipos_audiencia,
+        &ctx.settings.juzgados,
+        def_ref,
     ))
+}
+
+pub(crate) async fn segmentar_texto_masivo_con_llm(texto: &str) -> Result<Vec<String>, String> {
+    let prompt = format!(
+        "Divide el siguiente texto continuo en bloques individuales de audiencias/diligencias judiciales.\n\
+         Devuelve ÚNICAMENTE un JSON válido: {{\"anclas\": [\"primeras 40 letras EXACTAS de cada audiencia en orden\", ...]}}.\n\
+         No resumas ni cambies el texto; copia los primeros caracteres literales de inicio de cada caso distinto.\n\n{}",
+        texto.chars().take(12000).collect::<String>()
+    );
+    let (val, _, _) = consultar_json_proveedor_con_opciones(
+        &prompt,
+        "Eres un segmentador preciso de registros judiciales. Devuelve JSON {\"anclas\": string[]}.",
+        Some(1200),
+        Some("low"),
+        None,
+        None,
+    )
+    .await?;
+    let anclas: Vec<String> = val
+        .get("anclas")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| s.chars().count() >= 10)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(anclas)
+}
+
+pub async fn extraer_datos_audiencia_ia(texto: &str) -> Result<AiAudienciaOutput, String> {
+    extraer_datos_audiencia_ia_con_defensor(texto, None).await
+}
+
+pub async fn extraer_datos_audiencia_ia_con_defensor(
+    texto: &str,
+    defensor: Option<&str>,
+) -> Result<AiAudienciaOutput, String> {
+    if texto.trim().is_empty() {
+        return Err("Ingresa el texto de la audiencia para procesar.".to_string());
+    }
+    let ctx = tokio::task::spawn_blocking({
+        let def_owned = defensor.map(str::to_string);
+        move || preparar_contexto_extraccion_defensor(def_owned.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Error preparando contexto IA: {}", e))?;
+    extraer_datos_audiencia_con_contexto(texto, &ctx).await
 }
 
 #[cfg(test)]
@@ -4063,7 +4504,7 @@ mod tests {
             "observaciones": "No especificado"
         });
         let out = arbitrar_salida_hibrida_con_catalogos(
-            "Audiencia de verificacion de cumplimiento sin novedad",
+            "Audiencia de verificacion de cumplimiento en Juzgado 1 Penal Municipal sin novedad",
             &raw_sin_tildes,
             &mem,
             &priors,
@@ -4951,9 +5392,11 @@ mod tests {
             Some("Regla general: distinguir causa raiz vs reaccion"),
             Some("Siglas: J1PM => Juzgado 1 Penal Municipal de Valledupar"),
             &["[juzgado] J01PM corresponde a Juzgado 1 Penal Municipal de Valledupar".to_string()],
+            &PreferenciasEstilo::default(),
         );
         assert!(sys.contains("DESPACHOS MÁS FRECUENTES DE ESTE DEFENSOR"));
-        assert!(sys.contains("Juzgado 1 Penal Municipal de Valledupar (18 usos)"));
+        assert!(sys.contains("- Juzgado 1 Penal Municipal de Valledupar"));
+        assert!(!sys.contains("(18 usos)"));
         assert!(sys.contains("PLAYBOOK / PERFIL SINTÉTICO DEL DEFENSOR"));
         assert!(sys.contains("HECHOS SEMÁNTICOS APRENDIDOS"));
         assert!(sys.contains("J01PM corresponde a Juzgado 1 Penal Municipal de Valledupar"));
@@ -4999,7 +5442,8 @@ mod tests {
                 "Fiscal no compareció a audiencia",
                 &raw_coincide,
                 &cands,
-                &pred_clara
+                &pred_clara,
+                &PreferenciasEstilo::default(),
             )
             .is_empty()
         );
@@ -5014,6 +5458,7 @@ mod tests {
             &raw_discrepa,
             &cands,
             &pred_clara,
+            &PreferenciasEstilo::default(),
         );
         assert!(dudas.len() >= 2, "dudas={:?}", dudas);
     }
@@ -5147,5 +5592,109 @@ mod tests {
             "observaciones": ""
         });
         assert!(autoverificacion_modifico_campos(&borrador, &corregido));
+    }
+
+    #[test]
+    fn test_rl_cero_alucinacion_juzgado_politica_observaciones_y_critico() {
+        use crate::models::ProcesoHabitual;
+        // 1) Regla estricta anti-alucinación: si la nota NO menciona juzgado/sigla/despacho judicial,
+        //    ni una alucinación del LLM ("Juzgado 3 Penal del Circuito") ni proc_vinculado lo rellenan.
+        let mem = MemoriaAprendizaje::default();
+        let mut priors = IndicePriorsExcel::default();
+        let motor = MotorEstadisticoLocal::entrenar_desde_memorias(&mem, &mem);
+        priors.procesos_por_numero.insert(
+            "200016001075202600010".into(),
+            ProcesoHabitual {
+                radicado_completo: "JUAN PEREZ - 200016001075202600010".into(),
+                juzgado_habitual: "Juzgado 3 Penal del Circuito".into(),
+                tipo_habitual: "Audiencia concentrada".into(),
+                defensor_habitual: "Defensor Prueba".into(),
+                frecuencia: 5,
+                procesado_habitual: "JUAN PEREZ".into(),
+                ultima_fecha: "05/11/2026".into(),
+                ultima_tipo: "Audiencia concentrada".into(),
+                ultima_realizada: "SI".into(),
+                ultimo_motivo: String::new(),
+            },
+        );
+        let raw_alucinado = json!({
+            "radicado": "JUAN PEREZ - 200016001075202600010",
+            "tipo_audiencia": "Audiencia concentrada",
+            "fecha": "10/11/2026",
+            "hora": "09",
+            "minuto": "00",
+            "juzgado": "Juzgado 3 Penal del Circuito",
+            "se_realizo": "SI",
+            "motivo": "",
+            "observaciones": ""
+        });
+        let nota_sin_juzgado = "55- El día 10 de noviembre de 2026, me conecté para realizar audiencia concentrada del señor JUAN PEREZ, RADICADO 200016001075202600010; el despacho estaba ocupado";
+        let out_limpio = arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
+            nota_sin_juzgado,
+            &raw_alucinado,
+            &mem,
+            &mem,
+            &priors,
+            Vec::new(),
+            Vec::new(),
+            &motor,
+            &[],
+            &[],
+            Some("Defensor Prueba"),
+        );
+        assert_eq!(
+            out_limpio.juzgado, "",
+            "Si la nota no menciona juzgado ni sigla, el juzgado alucinado o heredado debe quedar vacío"
+        );
+
+        // 2) System prompt dinámico cambia Regla 7 cuando PreferenciasEstilo omite fechas de reprogramación (< 0.45)
+        let pref_sin_reprog = PreferenciasEstilo {
+            incluir_reprogramacion_alpha: 2.0,
+            incluir_reprogramacion_beta: 6.0,
+            ..Default::default()
+        };
+        let sys_omitir = construir_system_prompt_extraccion(
+            &[],
+            &[("Juzgado 3 Penal del Circuito".into(), 12)],
+            None,
+            None,
+            &[],
+            &pref_sin_reprog,
+        );
+        assert!(sys_omitir.contains("PROHIBIDO INVENTAR JUZGADO"));
+        assert!(
+            sys_omitir.contains("PROHIBIDO INCLUIR FECHAS FUTURAS"),
+            "System prompt debe prohibir fechas futuras cuando p_reprog < 0.45: {}",
+            sys_omitir
+        );
+        assert!(!sys_omitir.contains("Incluye fechas de reprogramación, aplazamiento o prórroga"));
+
+        // 3) Crítico de autoverificación dispara ante juzgado sin sustento textual y ante fecha de reprogramación prohibida
+        let cands = CandidatosPrompt::default();
+        let pred = PrediccionLocalResumen::default();
+        let raw_doble_fallo = json!({
+            "radicado": "JUAN PEREZ - 200016001075202600010",
+            "juzgado": "Juzgado 3 Penal del Circuito",
+            "se_realizo": "NO",
+            "motivo": "Fiscalía",
+            "observaciones": "Aplazada; se reprogramó para el 15/12/2026"
+        });
+        let dudas = detectar_motivos_autoverificacion(
+            nota_sin_juzgado,
+            &raw_doble_fallo,
+            &cands,
+            &pred,
+            &pref_sin_reprog,
+        );
+        assert!(
+            dudas.iter().any(|d| d.contains("no menciona juzgado")),
+            "El crítico debe detectar juzgado sin sustento en el texto: {:?}",
+            dudas
+        );
+        assert!(
+            dudas.iter().any(|d| d.contains("reprogramación futura")),
+            "El crítico debe detectar fecha futura prohibida en observaciones: {:?}",
+            dudas
+        );
     }
 }

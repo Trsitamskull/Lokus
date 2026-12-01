@@ -78,6 +78,43 @@ function mockTauriInit(opts = {}) {
           ultima_actualizacion: "2026-11-24T10:00:00-05:00",
         },
       ];
+  let ambitoDiagnosticoActual = "*";
+  let heuristicasMock = [
+    {
+      id: "inyectar_reprogramacion",
+      ambito: "*",
+      categoria: "observaciones",
+      texto: "Añadir 'Reprogramada para: ...' automáticamente en observaciones",
+      activo: true,
+      estado: "predeterminada",
+      confianza: 0.8,
+    },
+    {
+      id: "mantener_cto",
+      ambito: "*",
+      categoria: "juzgado",
+      texto: "Conservar la sigla 'CTO' / 'Cto' sin expandirla automáticamente",
+      activo: true,
+      estado: "predeterminada",
+      confianza: 0.9,
+    },
+  ];
+  let completitudMock = [
+    { campo: "radicado", tasa_presencia: 0.96, muestras: 14, modo_usuario: "auto" },
+    { campo: "juzgado", tasa_presencia: 0.88, muestras: 14, modo_usuario: "auto" },
+    { campo: "hora", tasa_presencia: 0.72, muestras: 14, modo_usuario: "auto" },
+  ];
+  let aliasValidadosMock = [
+    {
+      campo: "juzgado",
+      entrada_norm: "j3m valledupar",
+      canonico: "Juzgado 3 Penal Municipal de Valledupar",
+      defensor_alcance: "laura gomez",
+      aciertos: 4,
+    },
+  ];
+  let loteMasivoMock = null;
+  let registrosSheetCount = 1;
   let driveConectado = Boolean(opts?.driveConectadoInicial);
   let driveEmail = opts?.driveEmailInicial || "";
   let driveNombre = opts?.driveNombreInicial || "";
@@ -171,7 +208,9 @@ function mockTauriInit(opts = {}) {
         se_fija_aplazamiento_prob: 0.5,
         instalada_reprogramada_si_prob: 0.4,
       },
-      alias_validados: [],
+      alias_validados: aliasValidadosMock.filter(
+        (a) => ambitoDiagnosticoActual === "*" || a.defensor_alcance === ambitoDiagnosticoActual
+      ),
       reglas_destacadas: [
         {
           id: "base-1",
@@ -220,6 +259,57 @@ function mockTauriInit(opts = {}) {
         tokens_cacheados_total: 7200,
       },
       tasa_respuesta_aclaraciones: 0.8,
+      ambito_activo: ambitoDiagnosticoActual,
+      criterios_dinamicos: [
+        ...hechosSemanticos
+          .filter((h) => h.activo !== false && (ambitoDiagnosticoActual === "*" || h.ambito === "*" || h.ambito === ambitoDiagnosticoActual))
+          .map((h) => ({
+            id: h.id,
+            tipo_objeto: "hecho",
+            ambito: h.ambito || "*",
+            categoria: h.categoria || "general",
+            texto: h.contenido,
+            origen: h.origen || "aclaracion_usuario",
+            activo: true,
+            estado: "activo",
+            confianza: h.confianza ?? 0.9,
+            puede_editar: true,
+            puede_pausar: false,
+            puede_invertir: false,
+            puede_olvidar: true,
+            puede_mover: true,
+          })),
+        ...playbookItems
+          .filter((it) => it.activo !== false && (ambitoDiagnosticoActual === "*" || it.ambito === "*" || it.ambito === ambitoDiagnosticoActual))
+          .map((it) => ({
+            id: it.id,
+            tipo_objeto: "playbook",
+            ambito: it.ambito || "*",
+            categoria: it.seccion || "general",
+            texto: it.texto,
+            origen: "playbook",
+            activo: true,
+            estado: "activo",
+            confianza: 0.85,
+            puede_editar: true,
+            puede_pausar: true,
+            puede_invertir: false,
+            puede_olvidar: true,
+            puede_mover: true,
+          })),
+        ...heuristicasMock.map((h) => ({
+          ...h,
+          tipo_objeto: "heuristica",
+          ambito: ambitoDiagnosticoActual,
+          origen: "heuristica_adaptativa",
+          puede_editar: false,
+          puede_pausar: true,
+          puede_invertir: true,
+          puede_olvidar: false,
+          puede_mover: false,
+        })),
+      ],
+      completitud_campos: completitudMock,
       defensores_resumen: [
         {
           clave: "laura gomez",
@@ -270,8 +360,21 @@ function mockTauriInit(opts = {}) {
     consolidarMemoriaIa: [],
     exportarPaquete: [],
     importarPaquete: [],
+    agregarHechoIa: [],
     eliminarHechoIa: [],
     eliminarItemPlaybookIa: [],
+    diagnosticoIa: [],
+    gestionarCriterioIa: [],
+    eliminarAliasIa: [],
+    configurarCompletitudCampoIa: [],
+    reiniciarMemoriaAmbito: [],
+    masivoPreparar: [],
+    masivoEnviar: [],
+    masivoRechazar: [],
+    masivoConfirmarDuplicado: [],
+    masivoEditarEnviado: [],
+    masivoDeshacer: [],
+    masivoReevaluar: [],
     drive: [],
   };
 
@@ -629,7 +732,67 @@ function mockTauriInit(opts = {}) {
           return opts?.iaCustomResponse ? { ...baseResp, ...opts.iaCustomResponse } : baseResp;
         }
         case "cmd_diagnostico_aprendizaje_ia":
+          window.__LOKUS_TEST_CALLS__.diagnosticoIa.push(args);
+          ambitoDiagnosticoActual = String(args?.ambito || "*").trim() || "*";
           return construirDiagnostico();
+        case "cmd_gestionar_criterio_ia": {
+          window.__LOKUS_TEST_CALLS__.gestionarCriterioIa.push(args);
+          const { accion, tipoObjeto, id, textoNuevo, ambitoNuevo } = args;
+          if (tipoObjeto === "heuristica") {
+            heuristicasMock = heuristicasMock.map((h) =>
+              h.id === id
+                ? {
+                    ...h,
+                    activo: accion === "reactivar" ? true : accion === "pausar" ? false : !h.activo,
+                    estado: accion === "pausar" ? "pausada_usuario" : "activa_usuario",
+                  }
+                : h
+            );
+          } else if (tipoObjeto === "hecho") {
+            if (accion === "olvidar" || accion === "eliminar") {
+              hechosSemanticos = hechosSemanticos.filter((h) => h.id !== id);
+            } else if (accion === "editar" && textoNuevo) {
+              hechosSemanticos = hechosSemanticos.map((h) =>
+                h.id === id ? { ...h, contenido: String(textoNuevo).trim(), origen: "usuario_directo" } : h
+              );
+            } else if (accion === "mover_ambito" && ambitoNuevo) {
+              hechosSemanticos = hechosSemanticos.map((h) =>
+                h.id === id ? { ...h, ambito: ambitoNuevo } : h
+              );
+            }
+          } else if (tipoObjeto === "playbook") {
+            if (accion === "olvidar" || accion === "eliminar") {
+              playbookItems = playbookItems.filter((p) => p.id !== id);
+            } else if (accion === "editar" && textoNuevo) {
+              playbookItems = playbookItems.map((p) =>
+                p.id === id ? { ...p, texto: String(textoNuevo).trim() } : p
+              );
+            }
+          }
+          return construirDiagnostico();
+        }
+        case "cmd_eliminar_alias_ia": {
+          window.__LOKUS_TEST_CALLS__.eliminarAliasIa.push(args);
+          aliasValidadosMock = aliasValidadosMock.filter(
+            (a) => !(a.campo === args.campo && a.entrada_norm === args.entradaNorm && a.canonico === args.canonico)
+          );
+          return construirDiagnostico();
+        }
+        case "cmd_configurar_completitud_campo_ia": {
+          window.__LOKUS_TEST_CALLS__.configurarCompletitudCampoIa.push(args);
+          completitudMock = completitudMock.map((c) =>
+            c.campo === args.campo ? { ...c, modo_usuario: args.modo } : c
+          );
+          return construirDiagnostico();
+        }
+        case "cmd_reiniciar_memoria_ambito": {
+          window.__LOKUS_TEST_CALLS__.reiniciarMemoriaAmbito.push(args);
+          const amb = String(args?.ambito || ambitoDiagnosticoActual || "*").trim() || "*";
+          hechosSemanticos = hechosSemanticos.filter((h) => (h.ambito || "*") !== amb);
+          playbookItems = playbookItems.filter((p) => (p.ambito || "*") !== amb);
+          aliasValidadosMock = aliasValidadosMock.filter((a) => (a.defensor_alcance || "*") !== amb);
+          return construirDiagnostico();
+        }
         case "cmd_consolidar_memoria_ia": {
           window.__LOKUS_TEST_CALLS__.consolidarMemoriaIa.push(args);
           consolidacionesTotales += 1;
@@ -839,6 +1002,24 @@ function mockTauriInit(opts = {}) {
             ia_consolidaciones_nuevas: 0,
           };
         }
+        case "cmd_agregar_hecho_ia": {
+          window.__LOKUS_TEST_CALLS__.agregarHechoIa.push(args);
+          hechosSemanticos = [
+            {
+              id: `hs_usr_${hechosSemanticos.length + 1}`,
+              ambito: args.ambito || "*",
+              categoria: args.categoria || "general",
+              contenido: String(args.contenido || "").trim(),
+              origen: "usuario_directo",
+              confianza: 1.0,
+              activo: true,
+              fecha_creacion: "2026-11-30T19:30:00Z",
+              ultima_vez_confirmado: "2026-11-30T19:30:00Z",
+            },
+            ...hechosSemanticos,
+          ];
+          return construirDiagnostico();
+        }
         case "cmd_eliminar_hecho_ia": {
           window.__LOKUS_TEST_CALLS__.eliminarHechoIa.push(args);
           hechosSemanticos = hechosSemanticos.filter((h) => h.id !== args.hechoId);
@@ -945,6 +1126,277 @@ function mockTauriInit(opts = {}) {
             resumen_mensaje: "Drive al día: 1 planilla subida · IA sincronizada (2 cambios)",
           };
         }
+        case "cmd_sincronizar_drive_al_cerrar": {
+          if (!driveConectado || !driveAutoSync) return false;
+          window.__LOKUS_TEST_CALLS__.drive.push({
+            cmd: "sincronizar_al_cerrar",
+            forzar: Boolean(args?.forzar),
+          });
+          if (Number(opts?.delayCloseSyncMs) > 0) {
+            await new Promise((r) => setTimeout(r, Number(opts.delayCloseSyncMs)));
+          }
+          driveUltimaSync = "2026-11-24T11:59:00-05:00";
+          return true;
+        }
+        case "cmd_obtener_capacidad_planilla":
+          return {
+            registros_actuales: registrosSheetCount,
+            capacidad_maxima: 100,
+            disponibles: Math.max(0, 100 - registrosSheetCount),
+          };
+        case "cmd_obtener_lote_masivo_activo":
+          return loteMasivoMock;
+        case "cmd_preparar_lote_masivo": {
+          window.__LOKUS_TEST_CALLS__.masivoPreparar.push(args);
+          loteMasivoMock = {
+            id: "lote-test-1",
+            creado: "2026-12-01T08:00:00-05:00",
+            archivo_destino: args.archivoDestino,
+            defensor: defensoresPorArchivo[args.archivoDestino] || "Dra. Laura Gómez",
+            fuente_nombre: args.archivoNombre || "Texto pegado",
+            incluirDupBadge: String(args.textoDirecto || "").includes("DUPLICADO_CON_BADGE"),
+            incluirFaltaConRadicado: String(args.textoDirecto || "").includes("FALTA_HORA_CON_RAD"),
+            total_casos: 3,
+            procesados: 0,
+            ediciones_desde_ultima_reevaluacion: 0,
+            casos: [],
+          };
+          return loteMasivoMock;
+        }
+        case "cmd_procesar_lote_masivo": {
+          const destino = loteMasivoMock?.archivo_destino || archivos[0];
+          const conDupBadge = Boolean(loteMasivoMock?.incluirDupBadge);
+          const conFaltaRad = Boolean(loteMasivoMock?.incluirFaltaConRadicado);
+          loteMasivoMock = {
+            id: "lote-test-1",
+            creado: "2026-12-01T08:00:00-05:00",
+            archivo_destino: destino,
+            defensor: defensoresPorArchivo[destino] || "Dra. Laura Gómez",
+            fuente_nombre: loteMasivoMock?.fuente_nombre || "Texto pegado",
+            total_casos: 3,
+            procesados: 3,
+            ediciones_desde_ultima_reevaluacion: 0,
+            casos: [
+              {
+                id: "c-alta",
+                indice: 0,
+                texto_original: "Caso 1 completo: Juicio oral radicado 200016001075202600111 CARLOS RUIZ en Juzgado 1 Penal del Circuito, realizada SI.",
+                estado: "por_revisar",
+                confianza_porcentaje: 94,
+                campos_dudosos: [],
+                posible_falta_info: false,
+                pregunta_falta_info: "",
+                archivo_destino: destino,
+                prediccion: {
+                  radicado: "200016001075202600111 CARLOS RUIZ",
+                  tipo: "Audiencia de juicio oral",
+                  fecha: "19/01/2026",
+                  hora: "09:00",
+                  juzgado: "Juzgado 1 Penal del Circuito de Valledupar",
+                  realizada: "SI",
+                  motivo: "",
+                  observaciones: "Práctica testimonial.",
+                },
+              },
+              {
+                id: "c-media",
+                indice: 1,
+                texto_original: "Caso 2 dudoso: Preparatoria radicado 200016001075202600222 MARIA PAZ sin juez.",
+                estado: "por_revisar",
+                confianza_porcentaje: 71,
+                campos_dudosos: ["juzgado"],
+                posible_falta_info: false,
+                pregunta_falta_info: "",
+                posible_duplicado: conDupBadge
+                  ? {
+                      numero: 18,
+                      fila_excel: 24,
+                      radicado: "200016001075202600222 MARIA PAZ",
+                      fecha: "19/01/2026",
+                      hora: "14:00",
+                      tipo: "Audiencia preparatoria",
+                      juzgado: "Juzgado 2 Penal del Circuito de Valledupar",
+                    }
+                  : null,
+                archivo_destino: destino,
+                prediccion: {
+                  radicado: "200016001075202600222 MARIA PAZ",
+                  tipo: "Audiencia preparatoria",
+                  fecha: "19/01/2026",
+                  hora: "14:00",
+                  juzgado: "Juzgado 2 Penal del Circuito de Valledupar",
+                  realizada: "NO",
+                  motivo: "Juez",
+                  observaciones: "Sin disponibilidad.",
+                },
+              },
+              {
+                id: "c-falta",
+                indice: 2,
+                texto_original: "Caso 3 incompleto: Nota breve de seguimiento.",
+                estado: "falta_info",
+                confianza_porcentaje: 32,
+                campos_dudosos: conFaltaRad ? ["hora"] : ["radicado", "juzgado"],
+                posible_falta_info: true,
+                pregunta_falta_info: conFaltaRad
+                  ? "Falta hora en la nota."
+                  : "Falta radicado y despacho para poder subir este caso.",
+                archivo_destino: destino,
+                prediccion: {
+                  radicado: conFaltaRad ? "200016001075202600333 PEDRO DIAZ" : "",
+                  tipo: "Otra",
+                  fecha: "19/01/2026",
+                  hora: "",
+                  juzgado: conFaltaRad ? "Juzgado 1 Penal" : "",
+                  realizada: "SI",
+                  motivo: "",
+                  observaciones: "",
+                },
+              },
+            ],
+          };
+          return loteMasivoMock;
+        }
+        case "cmd_enviar_caso_masivo": {
+          window.__LOKUS_TEST_CALLS__.masivoEnviar.push(args);
+          if (args.casoId === "c-media" && !args.permitirDuplicado) {
+            throw (
+              "POSIBLE_DUPLICADO:" +
+              JSON.stringify({
+                numero: 1,
+                radicado: "200016001075202600001 JUAN PEREZ",
+                fecha: "10/10/2026",
+                hora: "14:30",
+                tipo: "Audiencia de juicio oral",
+                juzgado: "Juzgado 1 Penal",
+              })
+            );
+          }
+          registrosSheetCount += 1;
+          const com = String(args.comentarioUsuario || "").trim();
+          loteMasivoMock = {
+            ...loteMasivoMock,
+            ediciones_desde_ultima_reevaluacion: loteMasivoMock.ediciones_desde_ultima_reevaluacion + (com ? 1 : 0),
+            casos: loteMasivoMock.casos.map((c) =>
+              c.id === args.casoId
+                ? {
+                    ...c,
+                    estado: "enviado",
+                    prediccion: args.datosFinales,
+                    comentario_usuario: com || c.comentario_usuario || "",
+                    huella_excel: `h-${c.id}`,
+                  }
+                : c
+            ),
+          };
+          return {
+            lote: loteMasivoMock,
+            totales: {
+              num_registros: registrosSheetCount,
+              total_si: registrosSheetCount,
+              total_no: 0,
+              totales_motivos: [0, 0, 0, 0, 0, 0, 0, 0],
+            },
+            capacidad: {
+              registros_actuales: registrosSheetCount,
+              capacidad_maxima: 100,
+              disponibles: 100 - registrosSheetCount,
+            },
+          };
+        }
+        case "cmd_rechazar_caso_masivo": {
+          window.__LOKUS_TEST_CALLS__.masivoRechazar.push(args);
+          loteMasivoMock = {
+            ...loteMasivoMock,
+            ediciones_desde_ultima_reevaluacion: loteMasivoMock.ediciones_desde_ultima_reevaluacion + 1,
+            casos: loteMasivoMock.casos.map((c) =>
+              c.id === args.casoId ? { ...c, estado: "descartado" } : c
+            ),
+          };
+          return loteMasivoMock;
+        }
+        case "cmd_confirmar_duplicado_masivo": {
+          window.__LOKUS_TEST_CALLS__.masivoConfirmarDuplicado.push(args);
+          const com = String(args.comentarioUsuario || "").trim();
+          loteMasivoMock = {
+            ...loteMasivoMock,
+            ediciones_desde_ultima_reevaluacion:
+              loteMasivoMock.ediciones_desde_ultima_reevaluacion + (com ? 1 : 0),
+            casos: loteMasivoMock.casos.map((c) =>
+              c.id === args.casoId
+                ? {
+                    ...c,
+                    estado: "descartado_duplicado",
+                    comentario_usuario: com || c.comentario_usuario || "",
+                  }
+                : c
+            ),
+          };
+          return loteMasivoMock;
+        }
+        case "cmd_editar_recien_enviado_masivo": {
+          window.__LOKUS_TEST_CALLS__.masivoEditarEnviado.push(args);
+          loteMasivoMock = {
+            ...loteMasivoMock,
+            casos: loteMasivoMock.casos.map((c) =>
+              c.id === args.casoId
+                ? {
+                    ...c,
+                    prediccion: args.datosFinales,
+                    comentario_usuario: args.comentarioUsuario || c.comentario_usuario || "",
+                  }
+                : c
+            ),
+          };
+          return {
+            lote: loteMasivoMock,
+            totales: {
+              num_registros: registrosSheetCount,
+              total_si: registrosSheetCount,
+              total_no: 0,
+              totales_motivos: [0, 0, 0, 0, 0, 0, 0, 0],
+            },
+            capacidad: {
+              registros_actuales: registrosSheetCount,
+              capacidad_maxima: 100,
+              disponibles: 100 - registrosSheetCount,
+            },
+          };
+        }
+        case "cmd_deshacer_envio_masivo": {
+          window.__LOKUS_TEST_CALLS__.masivoDeshacer.push(args);
+          registrosSheetCount = Math.max(0, registrosSheetCount - 1);
+          loteMasivoMock = {
+            ...loteMasivoMock,
+            casos: loteMasivoMock.casos.map((c) =>
+              c.id === args.casoId ? { ...c, estado: "por_revisar", huella_excel: null } : c
+            ),
+          };
+          return {
+            lote: loteMasivoMock,
+            totales: {
+              num_registros: registrosSheetCount,
+              total_si: registrosSheetCount,
+              total_no: 0,
+              totales_motivos: [0, 0, 0, 0, 0, 0, 0, 0],
+            },
+            capacidad: {
+              registros_actuales: registrosSheetCount,
+              capacidad_maxima: 100,
+              disponibles: 100 - registrosSheetCount,
+            },
+          };
+        }
+        case "cmd_reevaluar_pendientes_masivo":
+          window.__LOKUS_TEST_CALLS__.masivoReevaluar.push(args);
+          loteMasivoMock = {
+            ...loteMasivoMock,
+            ediciones_desde_ultima_reevaluacion: 0,
+          };
+          return loteMasivoMock;
+        case "cmd_limpiar_lote_masivo":
+          loteMasivoMock = null;
+          return null;
         default:
           return null;
       }
@@ -1052,13 +1504,50 @@ test.describe("Lokus UI smoke checks", () => {
     await expect(carpeta2026Row.locator(".folder-active-dot")).toBeVisible();
 
     // Colapsar y expandir barra lateral en escritorio con botón visible y Ctrl+B
+    const medirTopbar = async () =>
+      page.evaluate(() => {
+        const nav = document.querySelector(".topbar-nav")?.getBoundingClientRect();
+        const sb = document.querySelector(".sidebar-toggle-btn")?.getBoundingClientRect();
+        const right = document.querySelector(".header-right")?.getBoundingClientRect();
+        const widths = Array.from(document.querySelectorAll(".topbar-tab")).map(
+          (el) => el.getBoundingClientRect().width
+        );
+        return {
+          navWidth: nav?.width ?? 0,
+          gapLeft: (nav?.left ?? 0) - (sb?.right ?? 0),
+          gapRight: (right?.left ?? 0) - (nav?.right ?? 0),
+          widthSpread: Math.max(...widths) - Math.min(...widths),
+        };
+      });
+
+    const topbarAbierto = await medirTopbar();
+    expect(topbarAbierto.widthSpread).toBeLessThanOrEqual(1.5);
+    expect(topbarAbierto.gapLeft).toBeGreaterThanOrEqual(0);
+    expect(topbarAbierto.gapLeft).toBeLessThanOrEqual(16);
+    expect(topbarAbierto.gapRight).toBeGreaterThanOrEqual(0);
+    expect(topbarAbierto.gapRight).toBeLessThanOrEqual(16);
+
     const toggleSidebarBtn = page.locator(".sidebar-toggle-btn");
     await expect(toggleSidebarBtn).toHaveAttribute("aria-expanded", "true");
     await toggleSidebarBtn.click();
     await expect(page.locator(".desktop-frame")).toHaveClass(/sidebar-collapsed/);
     await expect(toggleSidebarBtn).toHaveAttribute("aria-expanded", "false");
+
+    await expect
+      .poll(async () => (await medirTopbar()).navWidth - topbarAbierto.navWidth)
+      .toBeGreaterThan(150);
+    const topbarCerrado = await medirTopbar();
+    expect(topbarCerrado.widthSpread).toBeLessThanOrEqual(1.5);
+    expect(topbarCerrado.gapLeft).toBeGreaterThanOrEqual(0);
+    expect(topbarCerrado.gapLeft).toBeLessThanOrEqual(16);
+    expect(topbarCerrado.gapRight).toBeGreaterThanOrEqual(0);
+    expect(topbarCerrado.gapRight).toBeLessThanOrEqual(16);
+
     await page.keyboard.press("Control+b");
     await expect(page.locator(".desktop-frame")).not.toHaveClass(/sidebar-collapsed/);
+    await expect
+      .poll(async () => Math.abs((await medirTopbar()).navWidth - topbarAbierto.navWidth))
+      .toBeLessThan(2);
 
     // Acceso directo al defensor desde .active-doc-bar
     await page.locator(".active-doc-defensor-btn").click();
@@ -1210,14 +1699,15 @@ test.describe("Lokus UI smoke checks", () => {
     ).toBeVisible();
     await expect(page.locator(".ia-status-banner")).toContainText("Sin clave API");
     await page.getByRole("tab", { name: /Aprendizaje y memoria/i }).click();
-    await expect(page.getByRole("heading", { level: 3, name: "Precisión por campo" })).toBeVisible();
-    await expect(page.getByRole("heading", { level: 3, name: "Criterios aprendidos" })).toBeVisible();
-    await expect(page.getByRole("heading", { level: 3, name: "Modelos evaluados" })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 3, name: "Enséñale una instrucción a la IA" })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 3, name: /Reglas y ajustes activos/i })).toBeVisible();
     await expect(page.locator(".ia-kpi-strip")).toContainText("86%");
     await expect(page.locator(".ia-kpi-strip")).toContainText("Perfiles de defensores");
     await expect(page.locator(".ia-kpi-strip")).toContainText("14 conexiones de juzgados");
-    await expect(page.locator(".ia-prefs-list")).toContainText("instalada y reprogramada");
-    await expect(page.locator(".ia-prefs-list")).toContainText("40%");
+
+    await page.locator("summary.ia-perf-summary").click();
+    await expect(page.getByRole("heading", { level: 3, name: "Precisión por campo" })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 3, name: "Modelos evaluados" })).toBeVisible();
     const tablaCampos = page.locator(".ia-diag-table");
     await expect(tablaCampos).toContainText("Realizada (SI/NO)");
     await expect(tablaCampos.locator(".ia-diag-pill.is-ok")).toContainText("Confiable");
@@ -1225,15 +1715,21 @@ test.describe("Lokus UI smoke checks", () => {
     await expect(tablaCampos).toContainText("Hora");
     await expect(tablaCampos.locator(".ia-diag-pill.is-neutral")).toContainText("Sin datos");
     await expect(tablaCampos).toContainText("—");
+
+    await page.locator("summary.ia-tech-summary").click();
+    await expect(
+      page.getByRole("heading", { level: 3, name: "Anulación manual de campos en Masivos (opcional)" })
+    ).toBeVisible();
+    await expect(page.locator(".ia-completeness-list")).toContainText("Presente en el 96% de tus casos");
     await expect(
       page
-        .locator(".ia-diag-section")
-        .filter({ hasText: "Reglas y abreviaciones en memoria" })
+        .locator(".ia-advanced-details .ia-diag-section")
+        .filter({ hasText: "Reglas internas en memoria" })
         .locator(".ia-diag-rules-list")
     ).toContainText("CTO");
     await expect(page.getByRole("button", { name: "Consolidar perfil del defensor" })).toBeDisabled();
     await expect(page.getByRole("button", { name: "Consolidar reglas generales" })).toBeDisabled();
-    await expect(page.getByRole("button", { name: "Recargar datos" })).toBeEnabled();
+    await expect(page.getByRole("button", { name: /^Recargar/i })).toBeEnabled();
     await page.getByRole("button", { name: "Cancelar" }).click();
 
     // Cambio de tema y verificación de no desbordamiento horizontal en tema claro
@@ -1655,10 +2151,10 @@ test.describe("Lokus UI smoke checks", () => {
     await page.locator(".ai-config-trigger").click();
     await expect(page.locator(".ia-status-banner")).toContainText("Conectado");
     const chkConsolidacion = page.getByRole("checkbox", {
-      name: /Organizar memoria automáticamente/i,
+      name: /Organizar lo aprendido automáticamente/i,
     });
     const chkResumen = page.getByRole("checkbox", {
-      name: /Usar resúmenes aprendidos al autocompletar/i,
+      name: /Recordar tu estilo al llenar audiencias/i,
     });
     await expect(chkConsolidacion).toBeVisible();
     await expect(chkConsolidacion).toBeChecked();
@@ -1687,7 +2183,7 @@ test.describe("Lokus UI smoke checks", () => {
     await expect(kpiStrip).toContainText("Listo para resumir");
 
     await page.locator("summary.ia-tech-summary").click();
-    const metricsRow = page.locator(".ia-tech-details .ia-diag-metrics-row");
+    const metricsRow = page.locator(".ia-advanced-details .ia-diag-metrics-row").last();
     await expect(metricsRow).toContainText("Presión global");
     await expect(metricsRow).toContainText("1.45");
     await expect(metricsRow).toContainText("Resp. a preguntas");
@@ -1700,7 +2196,7 @@ test.describe("Lokus UI smoke checks", () => {
     await btnConsGen.click();
     const panelAprendizaje = page.locator("#ia-panel-aprendizaje");
     await expect(
-      page.getByRole("heading", { level: 3, name: "Perfiles resumidos" })
+      page.getByRole("heading", { level: 4, name: "Perfiles resumidos" })
     ).toBeVisible();
     await expect(panelAprendizaje).toContainText("General (todos los defensores)");
     await expect(panelAprendizaje).toContainText("Criterio transversal consolidado");
@@ -2332,20 +2828,65 @@ test.describe("Lokus UI smoke checks", () => {
     await expect(dialog.getByRole("button", { name: "gpt-6-luna", exact: true })).toBeVisible();
 
     await dialog.getByRole("tab", { name: /Aprendizaje y memoria/i }).click();
+    await expect(dialog.getByText("Reglas y ajustes activos (4)")).toBeVisible();
+    await expect(dialog.getByText("Anulación manual de campos en Masivos (opcional)")).toBeHidden();
+    await expect(dialog.getByText("Mencionar reprogramación en observaciones")).toHaveCount(0);
+
+    // Pausar/invertir una heurística dinámica
+    await dialog.getByRole("button", { name: "Pausar o invertir heurística" }).first().click();
+
+    // Agregar criterio en categoría completitud, editarlo y olvidarlo por ámbito
+    await dialog.getByLabel("Campo del criterio").selectOption("completitud");
+    await dialog
+      .getByLabel("Nuevo criterio permanente para la IA")
+      .fill("No incluir fechas de aplazamiento en observaciones");
+    await dialog.getByRole("button", { name: "Guardar criterio" }).click();
+    await expect(dialog.getByText("No incluir fechas de aplazamiento en observaciones").first()).toBeVisible();
+    await expect(dialog.getByText("Fijado por ti").first()).toBeVisible();
+
+    await dialog.getByRole("button", { name: "Editar criterio" }).first().click();
+    await dialog.getByLabel("Editar texto del criterio").fill("Regla editada sin fecha futura en observaciones");
+    await dialog.getByRole("button", { name: "Guardar edición de criterio" }).click();
+    await expect(dialog.getByText("Regla editada sin fecha futura en observaciones").first()).toBeVisible();
+
+    // Abrir detalles técnicos avanzados y verificar Playbook, hechos, eficiencia y anulación manual
+    await dialog.locator("summary.ia-tech-summary").click();
+    await expect(dialog.getByText("Anulación manual de campos en Masivos (opcional)")).toBeVisible();
+    const grupoHora = dialog.getByRole("group", { name: "Modo de completitud para Hora" });
+    await grupoHora.getByRole("button", { name: "Exigir" }).click();
     await expect(dialog.getByText("Eficiencia de caché y verificación")).toBeVisible();
     await expect(dialog.getByText("60%")).toBeVisible();
-    await expect(dialog.getByText(/J1PM en Valledupar equivale/)).toBeVisible();
-    await expect(dialog.getByText(/En observaciones resumir causa principal/)).toBeVisible();
+    await expect(dialog.getByText(/J1PM en Valledupar equivale/).first()).toBeVisible();
+    await expect(dialog.getByText(/En observaciones resumir causa principal/).first()).toBeVisible();
 
     await dialog.getByRole("button", { name: "Retirar ítem del Playbook" }).click();
     await expect(dialog.getByText(/J1PM en Valledupar equivale/)).toHaveCount(0);
 
-    await dialog.getByRole("button", { name: "Olvidar hecho aprendido" }).click();
+    await dialog
+      .locator(".ia-advanced-details .ia-facts-section .ia-diag-rule-item", {
+        hasText: "En observaciones resumir causa principal",
+      })
+      .getByRole("button", { name: "Olvidar hecho aprendido" })
+      .click();
     await expect(dialog.getByText(/En observaciones resumir causa principal/)).toHaveCount(0);
+
+    // Olvidar alias y cambiar ámbito a Dra. Laura Gómez + reiniciar ámbito
+    await dialog.getByRole("button", { name: "Olvidar abreviación j3m valledupar" }).click();
+    await expect(dialog.getByText(/j3m valledupar/)).toHaveCount(0);
+
+    await dialog.getByLabel("Ámbito de memoria de la IA").selectOption("laura gomez");
+    await dialog.getByRole("button", { name: "Reiniciar ámbito" }).click();
+    await dialog.getByRole("button", { name: "Confirmar reinicio" }).click();
 
     const calls = await page.evaluate(() => window.__LOKUS_TEST_CALLS__);
     expect(calls.eliminarItemPlaybookIa).toHaveLength(1);
     expect(calls.eliminarHechoIa).toHaveLength(1);
+    expect(calls.gestionarCriterioIa.length).toBeGreaterThanOrEqual(2);
+    expect(calls.configurarCompletitudCampoIa).toEqual([
+      { ambito: null, campo: "hora", modo: "exigir" },
+    ]);
+    expect(calls.eliminarAliasIa).toHaveLength(1);
+    expect(calls.reiniciarMemoriaAmbito).toEqual([{ ambito: "laura gomez" }]);
 
     expect(errors).toEqual([]);
   });
@@ -2375,6 +2916,15 @@ test.describe("Lokus UI smoke checks", () => {
     await dialog.getByRole("button", { name: "Sincronizar ahora" }).click();
     await expect(dialog.getByRole("button", { name: "Desconectar cuenta" })).toBeVisible();
 
+    // Al cerrar / pasar a segundo plano con auto_sync activo debe disparar sincronización al cerrar
+    await page.evaluate(() => window.__lokusOnAppBackground?.(true));
+    await expect
+      .poll(async () => {
+        const list = await page.evaluate(() => window.__LOKUS_TEST_CALLS__.drive);
+        return list.map((c) => c.cmd);
+      })
+      .toContain("sincronizar_al_cerrar");
+
     await dialog.getByRole("button", { name: "Desconectar cuenta" }).click();
     await expect(dialog.getByRole("button", { name: "Conectar cuenta de Google" })).toBeVisible();
 
@@ -2383,6 +2933,7 @@ test.describe("Lokus UI smoke checks", () => {
       "conectar",
       "sincronizar",
       "sincronizar",
+      "sincronizar_al_cerrar",
       "desconectar",
     ]);
 
@@ -2425,6 +2976,403 @@ test.describe("Lokus UI smoke checks", () => {
 
     await dialog.locator(".modal-footer").getByRole("button", { name: "Cerrar" }).click();
     await expect(dialog).toBeHidden();
+
+    expect(errors).toEqual([]);
+  });
+
+  test("Procesos Masivos segmenta, ordena de mayor a menor seguridad, permite comentar, enviar, editar y deshacer", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(msg.text());
+    });
+
+    await page.addInitScript(mockTauriInit, { configured: true });
+    await page.goto("/");
+
+    await page.getByRole("tab", { name: /Procesos Masivos/i }).click();
+    await expect(page.getByRole("heading", { level: 2, name: "Procesos Masivos" })).toBeVisible();
+    await expect(page.locator(".masivo-cap-pill")).toContainText("1/100");
+    await expect(page.locator(".masivo-cap-pill")).toContainText("99 libres");
+
+    await page
+      .getByLabel("Texto con múltiples audiencias")
+      .fill("Caso 1 completo...\n\nCaso 2 dudoso...\n\nCaso 3 incompleto...");
+    await page.getByRole("button", { name: "Analizar lote" }).click();
+
+    const tarjetasRevisar = page.locator(".masivo-case-card");
+    await expect(tarjetasRevisar).toHaveCount(2);
+    await expect(tarjetasRevisar.nth(0)).toContainText("94% seguridad");
+    await expect(tarjetasRevisar.nth(1)).toContainText("71% seguridad");
+
+    // Comentar opcional y enviar el caso #1 individualmente (pasa a Recién enviados)
+    await tarjetasRevisar.nth(0).getByRole("button", { name: "Comentar" }).click();
+    await tarjetasRevisar
+      .nth(0)
+      .getByLabel(/Comentario opcional para la IA caso #1/i)
+      .fill("Excelente extracción");
+    await tarjetasRevisar.nth(0).getByRole("button", { name: "Enviar" }).click();
+
+    await expect(page.locator(".masivo-case-card")).toHaveCount(1);
+    await expect(page.locator(".masivo-cap-pill")).toContainText("2/100");
+
+    // Revisar pestaña Falta información y descartar caso incompleto (sin radicado NO muestra Enviar así)
+    await page.getByRole("tab", { name: /Falta información/i }).click();
+    await expect(page.getByText(/Falta radicado y despacho/i)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Enviar así" })).toHaveCount(0);
+    await page.getByRole("button", { name: "Confirmar falta de info" }).click();
+    await expect(page.getByText("No hay casos retenidos por falta de información.")).toBeVisible();
+
+    // Ir a Recién enviados, editar registro en planilla y luego deshacer el envío
+    await page.getByRole("tab", { name: /Recién enviados/i }).click();
+    await expect(page.getByText('Nota enviada a IA: "Excelente extracción"')).toBeVisible();
+    await page.getByRole("button", { name: "Editar en planilla" }).click();
+    const editDialog = page.locator("dialog[open]");
+    await expect(editDialog).toBeVisible();
+    await editDialog.getByLabel("Observaciones").fill("Editado desde Recién enviados.");
+    await editDialog.getByRole("button", { name: "Guardar cambios" }).click();
+    await expect(editDialog).toBeHidden();
+
+    await page.getByRole("button", { name: "Deshacer envío" }).click();
+    await expect(page.locator(".masivo-cap-pill")).toContainText("1/100");
+
+    const calls = await page.evaluate(() => window.__LOKUS_TEST_CALLS__);
+    expect(calls.masivoPreparar).toHaveLength(1);
+    expect(calls.masivoEnviar).toHaveLength(1);
+    expect(calls.masivoEnviar[0].comentarioUsuario).toBe("Excelente extracción");
+    expect(calls.masivoRechazar).toHaveLength(1);
+    expect(calls.masivoEditarEnviado).toHaveLength(1);
+    expect(calls.masivoDeshacer).toHaveLength(1);
+
+    expect(errors).toEqual([]);
+  });
+
+  test("Procesos Masivos detecta duplicados al guardar/enviar y permite añadir juzgados y tipos nuevos", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(msg.text());
+    });
+
+    await page.addInitScript(mockTauriInit, { configured: true });
+    await page.goto("/");
+
+    await page.getByRole("tab", { name: /Procesos Masivos/i }).click();
+    await page.locator('.masivo-upload-bar input[type="file"]').setInputFiles([
+      { name: "acta1.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4\n1\n") },
+      { name: "acta2.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4\n2\n") },
+    ]);
+    await expect(page.locator(".masivo-file-chip")).toHaveCount(2);
+    await expect(page.locator(".masivo-file-chip").nth(0)).toContainText("acta1.pdf");
+    await expect(page.locator(".masivo-file-chip").nth(1)).toContainText("acta2.pdf");
+    await page.getByRole("button", { name: "Analizar lote" }).click();
+
+    const tarjetasRevisar = page.locator(".masivo-case-card");
+    await expect(tarjetasRevisar).toHaveCount(2);
+
+    // Verificar que en tarjetas sin posible_duplicado NO aparece el botón "Sí, duplicado"
+    await expect(tarjetasRevisar.nth(0).getByRole("button", { name: "Sí, duplicado" })).toHaveCount(0);
+    await expect(tarjetasRevisar.nth(1).getByRole("button", { name: "Sí, duplicado" })).toHaveCount(0);
+
+    // Intentar enviar caso-2 directo dispara POSIBLE_DUPLICADO y abre modal con advertencia
+    await tarjetasRevisar.nth(1).getByRole("button", { name: "Enviar" }).click();
+
+    const editDialog = page.locator("dialog[open]");
+    await expect(editDialog).toBeVisible();
+    await expect(editDialog.getByText(/Posible audiencia duplicada/i)).toBeVisible();
+    await expect(editDialog.getByRole("button", { name: "Sí, duplicado" })).toBeVisible();
+    await expect(editDialog.getByRole("button", { name: "Guardar de todas formas" })).toBeVisible();
+
+    // Verificar que los nuevos catálogos base incorporados aparecen disponibles en el modal
+    await editDialog.locator("#masivo-tipo").click();
+    await expect(editDialog.getByRole("option", { name: "Audiencia de conexidad" })).toBeVisible();
+    await editDialog.getByRole("option", { name: /Otra \(escribir nuevo o usar solo aquí\)/i }).click();
+    await editDialog
+      .getByLabel("Especificar nuevo tipo de audiencia")
+      .fill("Audiencia de control masivo");
+    await editDialog.getByRole("button", { name: "Guardar nuevo tipo en mi lista" }).click();
+    await expect(editDialog.locator("#masivo-tipo")).toContainText("Audiencia de control masivo");
+    await expect(editDialog.getByText(/Posible audiencia duplicada/i)).toBeVisible();
+
+    // Añadir nuevo Juzgado desde "Otra" usando + (y verificar juzgado base 801)
+    await editDialog.locator("#masivo-juzgado").click();
+    await expect(
+      editDialog.getByRole("option", {
+        name: "Juzgado 801 Penal Municipal con Función de Conocimiento Transitorio de Valledupar",
+      })
+    ).toBeVisible();
+    await editDialog.getByRole("option", { name: /Otra \(escribir nuevo o usar solo aquí\)/i }).click();
+    await editDialog
+      .getByLabel("Escribir nombre completo del juzgado")
+      .fill("Juzgado 99 Penal Masivo");
+    await editDialog.getByRole("button", { name: "Guardar nuevo juzgado en mi lista" }).click();
+    await expect(editDialog.locator("#masivo-juzgado")).toContainText("Juzgado 99 Penal Masivo");
+
+    // Confirmar guardado como duplicado
+    await editDialog.getByRole("button", { name: "Guardar de todas formas" }).click();
+    await expect(editDialog).toBeHidden();
+    await expect(page.locator(".masivo-cap-pill")).toContainText("2/100");
+
+    const calls = await page.evaluate(() => window.__LOKUS_TEST_CALLS__);
+    expect(calls.masivoPreparar[0].archivos?.map((a) => a.nombre)).toEqual(["acta1.pdf", "acta2.pdf"]);
+    const enviosCaso2 = calls.masivoEnviar.filter((c) => c.casoId === "c-media");
+    expect(enviosCaso2).toHaveLength(2);
+    expect(enviosCaso2[0].permitirDuplicado).toBe(false);
+    expect(enviosCaso2[1].permitirDuplicado).toBe(true);
+    expect(enviosCaso2[1].datosFinales.tipo).toBe("Audiencia de control masivo");
+    expect(enviosCaso2[1].datosFinales.juzgado).toBe("Juzgado 99 Penal Masivo");
+
+    expect(errors).toEqual([]);
+  });
+
+  test("Android móvil (390x844 y 360x780): Procesos Masivos, modal, botón Atrás nativo y Aprendizaje IA sin desbordamiento", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.addInitScript(() => {
+      window.LokusAndroid = {
+        isAvailable: () => true,
+        setTheme: () => {},
+      };
+    });
+    await page.addInitScript(mockTauriInit, { configured: true });
+    await page.goto("/");
+
+    // 1. Verificar que las 4 pestañas principales caben y son simétricas sin desbordamiento en 390px
+    const navCheck = await page.evaluate(() => {
+      const tabs = Array.from(document.querySelectorAll(".topbar-tab")).map((el) => {
+        const r = el.getBoundingClientRect();
+        return {
+          text: el.textContent?.trim(),
+          left: r.left,
+          right: r.right,
+          width: r.width,
+          height: r.height,
+        };
+      });
+      const widths = tabs.map((t) => t.width);
+      const heights = tabs.map((t) => t.height);
+      return {
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        widthSpread: Math.max(...widths) - Math.min(...widths),
+        heightSpread: Math.max(...heights) - Math.min(...heights),
+        tabs,
+      };
+    });
+    expect(navCheck.overflow).toBe(false);
+    expect(navCheck.tabs).toHaveLength(4);
+    expect(navCheck.widthSpread).toBeLessThanOrEqual(1.5);
+    expect(navCheck.heightSpread).toBeLessThanOrEqual(1.5);
+    for (const t of navCheck.tabs) {
+      expect(t.left).toBeGreaterThanOrEqual(0);
+      expect(t.right).toBeLessThanOrEqual(391);
+      expect(t.height).toBeGreaterThanOrEqual(40);
+    }
+
+    // 2. Ir a Procesos Masivos, adjuntar PDF con nombre largo y analizar lote
+    await page.getByRole("tab", { name: /Procesos Masivos/i }).click();
+    await page.locator('.masivo-upload-bar input[type="file"]').setInputFiles([
+      {
+        name: "INFORME_DEL_20_DE_OCTUBRE_AL_20_DE_NOVIEMBRE_2026_DEFENSORIA_PUBLICA.pdf",
+        mimeType: "application/pdf",
+        buffer: Buffer.from("%PDF-1.4\n1\n"),
+      },
+    ]);
+    const chipBox = await page.locator(".masivo-file-chip").boundingBox();
+    expect(chipBox).not.toBeNull();
+    expect(chipBox.x + chipBox.width).toBeLessThanOrEqual(390);
+
+    await page.getByRole("button", { name: "Analizar lote" }).click();
+    await expect(page.locator(".masivo-case-card")).toHaveCount(2);
+
+    const masivoMetrics = await page.evaluate(() => {
+      const btns = Array.from(
+        document.querySelectorAll(".masivo-case-card:first-of-type .masivo-case-actions .btn")
+      ).map((b) => b.getBoundingClientRect().height);
+      return {
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        minBtnHeight: Math.min(...btns),
+      };
+    });
+    expect(masivoMetrics.overflow).toBe(false);
+    expect(masivoMetrics.minBtnHeight).toBeGreaterThanOrEqual(38);
+
+    // 3. Abrir MasivoEditModal en móvil, validar ancho y cerrar con Botón Atrás nativo
+    await page.locator(".masivo-case-card").nth(0).getByRole("button", { name: "Editar" }).click();
+    const editDialog = page.locator("dialog[open]");
+    await expect(editDialog).toBeVisible();
+    const modalMetrics = await editDialog.evaluate((el) => ({
+      right: el.getBoundingClientRect().right,
+      overflow: el.scrollWidth > el.clientWidth + 2,
+    }));
+    expect(modalMetrics.right).toBeLessThanOrEqual(391);
+    expect(modalMetrics.overflow).toBe(false);
+
+    expect(await page.evaluate(() => window.__lokusHandleAndroidBack())).toBe("handled");
+    await expect(editDialog).toBeHidden();
+    await expect(page.getByRole("heading", { level: 2, name: "Procesos Masivos" })).toBeVisible();
+
+    // Segundo Atrás vuelve a Nueva Audiencia
+    expect(await page.evaluate(() => window.__lokusHandleAndroidBack())).toBe("handled");
+    await expect(page.getByRole("tab", { name: /Nueva Audiencia/i })).toHaveAttribute(
+      "aria-selected",
+      "true"
+    );
+
+    // 4. Probar pantalla aún más estrecha (360x780) con Aprendizaje y memoria
+    await page.setViewportSize({ width: 360, height: 780 });
+    await page.locator(".sidebar-toggle-btn").click();
+    await expect(page.locator(".sidebar.mobile-open")).toBeVisible();
+    await page.locator(".ai-config-trigger").click();
+    const iaDialog = page.locator("dialog[open]");
+    await expect(iaDialog).toBeVisible();
+    await iaDialog.getByRole("tab", { name: /Aprendizaje y memoria/i }).click();
+    await iaDialog.locator("summary.ia-tech-summary").click();
+    await expect(
+      iaDialog.getByRole("heading", { level: 3, name: "Anulación manual de campos en Masivos (opcional)" })
+    ).toBeVisible();
+
+    const iaMobileMetrics = await iaDialog.evaluate((el) => {
+      const firstRow = el.querySelector(".ia-completeness-row")?.getBoundingClientRect();
+      const firstLegend = el.querySelector(".ia-mode-legend-item")?.getBoundingClientRect();
+      return {
+        pageOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        dialogOverflow: el.scrollWidth > el.clientWidth + 2,
+        rowRight: firstRow?.right ?? 0,
+        legendRight: firstLegend?.right ?? 0,
+      };
+    });
+    expect(iaMobileMetrics.pageOverflow).toBe(false);
+    expect(iaMobileMetrics.dialogOverflow).toBe(false);
+    expect(iaMobileMetrics.rowRight).toBeLessThanOrEqual(360);
+    expect(iaMobileMetrics.legendRight).toBeLessThanOrEqual(360);
+
+    expect(errors).toEqual([]);
+  });
+
+  test("Android móvil: botón Atrás al salir sincroniza en la nube antes de enviar la app al fondo", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.addInitScript(() => {
+      window.__ANDROID_BG_COUNT__ = 0;
+      window.LokusAndroid = {
+        isAvailable: () => true,
+        setTheme: () => {},
+        moveToBackground: () => {
+          window.__ANDROID_BG_COUNT__ += 1;
+        },
+      };
+    });
+    await page.addInitScript(mockTauriInit, {
+      configured: true,
+      driveConectadoInicial: true,
+      driveAutoSyncInicial: true,
+      driveEmailInicial: "defensora@gmail.com",
+      delayCloseSyncMs: 120,
+    });
+    await page.goto("/");
+
+    // Esperar a que termine la sincronización inicial al abrir
+    await expect
+      .poll(async () => {
+        const calls = await page.evaluate(() => window.__LOKUS_TEST_CALLS__.drive);
+        return calls.filter((c) => c.cmd === "sincronizar").length;
+      })
+      .toBe(1);
+
+    // 1er toque de Atrás en pantalla raíz: retiene para sincronizar, luego llama a moveToBackground()
+    const primerAtras = await page.evaluate(() => window.__lokusHandleAndroidBack());
+    expect(primerAtras).toBe("handled");
+    await expect(page.locator(".toast")).toContainText("Sincronizando en la nube antes de salir...");
+
+    // 2do toque inmediato mientras sincroniza permite salir de inmediato sin atrapar al usuario
+    const segundoAtras = await page.evaluate(() => window.__lokusHandleAndroidBack());
+    expect(segundoAtras).toBe("exit");
+
+    // Verificar que al finalizar la sincronización forzada se envía la app al fondo automáticamente
+    await expect.poll(() => page.evaluate(() => window.__ANDROID_BG_COUNT__)).toBe(1);
+    const closeCalls = await page.evaluate(() =>
+      window.__LOKUS_TEST_CALLS__.drive.filter((c) => c.cmd === "sincronizar_al_cerrar")
+    );
+    expect(closeCalls).toEqual([{ cmd: "sincronizar_al_cerrar", forzar: true }]);
+
+    expect(errors).toEqual([]);
+  });
+
+  test("Procesos Masivos muestra botón 'Sí, duplicado' solo cuando hay posible duplicado y aprende sin escribir en Excel", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    await page.addInitScript(mockTauriInit, { configured: true });
+    await page.goto("/");
+
+    await page.getByRole("tab", { name: /Procesos Masivos/i }).click();
+    await expect(page.locator(".masivo-cap-pill")).toContainText("1/100");
+
+    await page
+      .getByLabel("Texto con múltiples audiencias")
+      .fill("Caso normal...\n\nDUPLICADO_CON_BADGE caso repetido...\n\nFALTA_HORA_CON_RAD");
+    await page.getByRole("button", { name: "Analizar lote" }).click();
+
+    const tarjetas = page.locator(".masivo-case-card");
+    await expect(tarjetas).toHaveCount(2);
+
+    // Caso #1 (sin posible_duplicado) NO debe mostrar el botón "Sí, duplicado"
+    await expect(tarjetas.nth(0).getByRole("button", { name: "Sí, duplicado" })).toHaveCount(0);
+
+    // Caso #2 (con posible_duplicado #18) SÍ debe mostrar la insignia y el botón "Sí, duplicado"
+    const tarjetaDup = tarjetas.nth(1);
+    await expect(tarjetaDup).toContainText("Posible duplicado (#18)");
+    await expect(tarjetaDup.getByRole("button", { name: "Sí, duplicado" })).toBeVisible();
+
+    await tarjetaDup.getByRole("button", { name: "Comentar" }).click();
+    await tarjetaDup
+      .getByLabel(/Comentario opcional para la IA caso #2/i)
+      .fill("Ya estaba anotada en el bloque anterior");
+    await tarjetaDup.getByRole("button", { name: "Sí, duplicado" }).click();
+
+    await expect(page.locator(".masivo-case-card")).toHaveCount(1);
+    await expect(page.locator(".masivo-cap-pill")).toContainText("1/100");
+    await expect(page.locator(".toast")).toContainText("descartado como duplicado");
+
+    // En Falta información, si el caso sí tiene radicado (solo falta hora), permite "Enviar así"
+    await page.getByRole("tab", { name: /Falta información/i }).click();
+    await expect(page.locator(".masivo-case-card")).toContainText("200016001075202600333 PEDRO DIAZ");
+    await page.getByRole("button", { name: "Enviar así" }).click();
+    await expect(page.locator(".masivo-cap-pill")).toContainText("2/100");
+
+    const calls = await page.evaluate(() => window.__LOKUS_TEST_CALLS__);
+    expect(calls.masivoConfirmarDuplicado).toEqual([
+      {
+        casoId: "c-media",
+        comentarioUsuario: "Ya estaba anotada en el bloque anterior",
+      },
+    ]);
+    expect(calls.masivoRechazar).toHaveLength(0);
+    expect(calls.masivoEnviar).toHaveLength(1);
+    expect(calls.masivoEnviar[0].casoId).toBe("c-falta");
 
     expect(errors).toEqual([]);
   });

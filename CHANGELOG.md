@@ -1,5 +1,17 @@
 # Historial de Versiones (Lokus)
 
+## [5.5.0] - 2026-12-01
+
+### Nuevas funciones
+- **Procesos Masivos con lectura nativa de `.pdf`, `.docx`, `.txt` y `.csv`:** Carga simultánea de múltiples archivos y texto pegado, segmentación híbrida (actas judiciales completas, mensajes de WhatsApp y tablas Markdown), detección de posibles duplicados con botón exclusivo **«Sí, duplicado»**, botón directo **«Enviar así»** en *Falta información* para entrenar automáticamente qué combinaciones acepta cada defensor, y creación de nuevos *Juzgados* y *Tipos de audiencia* desde el modal de edición masiva.
+- **Sincronización automática continua con Google Drive:** Respaldo automático en segundo plano cada 20 minutos mientras trabajas, al cerrar la app en escritorio y al pasar a segundo plano o salir con el botón Atrás en Android (sin intervención manual).
+- **Catálogos oficiales ampliados:** Se incorporaron `3` nuevos tipos de audiencia (`30` en total) y `16` nuevos juzgados base (`131` en total).
+
+### Mejoras y funciones modificadas
+- **Interfaz de «Inteligencia Artificial y Aprendizaje» mucho más intuitiva:** Rediseño en español cotidiano con bloques claros (*Enséñale una instrucción a la IA*, *Reglas y ajustes activos* con botones legibles y *Resumir y ordenar memoria* junto a sus *Perfiles resumidos*), dejando las métricas de precisión y los controles técnicos/manuales en acordeones desplegables.
+- **Barra superior de pestañas simétrica y responsiva:** Las pestañas superiores ahora reparten proporcionalmente todo el ancho disponible tanto al abrir como al cerrar el panel lateral, adaptándose con fluidez en escritorio y Android.
+- **Motor de autoaprendizaje IA calibrado y reversible (`docs/AI_LEARNING_PHILOSOPHY.md`):** Calibración escéptica en arranque en frío sin inflación de muestras, aprendizaje específico y aislado por defensor en reglas base y abreviaciones, reversibilidad rápida en el Playbook ante correcciones, aprendizaje orgánico de cuándo un caso cuenta como *Falta información* y memoria técnica centralizada en `docs/memory/`.
+
 ## [5.4.1] - 2026-11-24
 
 ### Corrección de errores (Bugs)

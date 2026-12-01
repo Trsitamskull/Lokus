@@ -16,6 +16,7 @@ config/settings.json
 config/ia_aprendizaje.json*
 config/uso_catalogos.json*
 config/drive_sync.json*
+config/lote_masivo_activo.json*
 *.env
 *.env.*
 *.keystore
@@ -62,3 +63,5 @@ playwright/.cache/
 
 # Archivos de pruebas locales con notas de audiencias
 Archivo_con_audiencias_*.md
+Archivo_con_audiencias_*.txt
+Archivos_reales_para_entrenamiento_masivo/

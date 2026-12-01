@@ -96,6 +96,7 @@
     cargandoRespaldos = false,
     diagnosticoIa = null,
     cargandoDiagnosticoIa = false,
+    ambitoDiagnosticoIa = "*",
     defensorArchivo = "",
     consolidandoIa = false,
     toast = null,
@@ -138,8 +139,13 @@
     onDesconectarDrive = null,
     onSincronizarDrive = null,
     onGuardarConfigDrive = null,
+    onAgregarHechoIa = null,
     onEliminarHechoIa = null,
     onEliminarItemPlaybookIa = null,
+    onGestionarCriterioIa = null,
+    onEliminarAliasIa = null,
+    onConfigurarCompletitudCampoIa = null,
+    onReiniciarMemoriaAmbito = null,
   } = $props();
 
   let sugerenciaNombreCrear = $derived(generarNombrePlanilla(defensorNuevoArchivo));
@@ -1009,7 +1015,7 @@
               <div>
                 <strong>Sincronización automática</strong>
                 <div class="shortcut-hint">
-                  Mantiene sincronizados tu computador y tu celular al abrir Lokus y al guardar cambios.
+                  Mantiene sincronizados tu computador y tu celular al abrir, guardar cambios, cada 20 minutos y al cerrar Lokus.
                 </div>
               </div>
             </label>
@@ -1326,7 +1332,7 @@
                 <div>
                   <strong>Sincronización automática</strong>
                   <div class="shortcut-hint">
-                    Sincroniza en segundo plano al abrir Lokus y después de guardar cambios en tus planillas o aprendizaje de IA.
+                    Sincroniza en segundo plano al abrir Lokus, después de guardar cambios, cada 20 minutos mientras trabajas y al cerrar la aplicación.
                   </div>
                 </div>
               </label>
@@ -1472,12 +1478,18 @@
         bind:mostrarGeminiKey
         {diagnosticoIa}
         {cargandoDiagnosticoIa}
+        {ambitoDiagnosticoIa}
         {defensorArchivo}
         {consolidandoIa}
         {onRefrescarDiagnosticoIa}
         {onConsolidarMemoriaIa}
+        {onAgregarHechoIa}
         {onEliminarHechoIa}
         {onEliminarItemPlaybookIa}
+        {onGestionarCriterioIa}
+        {onEliminarAliasIa}
+        {onConfigurarCompletitudCampoIa}
+        {onReiniciarMemoriaAmbito}
         {onGuardarConfigIa}
         onCerrar={() => (modalActivo = null)}
       />

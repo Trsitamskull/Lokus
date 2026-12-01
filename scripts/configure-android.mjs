@@ -134,6 +134,32 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun notifyJsLifecycle(fnName: String) {
+    val wv = activeWebView ?: return
+    runOnUiThread {
+      if (isFinishing || isDestroyed) return@runOnUiThread
+      wv.evaluateJavascript(
+        "(function(){try{if(typeof window." + fnName + "==='function')window." + fnName + "();}catch(e){}})()",
+        null
+      )
+    }
+  }
+
+  override fun onResume() {
+    super.onResume()
+    notifyJsLifecycle("__lokusOnAppResume")
+  }
+
+  override fun onPause() {
+    notifyJsLifecycle("__lokusOnAppBackground")
+    super.onPause()
+  }
+
+  override fun onStop() {
+    notifyJsLifecycle("__lokusOnAppBackground")
+    super.onStop()
+  }
+
   override fun onDestroy() {
     activeWebView = null
     super.onDestroy()
@@ -267,6 +293,15 @@ class MainActivity : TauriActivity() {
   inner class LokusAndroidBridge {
     @JavascriptInterface
     fun isAvailable(): Boolean = true
+
+    @JavascriptInterface
+    fun moveToBackground() {
+      runOnUiThread {
+        if (!isFinishing && !isDestroyed) {
+          moveTaskToBack(true)
+        }
+      }
+    }
 
     @JavascriptInterface
     fun setTheme(isLight: Boolean) {

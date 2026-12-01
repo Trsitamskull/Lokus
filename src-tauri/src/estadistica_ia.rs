@@ -16,10 +16,13 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::aprendizaje::{
-    aplicar_decaimiento_beta_con_prior_en, calcular_bm25, colapsar_espacios,
-    limite_inferior_bayesiano, ngramas_caracteres, normalizar_ess_par, quitar_tildes,
-    tokenizar_judicial, AliasEstadistico, CampoCorregido, MemoriaAprendizaje,
-    PrediccionLocalResumen, PreferenciasEstilo, MAX_ESS_N, PRIOR_ALIAS_ALPHA, PRIOR_ALIAS_BETA,
+    alias_bloqueado_para_inferencia, aplicar_decaimiento_beta_con_prior_en, calcular_bm25,
+    colapsar_espacios, item_bloqueado_por_reset, limite_inferior_bayesiano, ngramas_caracteres,
+    normalizar_ess_par, observacion_contiene_reprogramacion_futura,
+    perfil_completitud_efectivo_para_defensor, quitar_tildes, tokenizar_judicial,
+    AliasEstadistico, CalibradorOnline, CampoCorregido, MemoriaAprendizaje,
+    PrediccionLocalResumen, PreferenciasEstilo, CAMPOS_AUDIENCIA, MAX_ESS_N, PRIOR_ALIAS_ALPHA,
+    PRIOR_ALIAS_BETA,
 };
 use crate::config::AppSettings;
 use crate::models::{
@@ -378,11 +381,13 @@ impl ComplementNaiveBayes {
 // BM25 k-NN ponderado por similitud
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RegistroHistorico {
     pub texto: String,
     pub tokens: Vec<String>,
     pub salida: AudienciaInput,
+    pub defensor_clave: String,
+    pub timestamp: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -393,18 +398,97 @@ pub struct PrediccionKnn {
     pub juzgado: Option<(String, f64)>,
 }
 
+/// Detecta si el texto fuente contiene alguna mención o sigla explícita de despacho/juzgado.
+/// Evita falso positivo en términos genéricos de contexto ("despacho ocupado", "control de garantías").
+pub(crate) fn texto_contiene_indicio_juzgado(texto: &str) -> bool {
+    if !crate::models::extraer_siglas_cortas_juzgado(texto).is_empty() {
+        return true;
+    }
+    let norm = normalizar_texto_sin_tildes(texto);
+    for tok in norm
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+    {
+        if matches!(
+            tok,
+            "juzgado"
+                | "juzgados"
+                | "jdo"
+                | "jzg"
+                | "tribunal"
+                | "corte"
+                | "promiscuo"
+                | "promiscua"
+                | "circuito"
+                | "municipal"
+                | "especializado"
+                | "especializada"
+                | "cto"
+                | "mpal"
+                | "pcto"
+                | "jpm"
+                | "jpc"
+                | "jpma"
+                | "jpca"
+                | "jpmv"
+                | "jpcv"
+                | "jpms"
+                | "jpmsa"
+                | "jpes"
+        ) {
+            return true;
+        }
+        if tok.starts_with('j')
+            && (3..=8).contains(&tok.len())
+            && tok.as_bytes()[1].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn predecir_knn_bm25(texto: &str, corpus: &[RegistroHistorico], k: usize) -> PrediccionKnn {
+    predecir_knn_bm25_para_defensor(texto, corpus, k, None)
+}
+
+pub fn predecir_knn_bm25_para_defensor(
+    texto: &str,
+    corpus: &[RegistroHistorico],
+    k: usize,
+    defensor_clave: Option<&str>,
+) -> PrediccionKnn {
     if corpus.is_empty() || texto.trim().is_empty() {
         return PrediccionKnn::default();
     }
     let query_tokens = tokenizar_judicial(texto);
     let docs: Vec<Vec<String>> = corpus.iter().map(|r| r.tokens.clone()).collect();
     let scores = calcular_bm25(&query_tokens, &docs);
+    let def_act = defensor_clave
+        .map(normalizar_clave_defensor)
+        .unwrap_or_default();
+    let ahora_dt = chrono::Local::now();
 
     let mut vecinos: Vec<(usize, f64)> = scores
         .into_iter()
         .enumerate()
         .filter(|(_, s)| *s > 0.25)
+        .map(|(idx, s)| {
+            let reg = &corpus[idx];
+            let boost_def = if !def_act.is_empty()
+                && !reg.defensor_clave.is_empty()
+                && coincide_alcance_defensor(&reg.defensor_clave, &def_act)
+            {
+                1.85
+            } else {
+                1.0
+            };
+            let dias = chrono::DateTime::parse_from_rfc3339(&reg.timestamp)
+                .map(|dt| (ahora_dt.signed_duration_since(dt).num_hours().max(0) as f64) / 24.0)
+                .unwrap_or(20.0);
+            let boost_rec = (0.65 + 0.55 * (-dias / 30.0).exp()).clamp(0.65, 1.25);
+            (idx, s * boost_def * boost_rec)
+        })
         .collect();
     vecinos.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     vecinos.truncate(k);
@@ -413,12 +497,17 @@ pub fn predecir_knn_bm25(texto: &str, corpus: &[RegistroHistorico], k: usize) ->
         return PrediccionKnn::default();
     }
 
-    let votar = |extractor: fn(&AudienciaInput) -> String| -> Option<(String, f64)> {
+    let votar = |extractor: fn(&AudienciaInput) -> String, contar_vacios: bool| -> Option<(String, f64)> {
         let mut votos: BTreeMap<String, (f64, String)> = BTreeMap::new();
+        let mut peso_vacio = 0.0;
         let mut total_peso = 0.0;
         for &(idx, peso) in &vecinos {
             let val = extractor(&corpus[idx].salida);
             if val.is_empty() {
+                if contar_vacios {
+                    peso_vacio += peso;
+                    total_peso += peso;
+                }
                 continue;
             }
             let clave = normalizar_texto_sin_tildes(&val);
@@ -432,14 +521,20 @@ pub fn predecir_knn_bm25(texto: &str, corpus: &[RegistroHistorico], k: usize) ->
         votos
             .into_values()
             .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(peso, val)| (val, (peso / total_peso).clamp(0.0, 1.0)))
+            .and_then(|(peso, val)| {
+                if contar_vacios && peso_vacio >= peso {
+                    None
+                } else {
+                    Some((val, (peso / total_peso).clamp(0.0, 1.0)))
+                }
+            })
     };
 
     PrediccionKnn {
-        realizada: votar(|a| a.realizada.trim().to_uppercase()),
-        motivo: votar(|a| a.motivo.trim().to_string()),
-        tipo: votar(|a| a.tipo.trim().to_string()),
-        juzgado: votar(|a| a.juzgado.trim().to_string()),
+        realizada: votar(|a| a.realizada.trim().to_uppercase(), false),
+        motivo: votar(|a| a.motivo.trim().to_string(), false),
+        tipo: votar(|a| a.tipo.trim().to_string(), true),
+        juzgado: votar(|a| a.juzgado.trim().to_string(), true),
     }
 }
 
@@ -1343,8 +1438,38 @@ fn re_pm_explicito() -> Option<&'static Regex> {
     .as_ref()
 }
 
-/// Resuelve ambigüedades AM/PM usando indicadores explícitos + prior empírico de jornada
-/// laboral judicial (07:00–18:00) y frecuencias observadas en `.xlsx`.
+fn detectar_am_pm_ligado_a_hora(lower: &str, h_12: u32) -> (bool, bool) {
+    let Ok(re_local) = Regex::new(&format!(
+        r"(?i)(?:^|[^\d])0?{}(?:\s*[:.]\s*\d{{1,2}}|\s*:)?\s*(?:(a\.?\s*m\.?|am|madrugada|de la manana|en la manana)\b|(p\.?\s*m\.?|pm|tarde|de la tarde|en la tarde|noche|de la noche)\b)",
+        h_12
+    )) else {
+        return (false, false);
+    };
+    let mut am = false;
+    let mut pm = false;
+    for cap in re_local.captures_iter(lower) {
+        if cap.get(1).is_some() {
+            am = true;
+        }
+        if cap.get(2).is_some() {
+            pm = true;
+        }
+    }
+    (am, pm)
+}
+
+fn contiene_otra_hora_con_meridiano(lower: &str) -> bool {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b\d{1,2}(?:\s*[:.]\s*\d{1,2}|\s*:)?\s*(?:a\.?\s*m\.?|p\.?\s*m\.?|am|pm)\b")
+            .ok()
+    })
+    .as_ref()
+    .is_some_and(|re| re.is_match(lower))
+}
+
+/// Resuelve ambigüedades AM/PM usando indicadores explícitos ligados a la hora extraída +
+/// prior empírico de jornada laboral judicial (07:00–18:00) y frecuencias observadas en `.xlsx`.
 pub fn resolver_hora_con_prior(
     hora: &str,
     minuto: &str,
@@ -1364,8 +1489,25 @@ pub fn resolver_hora_con_prior(
     }
 
     let lower = quitar_tildes(&texto.to_lowercase());
-    let tiene_am_explicito = re_am_explicito().is_some_and(|re| re.is_match(&lower));
-    let tiene_pm_explicito = re_pm_explicito().is_some_and(|re| re.is_match(&lower));
+    let h_12 = if h > 12 { h - 12 } else { h };
+    let (am_ligado, pm_ligado) = detectar_am_pm_ligado_a_hora(&lower, h_12);
+    let hay_otra_hora_meridiano = contiene_otra_hora_con_meridiano(&lower);
+
+    // Solo usamos detección global libre cuando no hay otro token horario explícito en el texto
+    // (evita que una fecha de reprogramación "11:30 AM" vuelva AM una audiencia de las "2:30").
+    let (tiene_am_explicito, tiene_pm_explicito) = if am_ligado || pm_ligado {
+        (am_ligado, pm_ligado)
+    } else if !hay_otra_hora_meridiano {
+        (
+            re_am_explicito().is_some_and(|re| re.is_match(&lower)),
+            re_pm_explicito().is_some_and(|re| re.is_match(&lower)),
+        )
+    } else {
+        (
+            lower.contains("en la manana") || lower.contains("de la manana") || lower.contains("madrugada"),
+            lower.contains("en la tarde") || lower.contains("de la tarde"),
+        )
+    };
 
     let mut hora_resuelta = h;
     let mut modificada = false;
@@ -1428,52 +1570,85 @@ impl MotorEstadisticoLocal {
         let mut conteo_realizada = [0usize; 2];
         let mut conteo_motivo = [0usize; 8];
         let def_clave = defensor.map(normalizar_clave_defensor).unwrap_or_default();
+        let ahora_dt = chrono::Local::now();
 
-        // Reunir observaciones balanceadas aisladas por defensor (base + Cuaderno General + defensor activo)
-        let mut muestras_realizada: Vec<(Vec<(String, f64)>, bool, f64)> = Vec::new();
-        let mut muestras_motivo: Vec<(Vec<(String, f64)>, usize, f64)> = Vec::new();
+        struct MuestraOrdenada {
+            ts: String,
+            es_local: bool,
+            es_del_defensor: bool,
+            peso_recencia: f64,
+            feats: Vec<(String, f64)>,
+            es_si_opt: Option<bool>,
+            motivo_idx_opt: Option<usize>,
+        }
+        let mut buffer: Vec<MuestraOrdenada> = Vec::new();
 
+        let peso_recencia_de = |ts: &str| -> f64 {
+            let dias = chrono::DateTime::parse_from_rfc3339(ts)
+                .map(|dt| (ahora_dt.signed_duration_since(dt).num_hours().max(0) as f64) / 24.0)
+                .unwrap_or(30.0);
+            (0.45 + 0.85 * (-dias / 30.0).exp()).clamp(0.45, 1.35)
+        };
+
+        // Reunir observaciones respetando resets y aislando por defensor (`base` primero, luego `local` cronológico)
         let local_ac_ids: BTreeSet<&str> = local
             .ejemplos_aciertos
             .iter()
             .filter(|e| !e.id.trim().is_empty())
             .map(|e| e.id.as_str())
             .collect();
-        for ac in local.ejemplos_aciertos.iter().chain(
-            base.ejemplos_aciertos
-                .iter()
-                .filter(|e| e.id.trim().is_empty() || !local_ac_ids.contains(e.id.as_str())),
-        ) {
-            if ac.texto_anonimizado.trim().is_empty() {
-                continue;
-            }
-            if !es_alcance_general(&ac.defensor_clave)
-                && !coincide_alcance_defensor(&ac.defensor_clave, &def_clave)
+        for (es_local, ac) in local
+            .ejemplos_aciertos
+            .iter()
+            .map(|e| (true, e))
+            .chain(
+                base.ejemplos_aciertos
+                    .iter()
+                    .filter(|e| e.id.trim().is_empty() || !local_ac_ids.contains(e.id.as_str()))
+                    .map(|e| (false, e)),
+            )
+        {
+            if ac.texto_anonimizado.trim().is_empty()
+                || item_bloqueado_por_reset(local, &ac.defensor_clave, &ac.registrada)
             {
                 continue;
             }
-            let peso_def = if coincide_alcance_defensor(&ac.defensor_clave, &def_clave) {
-                1.2
-            } else {
-                1.0
-            };
+            let es_del_def = !def_clave.is_empty()
+                && !ac.defensor_clave.trim().is_empty()
+                && coincide_alcance_defensor(&ac.defensor_clave, &def_clave);
+            if !es_alcance_general(&ac.defensor_clave) && !es_del_def {
+                continue;
+            }
             let feats = extraer_features_texto(&ac.texto_anonimizado);
             let real_up = ac.salida_anonimizada.realizada.trim().to_uppercase();
+            let mut es_si_opt = None;
+            let mut motivo_idx_opt = None;
             if real_up == "SI" || real_up == "NO" {
                 let es_si = real_up == "SI";
+                es_si_opt = Some(es_si);
                 conteo_realizada[if es_si { 0 } else { 1 }] += 1;
-                muestras_realizada.push((feats.clone(), es_si, peso_def));
                 if !es_si {
                     if let Some(idx) = mapear_motivo_a_indice(&ac.salida_anonimizada.motivo) {
                         conteo_motivo[idx] += 1;
-                        muestras_motivo.push((feats, idx, peso_def));
+                        motivo_idx_opt = Some(idx);
                     }
                 }
             }
+            buffer.push(MuestraOrdenada {
+                ts: ac.registrada.clone(),
+                es_local,
+                es_del_defensor: es_del_def,
+                peso_recencia: peso_recencia_de(&ac.registrada),
+                feats,
+                es_si_opt,
+                motivo_idx_opt,
+            });
             corpus_knn.push(RegistroHistorico {
                 texto: ac.texto_anonimizado.clone(),
                 tokens: tokenizar_judicial(&ac.texto_anonimizado),
                 salida: ac.salida_anonimizada.clone(),
+                defensor_clave: normalizar_clave_defensor(&ac.defensor_clave),
+                timestamp: ac.registrada.clone(),
             });
         }
 
@@ -1483,51 +1658,94 @@ impl MotorEstadisticoLocal {
             .filter(|c| !c.id.trim().is_empty())
             .map(|c| c.id.as_str())
             .collect();
-        for c in local.correcciones.iter().chain(
-            base.correcciones
-                .iter()
-                .filter(|c| c.id.trim().is_empty() || !local_corr_ids.contains(c.id.as_str())),
-        ) {
-            if c.estado == "descartada" || c.texto_original.trim().is_empty() {
-                continue;
-            }
-            if !es_alcance_general(&c.defensor_clave)
-                && !coincide_alcance_defensor(&c.defensor_clave, &def_clave)
+        for (es_local, c) in local
+            .correcciones
+            .iter()
+            .map(|c| (true, c))
+            .chain(
+                base.correcciones
+                    .iter()
+                    .filter(|c| c.id.trim().is_empty() || !local_corr_ids.contains(c.id.as_str()))
+                    .map(|c| (false, c)),
+            )
+        {
+            if c.estado == "descartada"
+                || c.texto_original.trim().is_empty()
+                || item_bloqueado_por_reset(local, &c.defensor_clave, &c.registrada)
             {
                 continue;
             }
-            let peso_def = if coincide_alcance_defensor(&c.defensor_clave, &def_clave) {
-                1.3
-            } else {
-                1.1
-            };
+            let es_del_def = !def_clave.is_empty()
+                && !c.defensor_clave.trim().is_empty()
+                && coincide_alcance_defensor(&c.defensor_clave, &def_clave);
+            if !es_alcance_general(&c.defensor_clave) && !es_del_def {
+                continue;
+            }
             let feats = extraer_features_texto(&c.texto_original);
             let real_up = c.final_usuario.realizada.trim().to_uppercase();
+            let mut es_si_opt = None;
+            let mut motivo_idx_opt = None;
             if real_up == "SI" || real_up == "NO" {
                 let es_si = real_up == "SI";
+                es_si_opt = Some(es_si);
                 conteo_realizada[if es_si { 0 } else { 1 }] += 1;
-                muestras_realizada.push((feats.clone(), es_si, peso_def));
                 if !es_si {
                     if let Some(idx) = mapear_motivo_a_indice(&c.final_usuario.motivo) {
                         conteo_motivo[idx] += 1;
-                        muestras_motivo.push((feats, idx, peso_def));
+                        motivo_idx_opt = Some(idx);
                     }
                 }
             }
+            buffer.push(MuestraOrdenada {
+                ts: c.registrada.clone(),
+                es_local,
+                es_del_defensor: es_del_def,
+                peso_recencia: peso_recencia_de(&c.registrada) * 1.15,
+                feats,
+                es_si_opt,
+                motivo_idx_opt,
+            });
             corpus_knn.push(RegistroHistorico {
                 texto: c.texto_original.clone(),
                 tokens: tokenizar_judicial(&c.texto_original),
                 salida: c.final_usuario.clone(),
+                defensor_clave: normalizar_clave_defensor(&c.defensor_clave),
+                timestamp: c.registrada.clone(),
             });
         }
 
-        // 4 pasadas deterministas sobre el búfer balanceado (< 1.5 ms para <= 500 casos)
-        for _ in 0..4 {
-            for (feats, es_si, peso) in &muestras_realizada {
-                clf_realizada.actualizar(feats, *es_si, *peso);
+        // Orden estricto cronológico (`base` antes que `local`, antiguo antes que reciente)
+        buffer.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.es_local.cmp(&b.es_local)));
+
+        let n_def_real = buffer.iter().filter(|m| m.es_del_defensor).count();
+        let peso_global = if def_clave.is_empty() {
+            1.0
+        } else if n_def_real >= 8 {
+            0.12
+        } else {
+            0.35
+        };
+
+        let mut muestras_realizada: Vec<(&[(String, f64)], bool, f64)> = Vec::new();
+        let mut muestras_motivo: Vec<(&[(String, f64)], usize, f64)> = Vec::new();
+        for m in &buffer {
+            let base_def = if m.es_del_defensor { 2.0 } else { peso_global };
+            let w = base_def * m.peso_recencia;
+            if let Some(es_si) = m.es_si_opt {
+                muestras_realizada.push((&m.feats, es_si, w));
             }
-            for (feats, idx, peso) in &muestras_motivo {
-                clf_motivo.actualizar(feats, *idx, *peso);
+            if let Some(idx) = m.motivo_idx_opt {
+                muestras_motivo.push((&m.feats, idx, w));
+            }
+        }
+
+        // 4 pasadas deterministas sobre el búfer ordenado cronológicamente (< 1.5 ms para <= 500 casos)
+        for _ in 0..4 {
+            for &(feats, es_si, peso) in &muestras_realizada {
+                clf_realizada.actualizar(feats, es_si, peso);
+            }
+            for &(feats, idx, peso) in &muestras_motivo {
+                clf_motivo.actualizar(feats, idx, peso);
             }
         }
 
@@ -1570,7 +1788,7 @@ impl MotorEstadisticoLocal {
         defensor: Option<&str>,
     ) -> PrediccionLocalResumen {
         let feats = extraer_features_texto(texto);
-        let knn = predecir_knn_bm25(texto, &self.corpus_knn, 5);
+        let knn = predecir_knn_bm25_para_defensor(texto, &self.corpus_knn, 5, defensor);
 
         let realizadas_clases_vistas = self.conteo_realizada.iter().filter(|&&c| c > 0).count();
         let motivos_clases_vistas = self.conteo_motivo.iter().filter(|&&c| c > 0).count();
@@ -1646,9 +1864,16 @@ impl MotorEstadisticoLocal {
             .map(|i| self.conteo_motivo[i])
             .unwrap_or(0);
 
-        let juzgado_sugerido =
-            resolver_alias_validado_con_base_para_defensor(base, local, "juzgado", texto, 0.55, defensor)
-                .or_else(|| knn.juzgado.filter(|(_, c)| *c >= 0.70).map(|(j, _)| j));
+        let juzgado_sugerido = resolver_alias_validado_con_base_para_defensor(
+            base, local, "juzgado", texto, 0.55, defensor,
+        )
+        .or_else(|| {
+            if texto_contiene_indicio_juzgado(texto) {
+                knn.juzgado.filter(|(_, c)| *c >= 0.70).map(|(j, _)| j)
+            } else {
+                None
+            }
+        });
         let tipo_sugerido =
             resolver_alias_validado_con_base_para_defensor(base, local, "tipo", texto, 0.55, defensor)
                 .or_else(|| knn.tipo.filter(|(_, c)| *c >= 0.70).map(|(t, _)| t));
@@ -1689,6 +1914,7 @@ impl MotorEstadisticoLocal {
             knn_motivo_acuerdo,
             drift_realizada,
             drift_motivo,
+            ..Default::default()
         }
     }
 }
@@ -1714,10 +1940,16 @@ fn combinar_alias_local_sobre_base<'a>(
     let mut vistos: BTreeSet<(String, String, String, String)> = BTreeSet::new();
     let mut out = Vec::with_capacity(local.tabla_alias.len() + base.tabla_alias.len());
     for a in &local.tabla_alias {
+        if alias_bloqueado_para_inferencia(local, a) {
+            continue;
+        }
         vistos.insert(clave_dedup_alias(a));
         out.push(a);
     }
     for a in &base.tabla_alias {
+        if alias_bloqueado_para_inferencia(local, a) {
+            continue;
+        }
         if vistos.insert(clave_dedup_alias(a)) {
             out.push(a);
         }
@@ -1890,6 +2122,665 @@ pub fn resolver_alias_validado(
     umbral_q10: f64,
 ) -> Option<String> {
     resolver_alias_validado_para_defensor(memoria, campo, entrada, umbral_q10, None)
+}
+
+// ---------------------------------------------------------------------------
+// Calibrador Convexo Online de Confianza y Detector Aprendible de Suficiencia
+// ---------------------------------------------------------------------------
+
+const N_FEATS_CONFIANZA: usize = 10;
+const N_FEATS_SUFICIENCIA: usize = 8;
+
+const PRIOR_PESOS_CONFIANZA: [f64; N_FEATS_CONFIANZA] = [
+    0.85,  // 0: confianza_llm - 0.5
+    -1.45, // 1: campo marcado en campos_dudosos
+    -0.25, // 2: campo vacío
+    -0.95, // 3: desacuerdo fuerte con motor local
+    -1.60, // 4: tasa EWMA reciente de error del campo en este ámbito
+    -1.35, // 5: anomalía de vacío respecto al perfil histórico del defensor
+    -2.50, // 6: radicado vacío
+    -1.25, // 7: motivo vacío cuando se_realizo == NO
+    -1.40, // 8: fecha futura en observaciones contra política del defensor
+    -0.65, // 9: nota fuente demasiado corta (< 28 chars)
+];
+const PRIOR_SESGO_CONFIANZA: f64 = 1.85;
+
+const PRIOR_PESOS_SUFICIENCIA: [f64; N_FEATS_SUFICIENCIA] = [
+    -2.40, // 0: posible_falta_info del LLM
+    -2.20, // 1: déficit ponderado contra perfil empírico del defensor
+    -1.85, // 2: radicado vacío
+    -1.65, // 3: se_realizo vacío / indeterminado
+    -1.05, // 4: motivo vacío cuando se_realizo == NO
+    -1.85, // 5: marcadores textuales de borrador ("pendiente", "verificar", "sin datos", "???")
+    -1.20, // 6: texto demasiado corto (< 28 chars)
+    -4.00, // 7: campo configurado en "exigir" por el usuario ausente
+];
+const PRIOR_SESGO_SUFICIENCIA: f64 = 1.90;
+
+#[derive(Debug, Clone, Default)]
+pub struct EvaluacionConfianzaYSuficiencia {
+    pub confianza_global: f64,
+    pub confianza_por_campo: BTreeMap<String, f64>,
+    pub campos_baja_confianza: Vec<String>,
+    pub prob_subible: f64,
+    pub banda_triaje: String,
+    pub razones_incertidumbre: Vec<String>,
+}
+
+#[inline]
+fn sigmoide_calibrador(z: f64) -> f64 {
+    1.0 / (1.0 + (-z.clamp(-20.0, 20.0)).exp())
+}
+
+fn valor_campo_audiencia<'a>(a: &'a AudienciaInput, campo: &str) -> &'a str {
+    match campo {
+        "radicado" => &a.radicado,
+        "tipo" => &a.tipo,
+        "fecha" => &a.fecha,
+        "hora" => &a.hora,
+        "juzgado" => &a.juzgado,
+        "realizada" => &a.realizada,
+        "motivo" => &a.motivo,
+        "observaciones" => &a.observaciones,
+        _ => "",
+    }
+}
+
+fn texto_tiene_marcador_borrador(texto: &str) -> bool {
+    let norm = normalizar_texto_sin_tildes(texto);
+    norm.contains("por confirmar")
+        || norm.contains("sin datos")
+        || norm.contains("faltan datos")
+        || norm.contains("falta informacion")
+        || norm.contains("no definido")
+        || norm.contains("xxx")
+        || texto.contains("???")
+        || norm.split_whitespace().any(|w| matches!(w, "pendiente" | "verificar" | "completar" | "por_confirmar"))
+}
+
+fn construir_features_confianza_campo(
+    base: &MemoriaAprendizaje,
+    local: &MemoriaAprendizaje,
+    texto: &str,
+    salida: &AudienciaInput,
+    campo: &str,
+    pred_local: Option<&PrediccionLocalResumen>,
+    pref_efectiva: &PreferenciasEstilo,
+    defensor: Option<&str>,
+) -> [f64; N_FEATS_CONFIANZA] {
+    let def_clave = defensor.map(normalizar_clave_defensor).unwrap_or_default();
+    let val = valor_campo_audiencia(salida, campo).trim();
+    let presente = !val.is_empty();
+
+    let confianza_llm = pred_local
+        .map(|p| p.confianza_llm)
+        .filter(|&c| c > 0.0 && c <= 1.0)
+        .unwrap_or(0.65);
+
+    let dudoso_llm = pred_local.is_some_and(|p| {
+        p.campos_dudosos
+            .iter()
+            .any(|d| normalizar_texto_sin_tildes(d) == campo)
+    });
+
+    let desacuerdo_local = pred_local.is_some_and(|pl| match campo {
+        "realizada" => pl
+            .realizada
+            .as_deref()
+            .is_some_and(|r| pl.realizada_confianza >= 0.78 && !r.eq_ignore_ascii_case(val)),
+        "motivo" => {
+            salida.realizada.trim().eq_ignore_ascii_case("NO")
+                && pl.motivo.as_deref().is_some_and(|m| {
+                    pl.motivo_confianza >= 0.78
+                        && normalizar_texto_sin_tildes(m) != normalizar_texto_sin_tildes(val)
+                })
+        }
+        "juzgado" => pl.juzgado_sugerido.as_deref().is_some_and(|j| {
+            !j.is_empty() && normalizar_texto_sin_tildes(j) != normalizar_texto_sin_tildes(val)
+        }),
+        "radicado" => {
+            !val.contains(" - ")
+                && pl
+                    .radicado_sugerido
+                    .as_deref()
+                    .is_some_and(|r| r.contains(" - "))
+        }
+        _ => false,
+    });
+
+    let ewma_precision = if !def_clave.is_empty() {
+        local
+            .metricas_por_defensor
+            .get(&def_clave)
+            .and_then(|md| md.por_campo.get(campo))
+            .filter(|m| m.evaluaciones >= 3)
+            .map(|m| m.precision_ewma)
+            .or_else(|| {
+                local
+                    .metricas_campos
+                    .get(campo)
+                    .filter(|m| m.evaluaciones >= 3)
+                    .map(|m| m.precision_ewma)
+            })
+    } else {
+        local
+            .metricas_campos
+            .get(campo)
+            .filter(|m| m.evaluaciones >= 3)
+            .map(|m| m.precision_ewma)
+    }
+    .unwrap_or(0.85);
+
+    let perfil_comp = perfil_completitud_efectivo_para_defensor(base, local, defensor);
+    let tasa_presencia = perfil_comp
+        .get(campo)
+        .map(|p| {
+            let t = (p.presencia_alpha + p.presencia_beta).max(1e-6);
+            p.presencia_alpha / t
+        })
+        .unwrap_or(0.5);
+    let anomalia_vacio = if !presente {
+        (tasa_presencia - 0.15).max(0.0)
+    } else {
+        0.0
+    };
+
+    let riesgo_radicado = if campo == "radicado" {
+        if !presente {
+            1.0
+        } else if !val.chars().any(|c| c.is_ascii_digit()) {
+            0.70
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let riesgo_motivo = if campo == "motivo"
+        && salida.realizada.trim().eq_ignore_ascii_case("NO")
+        && !presente
+    {
+        1.0
+    } else {
+        0.0
+    };
+    let p_reprog = {
+        let tot = (pref_efectiva.incluir_reprogramacion_alpha
+            + pref_efectiva.incluir_reprogramacion_beta)
+            .max(1e-6);
+        pref_efectiva.incluir_reprogramacion_alpha / tot
+    };
+    let riesgo_reprog = if campo == "observaciones"
+        && p_reprog < 0.45
+        && observacion_contiene_reprogramacion_futura(val)
+    {
+        1.0
+    } else {
+        0.0
+    };
+    let baja_densidad = if texto.trim().chars().count() < 28 { 1.0 } else { 0.0 };
+
+    [
+        confianza_llm - 0.5,
+        if dudoso_llm { 1.0 } else { 0.0 },
+        if !presente { 1.0 } else { 0.0 },
+        if desacuerdo_local { 1.0 } else { 0.0 },
+        (1.0 - ewma_precision).clamp(0.0, 1.0),
+        anomalia_vacio,
+        riesgo_radicado,
+        riesgo_motivo,
+        riesgo_reprog,
+        baja_densidad,
+    ]
+}
+
+fn construir_features_suficiencia(
+    base: &MemoriaAprendizaje,
+    local: &MemoriaAprendizaje,
+    texto: &str,
+    salida: &AudienciaInput,
+    pred_local: Option<&PrediccionLocalResumen>,
+    defensor: Option<&str>,
+) -> ([f64; N_FEATS_SUFICIENCIA], bool) {
+    let posible_falta_llm = pred_local.is_some_and(|p| p.posible_falta_info);
+    let perfil_comp = perfil_completitud_efectivo_para_defensor(base, local, defensor);
+    let mut suma_deficit = 0.0;
+    let mut peso_sum = 0.0;
+    let mut exigido_faltante = false;
+
+    for campo in CAMPOS_AUDIENCIA {
+        let val = valor_campo_audiencia(salida, campo).trim();
+        let presente = !val.is_empty();
+        let prof = perfil_comp.get(campo).cloned().unwrap_or_default();
+        let tot = (prof.presencia_alpha + prof.presencia_beta).max(1e-6);
+        let tasa = (prof.presencia_alpha / tot).clamp(0.0, 1.0);
+        let modo = prof.modo_usuario.as_str();
+        if modo == "exigir" && !presente {
+            exigido_faltante = true;
+        }
+        let peso_campo = match campo {
+            "radicado" | "realizada" | "fecha" => 1.5,
+            "motivo" => {
+                if salida.realizada.trim().eq_ignore_ascii_case("NO") {
+                    1.3
+                } else {
+                    0.0
+                }
+            }
+            "juzgado" | "tipo" => 1.0,
+            _ => 0.4,
+        };
+        if peso_campo > 0.0 && modo != "opcional" {
+            let def_f = if modo == "exigir" {
+                if presente { 0.0 } else { 1.0 }
+            } else if !presente {
+                (tasa - 0.15).max(0.0)
+            } else {
+                0.0
+            };
+            suma_deficit += def_f * peso_campo;
+            peso_sum += peso_campo;
+        }
+    }
+    let deficit_norm = if peso_sum > 0.0 {
+        (suma_deficit / peso_sum).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let radicado_vacio = if salida.radicado.trim().is_empty() { 1.0 } else { 0.0 };
+    let realizada_vacia = if !matches!(
+        salida.realizada.trim().to_uppercase().as_str(),
+        "SI" | "NO"
+    ) {
+        1.0
+    } else {
+        0.0
+    };
+    let motivo_faltante = if salida.realizada.trim().eq_ignore_ascii_case("NO")
+        && salida.motivo.trim().is_empty()
+    {
+        1.0
+    } else {
+        0.0
+    };
+    let borrador = if texto_tiene_marcador_borrador(texto) { 1.0 } else { 0.0 };
+    let corto = if texto.trim().chars().count() < 28 { 1.0 } else { 0.0 };
+    let modo_exigir_incumplido = if exigido_faltante { 1.0 } else { 0.0 };
+
+    (
+        [
+            if posible_falta_llm { 1.0 } else { 0.0 },
+            deficit_norm,
+            radicado_vacio,
+            realizada_vacia,
+            motivo_faltante,
+            borrador,
+            corto,
+            modo_exigir_incumplido,
+        ],
+        exigido_faltante,
+    )
+}
+
+fn combinar_pesos_calibrador<const N: usize>(
+    priors: &[f64; N],
+    sesgo_prior: f64,
+    global: &CalibradorOnline,
+    def: Option<&CalibradorOnline>,
+    es_confianza: bool,
+) -> ([f64; N], f64) {
+    let mut w = *priors;
+    let mut sesgo = sesgo_prior;
+    let divisor_muestra = if es_confianza {
+        CAMPOS_AUDIENCIA.len().max(1) as f64
+    } else {
+        1.0
+    };
+
+    let mut lam_d = 0.0_f64;
+    if let Some(d) = def {
+        let (w_def, s_def, n_def) = if es_confianza {
+            (&d.pesos_confianza, d.sesgo_confianza, d.muestras_confianza)
+        } else {
+            (&d.pesos_suficiencia, d.sesgo_suficiencia, d.muestras_suficiencia)
+        };
+        if n_def > 0 && w_def.len() == N {
+            let n_def_aud = n_def as f64 / divisor_muestra;
+            lam_d = n_def_aud / (n_def_aud + 6.0);
+            for i in 0..N {
+                w[i] += lam_d * w_def[i];
+            }
+            sesgo += lam_d * s_def;
+        }
+    }
+
+    let (w_glob, s_glob, n_glob) = if es_confianza {
+        (&global.pesos_confianza, global.sesgo_confianza, global.muestras_confianza)
+    } else {
+        (&global.pesos_suficiencia, global.sesgo_suficiencia, global.muestras_suficiencia)
+    };
+    if n_glob > 0 && w_glob.len() == N {
+        let n_glob_aud = n_glob as f64 / divisor_muestra;
+        let lam_g = (n_glob_aud / (n_glob_aud + 10.0)) * (1.0 - lam_d);
+        for i in 0..N {
+            w[i] += lam_g * w_glob[i];
+        }
+        sesgo += lam_g * s_glob;
+    }
+
+    (w, sesgo)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluar_confianza_y_suficiencia(
+    base: &MemoriaAprendizaje,
+    local: &MemoriaAprendizaje,
+    texto: &str,
+    salida_final: &AudienciaInput,
+    pred_local: Option<&PrediccionLocalResumen>,
+    pref_efectiva: &PreferenciasEstilo,
+    defensor: Option<&str>,
+) -> EvaluacionConfianzaYSuficiencia {
+    let def_clave = defensor.map(normalizar_clave_defensor).unwrap_or_default();
+    let cal_def = if def_clave.is_empty() {
+        None
+    } else {
+        local.calibradores_por_defensor.get(&def_clave)
+    };
+    let (w_conf, b_conf) = combinar_pesos_calibrador(
+        &PRIOR_PESOS_CONFIANZA,
+        PRIOR_SESGO_CONFIANZA,
+        &local.calibrador_confianza,
+        cal_def,
+        true,
+    );
+    let (w_suf, b_suf) = combinar_pesos_calibrador(
+        &PRIOR_PESOS_SUFICIENCIA,
+        PRIOR_SESGO_SUFICIENCIA,
+        &local.calibrador_confianza,
+        cal_def,
+        false,
+    );
+
+    let mut confianza_por_campo = BTreeMap::new();
+    let mut campos_baja_confianza = Vec::new();
+    let mut razones = Vec::new();
+    let mut suma_pond = 0.0;
+    let mut suma_pesos = 0.0;
+    let mut min_critico = 1.0_f64;
+
+    for campo in CAMPOS_AUDIENCIA {
+        let feats = construir_features_confianza_campo(
+            base,
+            local,
+            texto,
+            salida_final,
+            campo,
+            pred_local,
+            pref_efectiva,
+            defensor,
+        );
+        let mut z = b_conf;
+        for i in 0..N_FEATS_CONFIANZA {
+            z += w_conf[i] * feats[i];
+        }
+        let p = sigmoide_calibrador(z).clamp(0.05, 0.99);
+        confianza_por_campo.insert(campo.to_string(), p);
+        if p < 0.72 {
+            campos_baja_confianza.push(campo.to_string());
+        }
+        let peso = match campo {
+            "radicado" | "realizada" | "fecha" => 1.5,
+            "motivo" => {
+                if salida_final.realizada.trim().eq_ignore_ascii_case("NO") {
+                    1.4
+                } else {
+                    0.4
+                }
+            }
+            "juzgado" | "tipo" => 1.2,
+            _ => 0.8,
+        };
+        suma_pond += p * peso;
+        suma_pesos += peso;
+        if matches!(campo, "radicado" | "realizada" | "fecha" | "juzgado")
+            || (campo == "motivo" && salida_final.realizada.trim().eq_ignore_ascii_case("NO"))
+        {
+            min_critico = min_critico.min(p);
+        }
+    }
+
+    let media_pond = if suma_pesos > 0.0 {
+        suma_pond / suma_pesos
+    } else {
+        0.5
+    };
+    let confianza_cruda = (0.65 * media_pond + 0.35 * min_critico).clamp(0.05, 0.99);
+
+    // Postura inicialmente escéptica (Cold-Start Skepticism):
+    // con poca evidencia empírica verificada del defensor (en audiencias reales, no 8x campos),
+    // evitamos reportar sobreconfianza; la confianza sube gradualmente según precisión demostrada
+    // y se modera ante deriva reciente.
+    let n_campos_aud = CAMPOS_AUDIENCIA.len().max(1) as f64;
+    let ev_efectiva = if !def_clave.is_empty() {
+        let (ac_d, tot_d) = local
+            .metricas_por_defensor
+            .get(&def_clave)
+            .map(|m| (m.aciertos as f64, (m.aciertos + m.correcciones) as f64))
+            .unwrap_or((0.0, 0.0));
+        let cal_n_aud = cal_def
+            .map(|c| c.muestras_confianza as f64 / n_campos_aud)
+            .unwrap_or(0.0);
+        let acc_ratio = if tot_d > 0.0 {
+            (ac_d / tot_d).clamp(0.25, 1.0)
+        } else {
+            0.5
+        };
+        let hist_calidad = if tot_d > 0.0 { tot_d * acc_ratio } else { 0.0 };
+        hist_calidad.max(cal_n_aud * acc_ratio * 0.65)
+    } else {
+        let ac_g = local.aciertos as f64;
+        let tot_g = (local.aciertos + local.correcciones.len() as u32) as f64;
+        let cal_n_aud = local.calibrador_confianza.muestras_confianza as f64 / n_campos_aud;
+        let acc_ratio = if tot_g > 0.0 {
+            (ac_g / tot_g).clamp(0.25, 1.0)
+        } else {
+            0.5
+        };
+        let hist_calidad = if tot_g > 0.0 { tot_g * acc_ratio } else { 0.0 };
+        hist_calidad.max(cal_n_aud * acc_ratio * 0.65)
+    };
+    let factor_esceptico = ((ev_efectiva + 4.0) / (ev_efectiva + 12.0)).clamp(0.30, 1.0);
+    let drift_critico = pred_local.is_some_and(|p| p.drift_realizada || p.drift_motivo)
+        || ["radicado", "juzgado", "realizada", "motivo"]
+            .iter()
+            .any(|c| local.page_hinkley_campos.get(*c).is_some_and(|ph| ph.drift_detectado));
+    let mut confianza_global = if confianza_cruda >= 0.52 {
+        0.52 + (confianza_cruda - 0.52) * factor_esceptico
+    } else {
+        confianza_cruda
+    };
+    if drift_critico {
+        confianza_global *= 0.88;
+        razones.push("Deriva reciente detectada; confianza moderada.".to_string());
+    }
+    let confianza_global = confianza_global.clamp(0.05, 0.99);
+
+    let (feats_suf, exigido_faltante) =
+        construir_features_suficiencia(base, local, texto, salida_final, pred_local, defensor);
+    let mut z_suf = b_suf;
+    for i in 0..N_FEATS_SUFICIENCIA {
+        z_suf += w_suf[i] * feats_suf[i];
+    }
+    let prob_subible = if exigido_faltante {
+        sigmoide_calibrador(z_suf).min(0.25)
+    } else {
+        sigmoide_calibrador(z_suf).clamp(0.02, 0.99)
+    };
+    let posible_falta_llm = pred_local.is_some_and(|p| p.posible_falta_info);
+    let banda_triaje = if prob_subible < 0.35 || (posible_falta_llm && prob_subible < 0.50) {
+        "falta_info_segura".to_string()
+    } else if prob_subible < 0.65 {
+        "posible_falta_info".to_string()
+    } else {
+        "listo_revisar".to_string()
+    };
+
+    if exigido_faltante {
+        razones.push("Falta un campo configurado como obligatorio para este defensor.".to_string());
+    }
+    if posible_falta_llm {
+        razones.push("La IA reportó información incompleta en la nota original.".to_string());
+    }
+    if !campos_baja_confianza.is_empty() {
+        razones.push(format!(
+            "Menor certeza en: {}.",
+            campos_baja_confianza.join(", ")
+        ));
+    }
+
+    EvaluacionConfianzaYSuficiencia {
+        confianza_global,
+        confianza_por_campo,
+        campos_baja_confianza,
+        prob_subible,
+        banda_triaje,
+        razones_incertidumbre: razones,
+    }
+}
+
+fn sgd_l2_delta<const N: usize>(
+    delta_w: &mut Vec<f64>,
+    delta_b: &mut f64,
+    priors: &[f64; N],
+    sesgo_prior: f64,
+    feats: &[f64; N],
+    target: f64,
+    lr: f64,
+) {
+    if delta_w.len() != N {
+        *delta_w = vec![0.0; N];
+    }
+    let mut z = sesgo_prior + *delta_b;
+    for i in 0..N {
+        z += (priors[i] + delta_w[i]) * feats[i];
+    }
+    let pred = sigmoide_calibrador(z);
+    let err = target - pred;
+    *delta_b = (*delta_b * 0.995 + lr * err).clamp(-3.0, 3.0);
+    for i in 0..N {
+        delta_w[i] = (delta_w[i] * 0.992 + lr * err * feats[i]).clamp(-3.5, 3.5);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn actualizar_calibrador_en_memoria(
+    memoria: &mut MemoriaAprendizaje,
+    texto: &str,
+    prediccion: &AudienciaInput,
+    final_usuario: &AudienciaInput,
+    campos_corregidos: &[CampoCorregido],
+    pred_local: Option<&PrediccionLocalResumen>,
+    def_clave: &str,
+    ahora: &str,
+    es_subible: bool,
+) {
+    let base_vacia = MemoriaAprendizaje::default();
+    let pref_ef = if def_clave.is_empty() {
+        memoria.preferencias_estilo.clone()
+    } else {
+        memoria
+            .preferencias_por_defensor
+            .get(def_clave)
+            .cloned()
+            .unwrap_or_else(|| memoria.preferencias_estilo.clone())
+    };
+    let def_opt = if def_clave.is_empty() {
+        None
+    } else {
+        Some(def_clave)
+    };
+    let corregidos_set: BTreeSet<&str> = campos_corregidos
+        .iter()
+        .map(|c| c.campo.as_str())
+        .collect();
+    let mut feats_conf_lista: Vec<([f64; N_FEATS_CONFIANZA], f64, f64)> = Vec::new();
+    let aceptacion_silenciosa = corregidos_set.is_empty();
+    if es_subible {
+        for campo in CAMPOS_AUDIENCIA {
+            let feats = construir_features_confianza_campo(
+                &base_vacia,
+                memoria,
+                texto,
+                prediccion,
+                campo,
+                pred_local,
+                &pref_ef,
+                def_opt,
+            );
+            let es_corregido = corregidos_set.contains(campo);
+            let target = if es_corregido { 0.0 } else { 1.0 };
+            let factor_lr = if aceptacion_silenciosa {
+                0.45
+            } else if es_corregido {
+                1.35
+            } else {
+                0.35
+            };
+            feats_conf_lista.push((feats, target, factor_lr));
+        }
+    }
+    let salida_para_suf = if es_subible { final_usuario } else { prediccion };
+    let (feats_suf, _) = construir_features_suficiencia(
+        &base_vacia,
+        memoria,
+        texto,
+        salida_para_suf,
+        pred_local,
+        def_opt,
+    );
+    let target_suf = if es_subible { 1.0 } else { 0.0 };
+
+    let aplicar_a = |cal: &mut CalibradorOnline, lr_c: f64, lr_s: f64| {
+        if !feats_conf_lista.is_empty() {
+            for (fc, tgt, factor_lr) in &feats_conf_lista {
+                sgd_l2_delta(
+                    &mut cal.pesos_confianza,
+                    &mut cal.sesgo_confianza,
+                    &PRIOR_PESOS_CONFIANZA,
+                    PRIOR_SESGO_CONFIANZA,
+                    fc,
+                    *tgt,
+                    lr_c * *factor_lr,
+                );
+                cal.muestras_confianza = cal.muestras_confianza.saturating_add(1);
+            }
+        }
+        sgd_l2_delta(
+            &mut cal.pesos_suficiencia,
+            &mut cal.sesgo_suficiencia,
+            &PRIOR_PESOS_SUFICIENCIA,
+            PRIOR_SESGO_SUFICIENCIA,
+            &feats_suf,
+            target_suf,
+            lr_s,
+        );
+        cal.muestras_suficiencia = cal.muestras_suficiencia.saturating_add(1);
+        cal.ultima_actualizacion = ahora.to_string();
+    };
+
+    aplicar_a(
+        &mut memoria.calibrador_confianza,
+        if def_clave.is_empty() { 0.14 } else { 0.05 },
+        if def_clave.is_empty() { 0.30 } else { 0.10 },
+    );
+    if !def_clave.is_empty() {
+        let cal_def = memoria
+            .calibradores_por_defensor
+            .entry(def_clave.to_string())
+            .or_default();
+        aplicar_a(cal_def, 0.22, 0.38);
+    }
 }
 
 #[cfg(test)]
@@ -2124,6 +3015,70 @@ mod tests {
         let (h_pm7, _, cambio_pm7) =
             resolver_hora_con_prior("07", "00", "Diligencia a las 7:00 p. m.", &priors);
         assert_eq!((h_pm7.as_str(), cambio_pm7), ("19", true));
+
+        // La hora de reprogramación futura "11:30 AM" no debe contaminar la hora de la audiencia "2:30"
+        let (h_reprog, m_reprog, cambio_reprog) = resolver_hora_con_prior(
+            "02",
+            "30",
+            "HORA: 2:30 | OBSERVACIONES: Aplazada y fijada para el 11 de noviembre a las 11:30 AM",
+            &priors,
+        );
+        assert_eq!((h_reprog.as_str(), m_reprog.as_str(), cambio_reprog), ("14", "30", true));
+
+        // Prefijo WhatsApp PM no debe volver PM una hora explícita "8: am"
+        let (h_wp_am, _, _) = resolver_hora_con_prior(
+            "08",
+            "00",
+            "[10:05 PM, 11/30/2026] Luisa: hora 8: am juzgado 6 penal",
+            &priors,
+        );
+        assert_eq!(h_wp_am, "08");
+
+        // Escepticismo inicial: defensor nuevo (0 muestras) obtiene menor confianza que defensor con 25 aciertos
+        let aud_completa = AudienciaInput {
+            radicado: "200016001075202600111 CARLOS PEREZ".into(),
+            tipo: "Audiencia de juicio oral".into(),
+            fecha: "05/10/2026".into(),
+            hora: "09:00".into(),
+            juzgado: "Juzgado 1 Penal del Circuito".into(),
+            realizada: "SI".into(),
+            motivo: String::new(),
+            observaciones: "Práctica de pruebas".into(),
+        };
+        let eval_frio = evaluar_confianza_y_suficiencia(
+            &MemoriaAprendizaje::default(),
+            &MemoriaAprendizaje::default(),
+            "Juicio oral radicado 200016001075202600111 CARLOS PEREZ 05/10/2026 09:00 Juzgado 1 Penal",
+            &aud_completa,
+            None,
+            &PreferenciasEstilo::default(),
+            Some("Defensor Nuevo"),
+        );
+        let mut mem_exp = MemoriaAprendizaje::default();
+        mem_exp.metricas_por_defensor.insert(
+            normalizar_clave_defensor("Carlos Experto"),
+            crate::aprendizaje::MetricasDefensor {
+                nombre_mostrar: "Carlos Experto".into(),
+                aciertos: 25,
+                correcciones: 1,
+                por_campo: Default::default(),
+            },
+        );
+        let eval_exp = evaluar_confianza_y_suficiencia(
+            &MemoriaAprendizaje::default(),
+            &mem_exp,
+            "Juicio oral radicado 200016001075202600111 CARLOS PEREZ 05/10/2026 09:00 Juzgado 1 Penal",
+            &aud_completa,
+            None,
+            &PreferenciasEstilo::default(),
+            Some("Carlos Experto"),
+        );
+        assert!(
+            eval_frio.confianza_global < eval_exp.confianza_global && eval_frio.confianza_global < 0.75,
+            "En frío la confianza debe ser escéptica ({:.3} < {:.3})",
+            eval_frio.confianza_global,
+            eval_exp.confianza_global
+        );
 
         // 1) Word boundary en resolver_alias_validado: "Juzgado 1" NO debe capturar "Juzgado 10"
         let mut mem_lim = MemoriaAprendizaje::default();
@@ -3010,6 +3965,222 @@ mod tests {
             )
             .as_deref(),
             Some("Juzgado 4 Penal Municipal de Valledupar")
+        );
+    }
+
+    #[test]
+    fn test_cero_alucinacion_juzgado_y_knn_con_vacios() {
+        // 1) Nota real sin juzgado ni sigla (aun con "despacho" o "control de garantías") -> false
+        assert!(!texto_contiene_indicio_juzgado(
+            "55- El día 10 de noviembre de 2026, me conecté para realizar audiencia concentrada del señor JUAN PEREZ, RADICADO 200016001075202600010; el despacho estaba ocupado"
+        ));
+        assert!(!texto_contiene_indicio_juzgado(
+            "Audiencia preliminar de control de garantias sin novedad con el señor CARLOS GOMEZ"
+        ));
+
+        // 2) Nota con mención o sigla explícita -> true
+        assert!(texto_contiene_indicio_juzgado("Juzgado 3 Penal del Circuito de Valledupar"));
+        assert!(texto_contiene_indicio_juzgado("Audiencia en J1PM a las 9 am"));
+        assert!(texto_contiene_indicio_juzgado("Ante J3 CTO Penal"));
+        assert!(texto_contiene_indicio_juzgado("Audiencia en 2 MPAL por solicitud"));
+        assert!(texto_contiene_indicio_juzgado("Diligencia ante PCTO sin novedad"));
+        assert!(texto_contiene_indicio_juzgado("Apelación ante el Tribunal Superior"));
+
+        // 3) k-NN con 4 vecinos sin juzgado y 1 con "Juzgado 3 Penal del Circuito" debe devolver None
+        let mut corpus = Vec::new();
+        for i in 0..4 {
+            let texto = format!(
+                "Me conecté para realizar audiencia concentrada del señor JUAN PEREZ radicado 2000160010752026000{} sin novedad",
+                i
+            );
+            let tokens = crate::aprendizaje::tokenizar_judicial(&texto);
+            let mut salida = caso_aud(&texto, "SI", "").salida_anonimizada;
+            salida.juzgado = String::new();
+            corpus.push(RegistroHistorico {
+                texto,
+                tokens,
+                salida,
+                ..Default::default()
+            });
+        }
+        let texto_con_j = "Me conecté para realizar audiencia concentrada del señor JUAN PEREZ en Juzgado 3 Penal del Circuito";
+        let mut salida_j = caso_aud(texto_con_j, "SI", "").salida_anonimizada;
+        salida_j.juzgado = "Juzgado 3 Penal del Circuito".into();
+        corpus.push(RegistroHistorico {
+            texto: texto_con_j.into(),
+            tokens: crate::aprendizaje::tokenizar_judicial(texto_con_j),
+            salida: salida_j,
+            ..Default::default()
+        });
+
+        let knn = predecir_knn_bm25(
+            "Me conecté para realizar audiencia concentrada del señor JUAN PEREZ sin novedad",
+            &corpus,
+            8,
+        );
+        assert_eq!(
+            knn.juzgado, None,
+            "Cuando predominan vecinos con juzgado vacío no debe heredarse juzgado minoritario"
+        );
+
+        // 4) MotorEstadisticoLocal bloquea sugerencia k-NN de juzgado si el texto no menciona juzgado
+        let mut mem = MemoriaAprendizaje::default();
+        for _ in 0..5 {
+            mem.ejemplos_aciertos.push(EjemploPositivo {
+                id: "e".into(),
+                registrada: String::new(),
+                proveedor: "openai".into(),
+                modelo: "gpt-5-mini".into(),
+                texto_anonimizado: "Audiencia concentrada del señor [PROCESADO] sin novedad".into(),
+                salida_anonimizada: AudienciaInput {
+                    radicado: "[PROCESADO] - [RADICADO]".into(),
+                    tipo: "Audiencia concentrada".into(),
+                    fecha: "10/11/2026".into(),
+                    hora: "09:00".into(),
+                    juzgado: "Juzgado 3 Penal del Circuito".into(),
+                    realizada: "SI".into(),
+                    motivo: String::new(),
+                    observaciones: String::new(),
+                },
+                reglas_inyectadas: Vec::new(),
+                defensor_clave: String::new(),
+            });
+        }
+        let motor = MotorEstadisticoLocal::entrenar_desde_memorias(&MemoriaAprendizaje::default(), &mem);
+        let pred_sin_indicio = motor.predecir_con_base_para_defensor(
+            "Me conecté para realizar audiencia concentrada del señor CARLOS GOMEZ sin novedad",
+            &MemoriaAprendizaje::default(),
+            &mem,
+            &IndicePriorsExcel::default(),
+            None,
+        );
+        assert_eq!(pred_sin_indicio.juzgado_sugerido, None);
+    }
+
+    #[test]
+    fn test_calibrador_cold_start_sin_inflacion_8x_y_mezcla_defensor() {
+        let base = MemoriaAprendizaje::default();
+        let mut mem = MemoriaAprendizaje::default();
+        let def = "Dra. Sofía ColdStart";
+        let def_clave = normalizar_clave_defensor(def);
+        let aud = AudienciaInput {
+            radicado: "200016001075202600321 JUAN PEREZ".into(),
+            tipo: "Audiencia de juicio oral".into(),
+            fecha: "15/02/2026".into(),
+            hora: "09:00".into(),
+            juzgado: "Juzgado 1 Penal del Circuito de Valledupar".into(),
+            realizada: "SI".into(),
+            motivo: String::new(),
+            observaciones: "Práctica de pruebas.".into(),
+        };
+        let texto = "Audiencia de juicio oral 200016001075202600321 JUAN PEREZ en Juzgado 1 Penal del Circuito de Valledupar a las 09:00";
+
+        let eval_0 = evaluar_confianza_y_suficiencia(
+            &base,
+            &mem,
+            texto,
+            &aud,
+            None,
+            &PreferenciasEstilo::default(),
+            Some(def),
+        );
+
+        // 1 audiencia con corrección en juzgado y tipo: no debe romper el escepticismo por inflación 8x
+        let corrs = vec![
+            crate::aprendizaje::CampoCorregido {
+                campo: "juzgado".into(),
+                valor_ia: "Juzgado 2".into(),
+                valor_usuario: aud.juzgado.clone(),
+            },
+            crate::aprendizaje::CampoCorregido {
+                campo: "tipo".into(),
+                valor_ia: "Otra".into(),
+                valor_usuario: aud.tipo.clone(),
+            },
+        ];
+        actualizar_calibrador_en_memoria(
+            &mut mem,
+            texto,
+            &aud,
+            &aud,
+            &corrs,
+            None,
+            &def_clave,
+            "2026-12-01T10:00:00-05:00",
+            true,
+        );
+        let met_def = mem
+            .metricas_por_defensor
+            .entry(def_clave.clone())
+            .or_default();
+        met_def.correcciones = 1;
+
+        let eval_1 = evaluar_confianza_y_suficiencia(
+            &base,
+            &mem,
+            texto,
+            &aud,
+            None,
+            &PreferenciasEstilo::default(),
+            Some(def),
+        );
+        assert!(
+            eval_1.confianza_global < 0.72,
+            "Tras 1 audiencia corregida debe mantener escepticismo (<0.72), dio {:.3} (n=0 fue {:.3})",
+            eval_1.confianza_global,
+            eval_0.confianza_global
+        );
+
+        // Con muchas muestras en el defensor, lam_g_eff se atenúa y no suma 2x sobre el calibrador global
+        mem.calibrador_confianza.muestras_confianza = 800;
+        mem.calibrador_confianza.sesgo_confianza = 1.5;
+        let cal_def = mem.calibradores_por_defensor.entry(def_clave.clone()).or_default();
+        cal_def.muestras_confianza = 800;
+        cal_def.sesgo_confianza = 1.5;
+        let (_, b_blend) = combinar_pesos_calibrador(
+            &PRIOR_PESOS_CONFIANZA,
+            PRIOR_SESGO_CONFIANZA,
+            &mem.calibrador_confianza,
+            mem.calibradores_por_defensor.get(&def_clave),
+            true,
+        );
+        assert!(
+            b_blend < PRIOR_SESGO_CONFIANZA + 1.6,
+            "La mezcla convexa no debe apilar 2x el sesgo global y del defensor: b_blend={:.3}",
+            b_blend
+        );
+
+        // Deriva activa reduce la confianza global
+        let eval_sin_drift = evaluar_confianza_y_suficiencia(
+            &base,
+            &mem,
+            texto,
+            &aud,
+            None,
+            &PreferenciasEstilo::default(),
+            Some(def),
+        );
+        mem.page_hinkley_campos.insert(
+            "juzgado".into(),
+            crate::aprendizaje::EstadoPageHinkley {
+                drift_detectado: true,
+                ..Default::default()
+            },
+        );
+        let eval_con_drift = evaluar_confianza_y_suficiencia(
+            &base,
+            &mem,
+            texto,
+            &aud,
+            None,
+            &PreferenciasEstilo::default(),
+            Some(def),
+        );
+        assert!(
+            eval_con_drift.confianza_global < eval_sin_drift.confianza_global,
+            "Drift en campo crítico debe moderar confianza_global ({:.3} < {:.3})",
+            eval_con_drift.confianza_global,
+            eval_sin_drift.confianza_global
         );
     }
 }

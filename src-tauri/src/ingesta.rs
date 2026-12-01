@@ -844,16 +844,18 @@ fn aplicar_paquete_a_ledger(
             );
             continue;
         }
-        if let Some(mot_contra) = contradice_reglas_base_invariante(&r.regla) {
-            registrar_cuarentena_unica(
-                &mut ledger.cuarentena,
-                "regla",
-                &r.id,
-                &r.regla,
-                mot_contra,
-                &source_id,
-            );
-            continue;
+        if es_alcance_general_str(&r.defensor_alcance) {
+            if let Some(mot_contra) = contradice_reglas_base_invariante(&r.regla) {
+                registrar_cuarentena_unica(
+                    &mut ledger.cuarentena,
+                    "regla",
+                    &r.id,
+                    &r.regla,
+                    mot_contra,
+                    &source_id,
+                );
+                continue;
+            }
         }
         let (_, todos_basura) = limpiar_triggers_regla(&r.triggers, &r.regla);
         if todos_basura {
@@ -1525,7 +1527,8 @@ fn compactar_y_actualizar_memoria_base(
                 .triggers
                 .iter()
                 .any(|t| contiene_marcador_anonimizacion(t))
-            || contradice_reglas_base_invariante(&r_prev.regla).is_some()
+            || (es_alcance_general_str(&r_prev.defensor_alcance)
+                && contradice_reglas_base_invariante(&r_prev.regla).is_some())
         {
             continue;
         }
@@ -1558,7 +1561,9 @@ fn compactar_y_actualizar_memoria_base(
         {
             continue;
         }
-        if contradice_reglas_base_invariante(&mas_reciente.regla).is_some() {
+        if es_alcance_general_str(&mas_reciente.defensor_alcance)
+            && contradice_reglas_base_invariante(&mas_reciente.regla).is_some()
+        {
             continue;
         }
         let (triggers_limpios, todos_basura) =

@@ -1,12 +1,14 @@
 <script>
   import { onMount } from "svelte";
   import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+  import { listen as tauriListen } from "@tauri-apps/api/event";
   import {
     FileText,
     List,
     PanelLeftClose,
     PanelLeftOpen,
     BarChart3,
+    Layers,
     Share2,
     Package,
     FileSpreadsheet,
@@ -25,10 +27,11 @@
   import AudienciaForm from "./lib/components/AudienciaForm.svelte";
   import RegistrosTable from "./lib/components/RegistrosTable.svelte";
   import EstadisticasView from "./lib/components/EstadisticasView.svelte";
+  import ProcesosMasivosView from "./lib/components/ProcesosMasivosView.svelte";
   import Modals from "./lib/components/Modals.svelte";
 
   // Navegación y archivos
-  let vistaActiva = $state("formulario"); // "formulario" | "listado" | "estadisticas"
+  let vistaActiva = $state("formulario"); // "formulario" | "listado" | "masivo" | "estadisticas"
   let sidebarMobileOpen = $state(false);
   let sidebarColapsada = $state(false);
   let archivoActual = $state(null);
@@ -98,7 +101,16 @@
   let exportandoAprendizaje = $state(false);
   let diagnosticoIa = $state(null);
   let cargandoDiagnosticoIa = $state(false);
+  let ambitoDiagnosticoIa = $state("*");
   let consolidandoIa = $state(false);
+  let loteMasivo = $state(null);
+  let capacidadPlanilla = $state(null);
+  let procesandoMasivo = $state(false);
+  let loteMasivoPendientes = $derived(
+    (loteMasivo?.casos ?? []).filter(
+      (c) => c.estado === "por_revisar" || c.estado === "falta_info"
+    ).length
+  );
   let respondiendoAclaracion = $state(false);
   let aclaracionOcultadaId = $state("");
   let driveEstado = $state(null);
@@ -430,6 +442,8 @@
     vistaActiva = destino;
     if (destino === "estadisticas") {
       cargarEstadisticas();
+    } else if (destino === "masivo") {
+      cargarCapacidadPlanilla(loteMasivo?.archivo_destino || archivoActual);
     }
   }
 
@@ -593,6 +607,7 @@
         modalActivo = null;
         mostrarToast("Registro actualizado en Excel", "success");
         cargarResumenAprendizaje();
+        programarAutoSyncDrive();
       } else {
         const snapshotIa = iaSnapshot;
         totales = await invoke("cmd_guardar_audiencia", {
@@ -611,6 +626,7 @@
         } else {
           cargarResumenAprendizaje();
         }
+        programarAutoSyncDrive();
       }
     } catch (err) {
       const msg = String(err);
@@ -695,6 +711,7 @@
       errorModalCrear = "";
       errorModalDefensor = "";
       mostrarToast(`Archivo '${creado}' creado`, "success");
+      programarAutoSyncDrive();
     } catch (e) {
       const msg = String(e);
       if (errorPuenteTauriNoDisponible(msg)) {
@@ -782,6 +799,7 @@
       modalActivo = null;
       errorModalCarpeta = "";
       mostrarToast(`Carpeta movida/renombrada a '${renombrada}'`, "success");
+      programarAutoSyncDrive();
     } catch (e) {
       errorModalCarpeta = String(e);
     }
@@ -1151,6 +1169,7 @@
       }
       modalActivo = null;
       mostrarToast(`Planilla actualizada: '${rutaFinal}'`, "success");
+      programarAutoSyncDrive();
     } catch (e) {
       if (cambioRuta) {
         await refrescarListaArchivos();
@@ -1175,6 +1194,7 @@
       modalActivo = null;
       errorModalMover = "";
       mostrarToast(`Planilla movida a '${nuevaRuta}'`, "success");
+      programarAutoSyncDrive();
     } catch (e) {
       errorModalMover = String(e);
     }
@@ -1188,6 +1208,7 @@
           destinoCarpeta
         );
         mostrarToast(`Planilla movida a '${nuevaRuta}'`, "success", 2600);
+        programarAutoSyncDrive();
         return nuevaRuta;
       } else if (elemento.tipo === "carpeta") {
         const partes = elemento.ruta.split("/");
@@ -1198,6 +1219,7 @@
         if (nuevaRuta === elemento.ruta) return elemento.ruta;
         const movida = await aplicarMovimientoCarpeta(elemento.ruta, nuevaRuta);
         mostrarToast(`Carpeta movida a '${movida}'`, "success", 2600);
+        programarAutoSyncDrive();
         return movida;
       }
     } catch (e) {
@@ -1282,6 +1304,7 @@
           : `Archivo '${nombre}' eliminado`,
         "info"
       );
+      programarAutoSyncDrive();
     } catch (e) {
       mostrarToast(`Error al eliminar: ${e}`, "error");
     }
@@ -1639,6 +1662,7 @@
         yaExistia ? "info" : "success",
         2400
       );
+      if (!yaExistia) programarAutoSyncDrive();
       return canonical;
     } catch (e) {
       mostrarToast(String(e), "error");
@@ -1652,6 +1676,7 @@
       juzgadosGuardados = cfg.juzgados || [];
       cargarResumenAprendizaje();
       mostrarToast(`'${nombre}' eliminado de la lista`, "info", 2200);
+      programarAutoSyncDrive();
     } catch (e) {
       mostrarToast(String(e), "error");
     }
@@ -1679,6 +1704,7 @@
         yaExistia ? "info" : "success",
         2400
       );
+      if (!yaExistia) programarAutoSyncDrive();
       return canonical;
     } catch (e) {
       mostrarToast(String(e), "error");
@@ -1692,6 +1718,7 @@
       tiposGuardados = cfg.tipos_audiencia || [];
       cargarResumenAprendizaje();
       mostrarToast(`'${nombre}' eliminado de la lista`, "info", 2200);
+      programarAutoSyncDrive();
     } catch (e) {
       mostrarToast(String(e), "error");
     }
@@ -1751,6 +1778,7 @@
             cancelarEdicion();
           }
           mostrarToast(`Registro #${reg.numero} eliminado`, "info");
+          programarAutoSyncDrive();
         } catch (e) {
           mostrarToast(`Error eliminando registro: ${e}`, "error");
         }
@@ -1758,10 +1786,14 @@
     );
   }
 
-  async function cargarDiagnosticoIa() {
+  async function cargarDiagnosticoIa(ambito = ambitoDiagnosticoIa) {
+    const ambNorm = String(ambito || "*").trim() || "*";
+    ambitoDiagnosticoIa = ambNorm;
     cargandoDiagnosticoIa = true;
     try {
-      diagnosticoIa = await invoke("cmd_diagnostico_aprendizaje_ia");
+      diagnosticoIa = await invoke("cmd_diagnostico_aprendizaje_ia", {
+        ambito: ambNorm === "*" ? null : ambNorm,
+      });
     } catch {
       diagnosticoIa = null;
     } finally {
@@ -1776,7 +1808,7 @@
     mostrarGeminiKey = false;
     await cargarConfigInicial();
     modalActivo = "config_ia";
-    cargarDiagnosticoIa();
+    cargarDiagnosticoIa(ambitoDiagnosticoIa);
   }
 
   function abrirAutocompletarIa() {
@@ -1971,6 +2003,24 @@
     }
   }
 
+  async function agregarHechoIa({ ambito = "*", categoria = "general", contenido = "" } = {}) {
+    const texto = String(contenido || "").trim();
+    if (!texto) return false;
+    try {
+      diagnosticoIa = await invoke("cmd_agregar_hecho_ia", {
+        ambito: ambito || "*",
+        categoria: categoria || "general",
+        contenido: texto,
+      });
+      await cargarResumenAprendizaje();
+      mostrarToast("Criterio permanente guardado para la IA", "success", 2800);
+      return true;
+    } catch (e) {
+      mostrarToast(`No se pudo guardar el criterio: ${e}`, "error", 3600);
+      return false;
+    }
+  }
+
   async function eliminarHechoIa(hechoId) {
     if (!hechoId) return;
     try {
@@ -1990,6 +2040,328 @@
       mostrarToast("Entrada retirada del Playbook de IA", "info", 2800);
     } catch (e) {
       mostrarToast(`No se pudo retirar la entrada del Playbook: ${e}`, "error", 3600);
+    }
+  }
+
+  async function gestionarCriterioIa({
+    accion,
+    tipoObjeto,
+    id,
+    textoNuevo = null,
+    ambitoNuevo = null,
+    ambitoActual = ambitoDiagnosticoIa,
+  } = {}) {
+    if (!accion || !tipoObjeto || !id) return false;
+    try {
+      const amb = String(ambitoActual || ambitoDiagnosticoIa || "*").trim() || "*";
+      diagnosticoIa = await invoke("cmd_gestionar_criterio_ia", {
+        accion,
+        tipoObjeto,
+        id,
+        textoNuevo: textoNuevo ?? null,
+        ambitoNuevo: ambitoNuevo ?? null,
+        ambitoActual: amb === "*" ? null : amb,
+      });
+      await cargarResumenAprendizaje();
+      const etiquetaAccion =
+        accion === "editar"
+          ? "Criterio actualizado"
+          : accion === "olvidar"
+            ? "Criterio olvidado"
+            : accion === "pausar"
+              ? "Criterio pausado"
+              : accion === "reactivar"
+                ? "Criterio reactivado"
+                : accion === "invertir"
+                  ? "Preferencia invertida"
+                  : accion === "mover_ambito"
+                    ? "Alcance actualizado"
+                    : "Memoria actualizada";
+      mostrarToast(etiquetaAccion, "info", 2600);
+      return true;
+    } catch (e) {
+      mostrarToast(`No se pudo actualizar el criterio: ${e}`, "error", 3600);
+      return false;
+    }
+  }
+
+  async function eliminarAliasIa({
+    campo,
+    entradaNorm,
+    canonico,
+    defensorAlcance = "*",
+    ambitoActual = ambitoDiagnosticoIa,
+  } = {}) {
+    if (!campo || !entradaNorm || !canonico) return false;
+    try {
+      const amb = String(ambitoActual || ambitoDiagnosticoIa || "*").trim() || "*";
+      diagnosticoIa = await invoke("cmd_eliminar_alias_ia", {
+        campo,
+        entradaNorm,
+        canonico,
+        defensorAlcance: defensorAlcance || "*",
+        ambitoActual: amb === "*" ? null : amb,
+      });
+      await cargarResumenAprendizaje();
+      mostrarToast("Abreviación olvidada de la memoria de IA", "info", 2600);
+      return true;
+    } catch (e) {
+      mostrarToast(`No se pudo olvidar la abreviación: ${e}`, "error", 3600);
+      return false;
+    }
+  }
+
+  async function configurarCompletitudCampoIa({
+    ambito = ambitoDiagnosticoIa,
+    campo,
+    modo,
+  } = {}) {
+    if (!campo || !modo) return false;
+    try {
+      const amb = String(ambito || ambitoDiagnosticoIa || "*").trim() || "*";
+      diagnosticoIa = await invoke("cmd_configurar_completitud_campo_ia", {
+        ambito: amb === "*" ? null : amb,
+        campo,
+        modo,
+      });
+      await cargarResumenAprendizaje();
+      mostrarToast("Perfil de completitud actualizado", "success", 2400);
+      return true;
+    } catch (e) {
+      mostrarToast(`No se pudo actualizar el perfil de completitud: ${e}`, "error", 3600);
+      return false;
+    }
+  }
+
+  async function reiniciarMemoriaAmbitoIa(ambito = ambitoDiagnosticoIa) {
+    try {
+      const amb = String(ambito || ambitoDiagnosticoIa || "*").trim() || "*";
+      diagnosticoIa = await invoke("cmd_reiniciar_memoria_ambito", {
+        ambito: amb === "*" ? null : amb,
+      });
+      await cargarResumenAprendizaje();
+      mostrarToast(
+        amb === "*"
+          ? "Memoria general reiniciada (sin reglas ni hábitos previos)"
+          : `Memoria reiniciada para ${amb}`,
+        "info",
+        3400
+      );
+      return true;
+    } catch (e) {
+      mostrarToast(`No se pudo reiniciar la memoria: ${e}`, "error", 3800);
+      return false;
+    }
+  }
+
+  async function cargarCapacidadPlanilla(nombreArchivo = archivoActual) {
+    const dest = String(nombreArchivo || "").trim();
+    if (!dest) {
+      capacidadPlanilla = null;
+      return;
+    }
+    try {
+      capacidadPlanilla = await invoke("cmd_obtener_capacidad_planilla", {
+        nombreArchivo: dest,
+      });
+    } catch {
+      capacidadPlanilla = null;
+    }
+  }
+
+  async function cargarLoteMasivoActivo() {
+    try {
+      loteMasivo = await invoke("cmd_obtener_lote_masivo_activo");
+      if (loteMasivo?.archivo_destino) {
+        await cargarCapacidadPlanilla(loteMasivo.archivo_destino);
+      }
+    } catch {
+      loteMasivo = null;
+    }
+  }
+
+  async function sincronizarTrasEnvioMasivo(res) {
+    if (!res) return;
+    loteMasivo = res.lote;
+    if (res.capacidad) {
+      capacidadPlanilla = res.capacidad;
+    }
+    if (res.totales && archivoActual && res.lote?.archivo_destino === archivoActual) {
+      totales = res.totales;
+      await recargarArchivoActual();
+    }
+    await cargarResumenAprendizaje();
+    programarAutoSyncDrive();
+  }
+
+  async function prepararYProcesarMasivo({
+    archivoDestino,
+    textoDirecto = null,
+    archivoNombre = null,
+    archivoB64 = null,
+    archivos = null,
+  }) {
+    if (procesandoMasivo) return;
+    procesandoMasivo = true;
+    try {
+      loteMasivo = await invoke("cmd_preparar_lote_masivo", {
+        archivoDestino,
+        textoDirecto,
+        archivoNombre,
+        archivoB64,
+        archivos,
+      });
+      await cargarCapacidadPlanilla(archivoDestino);
+      loteMasivo = await invoke("cmd_procesar_lote_masivo");
+      mostrarToast(
+        `Lote analizado (${loteMasivo?.total_casos ?? 0} casos)`,
+        "success",
+        3000
+      );
+    } catch (e) {
+      mostrarToast(`Error procesando lote: ${e}`, "error", 4500);
+    } finally {
+      procesandoMasivo = false;
+    }
+  }
+
+  async function enviarCasoMasivo({
+    caso,
+    datosFinales,
+    comentarioUsuario = null,
+    permitirDuplicado = false,
+  }) {
+    const res = await invoke("cmd_enviar_caso_masivo", {
+      casoId: caso.id,
+      datosFinales,
+      comentarioUsuario: comentarioUsuario || null,
+      permitirDuplicado: Boolean(permitirDuplicado),
+    });
+    await sincronizarTrasEnvioMasivo(res);
+    mostrarToast(`Caso #${caso.indice + 1} guardado en Excel`, "success", 2400);
+    return res;
+  }
+
+  async function enviarSegurosMasivo(listaSeguros = []) {
+    if (!Array.isArray(listaSeguros) || listaSeguros.length === 0) return { enviados: 0 };
+    let enviados = 0;
+    for (const c of listaSeguros) {
+      try {
+        await enviarCasoMasivo({
+          caso: c,
+          datosFinales: c.prediccion,
+          comentarioUsuario: null,
+          permitirDuplicado: false,
+        });
+        enviados += 1;
+      } catch (e) {
+        const msg = String(e || "");
+        if (msg.startsWith("POSIBLE_DUPLICADO:")) {
+          let dup = null;
+          try {
+            dup = JSON.parse(msg.slice("POSIBLE_DUPLICADO:".length));
+          } catch (_) {}
+          if (enviados > 0) {
+            mostrarToast(`${enviados} casos seguros enviados a Excel`, "success", 2400);
+          }
+          mostrarToast(
+            `Caso #${c.indice + 1} requiere revisión: posible audiencia duplicada (${dup?.radicado || "revisa la planilla"}).`,
+            "info",
+            4000
+          );
+          return { enviados, stoppedCaso: c, duplicado: dup };
+        }
+        mostrarToast(`Se detuvo en caso #${c.indice + 1}: ${e}`, "error", 3800);
+        break;
+      }
+    }
+    if (enviados > 0) {
+      mostrarToast(`${enviados} casos seguros enviados a Excel`, "success", 2800);
+    }
+    return { enviados, stoppedCaso: null, duplicado: null };
+  }
+
+  async function rechazarCasoMasivo({ caso, comentarioUsuario = null }) {
+    try {
+      loteMasivo = await invoke("cmd_rechazar_caso_masivo", {
+        casoId: caso.id,
+        comentarioUsuario: comentarioUsuario || null,
+      });
+      await cargarResumenAprendizaje();
+      mostrarToast(`Caso #${caso.indice + 1} descartado por falta de información`, "info", 2800);
+      programarAutoSyncDrive();
+    } catch (e) {
+      mostrarToast(`No se pudo descartar el caso: ${e}`, "error", 3600);
+    }
+  }
+
+  async function confirmarDuplicadoCasoMasivo({ caso, comentarioUsuario = null }) {
+    try {
+      loteMasivo = await invoke("cmd_confirmar_duplicado_masivo", {
+        casoId: caso.id,
+        comentarioUsuario: comentarioUsuario || null,
+      });
+      await cargarResumenAprendizaje();
+      mostrarToast(
+        `Caso #${caso.indice + 1} descartado como duplicado (aprendizaje guardado)`,
+        "info",
+        2800
+      );
+      programarAutoSyncDrive();
+    } catch (e) {
+      mostrarToast(`No se pudo marcar como duplicado: ${e}`, "error", 3600);
+    }
+  }
+
+  async function reevaluarPendientesMasivo() {
+    if (procesandoMasivo) return;
+    procesandoMasivo = true;
+    try {
+      loteMasivo = await invoke("cmd_reevaluar_pendientes_masivo");
+      mostrarToast("Casos pendientes re-evaluados con tus últimos criterios", "success", 3000);
+    } catch (e) {
+      mostrarToast(`No se pudieron re-evaluar los pendientes: ${e}`, "error", 4000);
+    } finally {
+      procesandoMasivo = false;
+    }
+  }
+
+  async function editarRecienEnviadoMasivo({
+    caso,
+    datosFinales,
+    comentarioUsuario = null,
+    permitirDuplicado = false,
+  }) {
+    const res = await invoke("cmd_editar_recien_enviado_masivo", {
+      casoId: caso.id,
+      datosFinales,
+      comentarioUsuario: comentarioUsuario || null,
+      permitirDuplicado: Boolean(permitirDuplicado),
+    });
+    await sincronizarTrasEnvioMasivo(res);
+    mostrarToast(`Caso #${caso.indice + 1} actualizado en Excel`, "success", 2600);
+    return res;
+  }
+
+  async function deshacerEnvioMasivo(caso) {
+    try {
+      const res = await invoke("cmd_deshacer_envio_masivo", {
+        casoId: caso.id,
+      });
+      await sincronizarTrasEnvioMasivo(res);
+      mostrarToast(`Envío del caso #${caso.indice + 1} revertido`, "info", 2800);
+    } catch (e) {
+      mostrarToast(`No se pudo deshacer el envío: ${e}`, "error", 3800);
+    }
+  }
+
+  async function limpiarLoteMasivo() {
+    try {
+      await invoke("cmd_limpiar_lote_masivo");
+      loteMasivo = null;
+      mostrarToast("Lote masivo limpiado", "info", 2200);
+    } catch (e) {
+      mostrarToast(`No se pudo limpiar el lote: ${e}`, "error", 3200);
     }
   }
 
@@ -2013,12 +2385,63 @@
     }
   }
 
+  const INTERVALO_AUTO_SYNC_DRIVE_MS = 20 * 60 * 1000;
+  let ultimoSyncCierreMs = 0;
+  let ultimoSyncResumeMs = 0;
+  let timerAutoSyncDrive = null;
+  let cambiosPendientesDrive = false;
+  let saliendoAndroidConSync = false;
+
+  function cancelarAutoSyncDriveProgramado() {
+    if (timerAutoSyncDrive !== null) {
+      clearTimeout(timerAutoSyncDrive);
+      timerAutoSyncDrive = null;
+    }
+  }
+
+  function programarAutoSyncDrive(retrasoMs = 4000) {
+    cambiosPendientesDrive = true;
+    if (!driveEstado?.conectado || !driveEstado?.auto_sync) return;
+    cancelarAutoSyncDriveProgramado();
+    timerAutoSyncDrive = setTimeout(() => {
+      timerAutoSyncDrive = null;
+      if (driveEstado?.conectado && driveEstado?.auto_sync && !sincronizandoDrive) {
+        sincronizarGoogleDrive(true);
+      }
+    }, retrasoMs);
+  }
+
+  function sincronizarAlCerrarEnSegundoPlano(forzarExplicito = false) {
+    if (!driveEstado?.conectado || !driveEstado?.auto_sync || sincronizandoDrive) return;
+    const forzar = Boolean(forzarExplicito || cambiosPendientesDrive);
+    const ahora = Date.now();
+    if (!forzar && ahora - ultimoSyncCierreMs < 15000) return;
+    cancelarAutoSyncDriveProgramado();
+    ultimoSyncCierreMs = ahora;
+    invoke("cmd_sincronizar_drive_al_cerrar", { forzar })
+      .then((ok) => {
+        if (ok) cambiosPendientesDrive = false;
+      })
+      .catch(() => {});
+  }
+
+  function sincronizarAlVolverEnSegundoPlano() {
+    if (!driveEstado?.conectado || !driveEstado?.auto_sync || sincronizandoDrive) return;
+    const ahora = Date.now();
+    if (ahora - ultimoSyncResumeMs < 60000) return;
+    ultimoSyncResumeMs = ahora;
+    sincronizarGoogleDrive(true);
+  }
+
   async function sincronizarGoogleDrive(silencioso = false) {
     if (sincronizandoDrive) return;
+    cancelarAutoSyncDriveProgramado();
     sincronizandoDrive = true;
     errorDrive = "";
     try {
       const res = await invoke("cmd_sincronizar_drive");
+      cambiosPendientesDrive = false;
+      ultimoSyncCierreMs = Date.now();
       await Promise.all([
         refrescarListaArchivos(),
         cargarConfigInicial(),
@@ -2140,6 +2563,8 @@
 
   async function desconectarGoogleDrive() {
     errorDrive = "";
+    cancelarAutoSyncDriveProgramado();
+    cambiosPendientesDrive = false;
     try {
       const est = await invoke("cmd_desconectar_drive");
       driveEstado = est;
@@ -2347,6 +2772,18 @@
       }
     }
 
+    if (!modalActivo && typeof document !== "undefined") {
+      const dialogoAbierto = document.querySelector("dialog[open]");
+      if (dialogoAbierto) {
+        const cancelEvt = new Event("cancel", { cancelable: true });
+        dialogoAbierto.dispatchEvent(cancelEvt);
+        if (dialogoAbierto.open && typeof dialogoAbierto.close === "function") {
+          dialogoAbierto.close();
+        }
+        return "handled";
+      }
+    }
+
     if (modalActivo) {
       modalActivo = null;
       return "handled";
@@ -2363,21 +2800,85 @@
       cambiarVista("formulario");
       return "handled";
     }
+    const puente = obtenerPuenteAndroid();
+    if (
+      driveEstado?.conectado &&
+      driveEstado?.auto_sync &&
+      typeof puente?.moveToBackground === "function"
+    ) {
+      if (saliendoAndroidConSync) {
+        return "exit";
+      }
+      saliendoAndroidConSync = true;
+      cancelarAutoSyncDriveProgramado();
+      mostrarToast("Sincronizando en la nube antes de salir...", "info", 3200);
+      (async () => {
+        try {
+          await invoke("cmd_sincronizar_drive_al_cerrar", { forzar: true });
+          cambiosPendientesDrive = false;
+          ultimoSyncCierreMs = Date.now();
+        } catch (_) {
+        } finally {
+          saliendoAndroidConSync = false;
+          try {
+            puente.moveToBackground();
+          } catch (_) {}
+        }
+      })();
+      return "handled";
+    }
     return "exit";
   }
 
   onMount(() => {
+    const manejarVisibilitySync = () => {
+      if (typeof document === "undefined") return;
+      if (document.visibilityState === "hidden") {
+        sincronizarAlCerrarEnSegundoPlano();
+      } else if (document.visibilityState === "visible") {
+        sincronizarAlVolverEnSegundoPlano();
+      }
+    };
     if (typeof window !== "undefined") {
       window.__lokusHandleAndroidBack = manejarAtrasAndroid;
       window.__lokusOnGoogleAuthCallback = procesarCallbackGoogleAndroid;
+      window.__lokusOnAppBackground = sincronizarAlCerrarEnSegundoPlano;
+      window.__lokusOnAppResume = sincronizarAlVolverEnSegundoPlano;
     }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", manejarVisibilitySync);
+    }
+    const intervaloAutoSyncDrive = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      if (
+        !driveEstado?.conectado ||
+        !driveEstado?.auto_sync ||
+        sincronizandoDrive ||
+        conectandoDrive ||
+        procesandoMasivo
+      ) {
+        return;
+      }
+      sincronizarGoogleDrive(true);
+    }, INTERVALO_AUTO_SYNC_DRIVE_MS);
     return () => {
+      cancelarAutoSyncDriveProgramado();
+      clearInterval(intervaloAutoSyncDrive);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", manejarVisibilitySync);
+      }
       if (typeof window !== "undefined") {
         if (window.__lokusHandleAndroidBack === manejarAtrasAndroid) {
           delete window.__lokusHandleAndroidBack;
         }
         if (window.__lokusOnGoogleAuthCallback === procesarCallbackGoogleAndroid) {
           delete window.__lokusOnGoogleAuthCallback;
+        }
+        if (window.__lokusOnAppBackground === sincronizarAlCerrarEnSegundoPlano) {
+          delete window.__lokusOnAppBackground;
+        }
+        if (window.__lokusOnAppResume === sincronizarAlVolverEnSegundoPlano) {
+          delete window.__lokusOnAppResume;
         }
       }
     };
@@ -2393,6 +2894,23 @@
     if (archivosDisponibles.length > 0 && !archivoActual) {
       archivoActual = archivosDisponibles[0];
       await recargarArchivoActual();
+    }
+    cargarLoteMasivoActivo();
+    if (typeof window !== "undefined" && typeof window.__TAURI_INTERNALS__?.transformCallback === "function") {
+      try {
+        tauriListen("masivo://progreso", (event) => {
+          const p = event?.payload;
+          if (p && loteMasivo && p.lote_id === loteMasivo.id) {
+            loteMasivo = {
+              ...loteMasivo,
+              procesados: p.procesados ?? loteMasivo.procesados,
+            };
+          }
+        });
+        tauriListen("drive://sincronizando-cierre", () => {
+          mostrarToast("Sincronizando en la nube antes de cerrar...", "info", 4000);
+        });
+      } catch (_) {}
     }
     const puente = obtenerPuenteAndroid();
     const rawPending = puente?.consumePendingGoogleAuthCallback?.();
@@ -2497,6 +3015,22 @@
           <button
             type="button"
             role="tab"
+            aria-selected={vistaActiva === "masivo"}
+            class="topbar-tab {vistaActiva === 'masivo' ? 'active' : ''}"
+            onclick={() => cambiarVista("masivo")}
+          >
+            <Layers size={14} strokeWidth={2} />
+            <span>Procesos Masivos</span>
+            {#if loteMasivoPendientes > 0}
+              <span class="tab-count">{loteMasivoPendientes}</span>
+            {/if}
+          </button>
+
+          <span class="topbar-sep" aria-hidden="true"></span>
+
+          <button
+            type="button"
+            role="tab"
             aria-selected={vistaActiva === "estadisticas"}
             class="topbar-tab {vistaActiva === 'estadisticas' ? 'active' : ''}"
             onclick={() => cambiarVista("estadisticas")}
@@ -2574,7 +3108,7 @@
       </div>
     </header>
 
-    {#if vistaActiva !== "estadisticas"}
+    {#if vistaActiva !== "estadisticas" && vistaActiva !== "masivo"}
       <div class="active-doc-bar">
         <div class="active-doc-left">
           <FileSpreadsheet size={14} strokeWidth={2} class="active-doc-icon" />
@@ -2687,6 +3221,33 @@
           onEditar={cargarRegistroParaEdicion}
           onEliminar={eliminarRegistroFila}
         />
+      {:else if vistaActiva === "masivo"}
+        <ProcesosMasivosView
+          {archivosDisponibles}
+          {archivoActual}
+          {defensorArchivo}
+          {aiStatus}
+          {juzgadosGuardados}
+          {tiposGuardados}
+          lote={loteMasivo}
+          {capacidadPlanilla}
+          procesando={procesandoMasivo}
+          onCambiarArchivoDestino={cargarCapacidadPlanilla}
+          onPrepararYProcesar={prepararYProcesarMasivo}
+          onEnviarCaso={enviarCasoMasivo}
+          onEnviarSeguros={enviarSegurosMasivo}
+          onRechazarCaso={rechazarCasoMasivo}
+          onConfirmarDuplicado={confirmarDuplicadoCasoMasivo}
+          onReevaluarPendientes={reevaluarPendientesMasivo}
+          onEditarRecienEnviado={editarRecienEnviadoMasivo}
+          onDeshacerEnvio={deshacerEnvioMasivo}
+          onLimpiarLote={limpiarLoteMasivo}
+          onAbrirConfigIa={abrirConfiguracionIa}
+          onAgregarJuzgado={agregarJuzgadoUsuario}
+          onEliminarJuzgado={eliminarJuzgadoUsuario}
+          onAgregarTipo={agregarTipoAudienciaUsuario}
+          onEliminarTipo={eliminarTipoAudienciaUsuario}
+        />
       {:else}
         <EstadisticasView
           stats={estadisticas}
@@ -2770,13 +3331,19 @@
   {cargandoRespaldos}
   {diagnosticoIa}
   {cargandoDiagnosticoIa}
+  {ambitoDiagnosticoIa}
   {defensorArchivo}
   {consolidandoIa}
   {toast}
   onRefrescarDiagnosticoIa={cargarDiagnosticoIa}
   onConsolidarMemoriaIa={consolidarMemoriaIaManual}
+  onAgregarHechoIa={agregarHechoIa}
   onEliminarHechoIa={eliminarHechoIa}
   onEliminarItemPlaybookIa={eliminarItemPlaybookIa}
+  onGestionarCriterioIa={gestionarCriterioIa}
+  onEliminarAliasIa={eliminarAliasIa}
+  onConfigurarCompletitudCampoIa={configurarCompletitudCampoIa}
+  onReiniciarMemoriaAmbito={reiniciarMemoriaAmbitoIa}
   {driveEstado}
   {sincronizandoDrive}
   {conectandoDrive}
