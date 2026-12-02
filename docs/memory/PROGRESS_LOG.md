@@ -4,6 +4,12 @@
 
 ---
 
+## `2026-12-02` — Reintento selectivo del build Android ante HTTP 429
+- **Causa:** El job de Android compiló correctamente Rust, pero Gradle no pudo descargar dependencias Kotlin de Maven Central tras recibir HTTP `429 Too Many Requests`.
+- **Cambio:** `.github/workflows/release-android.yml` reintenta el build hasta dos veces adicionales, con espera incremental, solo ante HTTP `429`; los errores de build no relacionados fallan de inmediato.
+
+---
+
 ## `2026-12-01` — Publicación Release `v5.5.0`
 - **Versión:** `5.4.1` → `5.5.0` en `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `AGENTS.md`, `CHANGELOG.md` y `docs/memory/PROJECT_CONTEXT.md`.
 - **Android y privacidad:** Sincronizados los hooks de ciclo de vida (`onResume`, `onPause`, `onStop`, `moveToBackground`) en `scripts/configure-android.mjs`, protegidos archivos locales con datos reales en `.gitignore` y anonimizados nombres en prueba ignorada de `masivo.rs`.

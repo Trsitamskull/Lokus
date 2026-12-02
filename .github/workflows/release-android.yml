@@ -155,7 +155,31 @@ jobs:
       - name: Build Android (APK firmado + AAB)
         env:
           LOKUS_GOOGLE_CLIENT_ID: ${{ secrets.LOKUS_GOOGLE_CLIENT_ID_ANDROID }}
-        run: npx tauri android build --target aarch64 --apk --aab --ci
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_LOG="$RUNNER_TEMP/lokus-android-build.log"
+
+          for attempt in 1 2 3; do
+            echo "Compilando Android (intento $attempt/3)..."
+            if npx tauri android build --target aarch64 --apk --aab --ci 2>&1 | tee "$BUILD_LOG"; then
+              exit 0
+            fi
+
+            if ! grep -Eq 'Received status code 429|HTTP 429' "$BUILD_LOG"; then
+              echo "La compilación falló por una causa distinta a HTTP 429; no se reintentará." >&2
+              exit 1
+            fi
+
+            if [ "$attempt" -eq 3 ]; then
+              echo "Maven Central siguió respondiendo HTTP 429 tras 3 intentos." >&2
+              exit 1
+            fi
+
+            delay=$((attempt * 20))
+            echo "Maven Central limitó temporalmente las solicitudes; reintento en ${delay}s."
+            sleep "$delay"
+          done
 
       - name: Resolver versión, verificar firma y preparar artefactos
         id: vars
