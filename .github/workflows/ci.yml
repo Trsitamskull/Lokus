@@ -1,0 +1,83 @@
+name: CI — Verificación Multiplataforma Lokus
+
+on:
+  push:
+    branches:
+      - rust-tauri
+      - main
+  pull_request:
+
+concurrency:
+  group: lokus-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build, UI Audit, Playwright, Ingesta, Android Check & Rust Tests
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repositorio
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies (WebKit/Tauri)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo / Rust target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Instalar dependencias frontend
+        run: npm ci
+
+      - name: Compilar frontend (requerido antes de cargo test)
+        run: npm run build
+
+      - name: Auditoría estática de UI (lokus-ui-craft)
+        run: |
+          set +e
+          python3 .agents/skills/lokus-ui-craft/scripts/audit_ui.py --root src --format json > audit_ui.json
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+            echo "audit_ui.py falló con código inesperado $rc" >&2
+            exit "$rc"
+          fi
+          node -e '
+            const fs = require("fs");
+            const report = JSON.parse(fs.readFileSync("audit_ui.json", "utf8"));
+            console.log("audit_ui total_issues:", report.total_issues, report.summary_by_rule);
+            if (typeof report.total_issues !== "number" || report.total_issues > 18) {
+              console.error("Regresión en auditoría UI: máximo 18 excepciones documentadas, obtenido", report.total_issues);
+              process.exit(1);
+            }
+          '
+          rm -f audit_ui.json
+
+      - name: Instalar navegador Chromium para Playwright y ejecutar test:ui
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:ui
+
+      - name: Ejecutar suite E2E de ingesta
+        run: node tests/e2e_ingesta/check_suite.mjs
+
+      - name: Validar script de configuración Android (--check)
+        run: node scripts/configure-android.mjs --check
+
+      - name: Ejecutar pruebas unitarias y de integración en Rust
+        run: cargo test --manifest-path src-tauri/Cargo.toml

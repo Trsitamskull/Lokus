@@ -1801,13 +1801,13 @@ fn compactar_y_actualizar_memoria_base(
     let mut correcciones_finales = correcciones_base_fijas;
     correcciones_finales.extend(corr_seleccionadas);
 
-    // 3) Compactar tabla_alias (deduplicando variantes de tildes y promoviendo consenso a "*")
-    let mut alias_agrupados: BTreeMap<
+    // 3) Compactar tabla_alias (deduplicando variantes de tildes, fuentes importadas vía .lokus y promoviendo consenso a "*")
+    let mut alias_por_clave_fuentes: BTreeMap<
         (String, String, String, String),
-        AliasEstadistico,
+        Vec<(String, AliasEstadistico)>,
     > = BTreeMap::new();
 
-    for f in ledger.fuentes.values() {
+    for (sid, f) in &ledger.fuentes {
         let fuente_aliases: Vec<AliasEstadistico> = if !f.tabla_alias_raw.is_empty() {
             f.tabla_alias_raw.clone()
         } else {
@@ -1841,21 +1841,48 @@ fn compactar_y_actualizar_memoria_base(
             if campo.is_empty() || entrada.is_empty() || can_key.is_empty() {
                 continue;
             }
-            let key = (campo.clone(), entrada.clone(), can_key, alc.clone());
-            let entry = alias_agrupados.entry(key).or_insert_with(|| AliasEstadistico {
-                campo,
-                entrada_norm: entrada,
-                canonico: colapsar_espacios(&a.canonico),
-                alpha: PRIOR_ALIAS_ALPHA,
-                beta: PRIOR_ALIAS_BETA,
-                defensor_alcance: alc,
-                defensores_confirmantes: Vec::new(),
-                ultima_actualizacion: a.ultima_actualizacion.clone(),
-            });
+            let key = (campo, entrada, can_key, alc);
+            alias_por_clave_fuentes
+                .entry(key)
+                .or_default()
+                .push((sid.clone(), a));
+        }
+    }
+
+    let mut alias_agrupados: BTreeMap<(String, String, String, String), AliasEstadistico> =
+        BTreeMap::new();
+    for (key, mut lista_fuentes) in alias_por_clave_fuentes {
+        let fuentes_presentes: BTreeSet<String> =
+            lista_fuentes.iter().map(|(s, _)| s.clone()).collect();
+        lista_fuentes.sort_by_key(|(sid, _)| {
+            let es_copia = ledger.fuentes[sid]
+                .fuentes_importadas
+                .iter()
+                .any(|imp| fuentes_presentes.contains(imp));
+            (es_copia, sid.clone())
+        });
+
+        let (campo, entrada, _, alc) = key.clone();
+        let mut entry = AliasEstadistico {
+            campo,
+            entrada_norm: entrada,
+            canonico: colapsar_espacios(&lista_fuentes[0].1.canonico),
+            alpha: PRIOR_ALIAS_ALPHA,
+            beta: PRIOR_ALIAS_BETA,
+            defensor_alcance: alc,
+            defensores_confirmantes: Vec::new(),
+            ultima_actualizacion: lista_fuentes[0].1.ultima_actualizacion.clone(),
+        };
+        let mut fuentes_independientes = 0usize;
+
+        for (sid, a) in &lista_fuentes {
+            let f_obj = &ledger.fuentes[sid];
+            let es_copia_lokus = f_obj
+                .fuentes_importadas
+                .iter()
+                .any(|imp| fuentes_presentes.contains(imp));
+
             entry.canonico = elegir_nombre_mas_rico(&entry.canonico, &a.canonico);
-            entry.alpha += (a.alpha - PRIOR_ALIAS_ALPHA).max(0.5);
-            entry.beta += (a.beta - PRIOR_ALIAS_BETA).max(0.0);
-            normalizar_ess_par(&mut entry.alpha, &mut entry.beta, MAX_ESS_N);
             for d in &a.defensores_confirmantes {
                 let dn = normalizar_clave_defensor(d);
                 if !dn.is_empty() && !entry.defensores_confirmantes.contains(&dn) {
@@ -1874,7 +1901,16 @@ fn compactar_y_actualizar_memoria_base(
             {
                 entry.ultima_actualizacion = a.ultima_actualizacion.clone();
             }
+
+            if es_copia_lokus && fuentes_independientes > 0 {
+                continue;
+            }
+            fuentes_independientes += 1;
+            entry.alpha += (a.alpha - PRIOR_ALIAS_ALPHA).max(0.0);
+            entry.beta += (a.beta - PRIOR_ALIAS_BETA).max(0.0);
+            normalizar_ess_par(&mut entry.alpha, &mut entry.beta, MAX_ESS_N);
         }
+        alias_agrupados.insert(key, entry);
     }
 
     let mut alias_finales: Vec<AliasEstadistico> = alias_agrupados
@@ -3023,5 +3059,72 @@ mod tests {
             .any(|a| a.contains("overlap_con_crecimiento_posterior")));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_m1_alias_retractado_sin_alpha_espurio_y_dedup_lokus_en_alias() {
+        let base_mem = MemoriaAprendizaje::default();
+        let mut ledger = LedgerIngesta::default();
+
+        // Fuente original A: tiene 1 alias válido J10M y 1 alias retractado J99 (alpha=1.0, beta=3.5)
+        let mut f_a = FuenteLedger::default();
+        f_a.source_id = "inst-a".into();
+        f_a.ultimo_exportado = "2026-12-01T10:00:00Z".into();
+        f_a.tabla_alias_raw = vec![
+            AliasEstadistico {
+                campo: "juzgado".into(),
+                entrada_norm: "j10m".into(),
+                canonico: "Juzgado 10 Penal Municipal".into(),
+                alpha: 3.0,
+                beta: 1.2,
+                defensor_alcance: "ana prueba".into(),
+                defensores_confirmantes: vec!["ana prueba".into()],
+                ultima_actualizacion: "2026-12-01T10:00:00Z".into(),
+            },
+            AliasEstadistico {
+                campo: "juzgado".into(),
+                entrada_norm: "j99".into(),
+                canonico: "Juzgado 99 Penal Municipal".into(),
+                alpha: 1.0,
+                beta: 3.5,
+                defensor_alcance: "ana prueba".into(),
+                defensores_confirmantes: vec!["ana prueba".into()],
+                ultima_actualizacion: "2026-12-01T10:00:00Z".into(),
+            },
+        ];
+
+        // Fuente B importó A vía .lokus y transporta copia exacta de J10M + J99
+        let mut f_b = FuenteLedger::default();
+        f_b.source_id = "inst-b".into();
+        f_b.ultimo_exportado = "2026-12-02T10:00:00Z".into();
+        f_b.fuentes_importadas = vec!["inst-a".into()];
+        f_b.tabla_alias_raw = f_a.tabla_alias_raw.clone();
+
+        ledger.fuentes.insert("inst-a".into(), f_a);
+        ledger.fuentes.insert("inst-b".into(), f_b);
+
+        let (mem_compactada, _rep) =
+            compactar_y_actualizar_memoria_base(&base_mem, &ledger).unwrap();
+
+        // El alias retractado J99 (alpha=1.0, beta=3.5) NO debe ganar alpha=+0.5 ni colarse a base
+        assert!(
+            !mem_compactada
+                .tabla_alias
+                .iter()
+                .any(|a| a.entrada_norm == "j99"),
+            "Alias retractado no debe recibir evidencia positiva espuria: {:?}",
+            mem_compactada.tabla_alias
+        );
+        // J10M no debe haberse duplicado entre inst-a e inst-b (alpha debe seguir siendo 3.0, no 5.0)
+        let j10m = mem_compactada
+            .tabla_alias
+            .iter()
+            .find(|a| a.entrada_norm == "j10m")
+            .expect("J10M debe conservarse");
+        assert!(
+            (j10m.alpha - 3.0).abs() < 1e-6,
+            "Copia .lokus inst-b no debe sumar doble evidencia a J10M: alpha={}",
+            j10m.alpha
+        );
     }
 }

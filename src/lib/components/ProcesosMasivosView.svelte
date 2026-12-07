@@ -326,7 +326,7 @@
   <div class="card masivo-setup-card">
     <div class="masivo-setup-head">
       <div>
-        <h2 class="masivo-title">Procesos Masivos</h2>
+        <h1 class="masivo-title">Procesos Masivos</h1>
         <p class="masivo-subtitle">
           Sube uno o varios PDF, Word (.docx), .txt/.csv o pega múltiples casos; revisa de mayor a menor confianza y envía con un clic.
         </p>

@@ -4,6 +4,8 @@ pub mod config;
 pub mod estadistica_ia;
 pub mod excel;
 pub mod ingesta;
+#[cfg(not(mobile))]
+pub mod instancia_unica;
 pub mod masivo;
 pub mod models;
 pub mod paquete;
@@ -52,7 +54,9 @@ use excel::{
     restaurar_respaldo, validar_color_carpeta, CapacidadPlanilla, RespaldoInfo,
 };
 use std::collections::BTreeMap;
+#[cfg(not(mobile))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(mobile))]
 use tauri::Emitter;
 use models::{
     es_alcance_general, normalizar_clave_defensor, validar_audiencia, AudienciaInput,
@@ -363,6 +367,56 @@ impl Drop for ConsolidacionGuard {
     }
 }
 
+async fn ejecutar_induccion_cluster_pendiente() {
+    if let Some((cluster_id, corrs)) =
+        tauri::async_runtime::spawn_blocking(obtener_cluster_listo_para_inducir_ia)
+            .await
+            .ok()
+            .flatten()
+    {
+        if intentar_reservar_cluster_induccion(&cluster_id) {
+            let _guard = ClusterInduccionGuard(cluster_id.clone());
+            let ids: Vec<String> = corrs.iter().map(|c| c.id.clone()).collect();
+            if let Ok(analisis) = analizar_cluster_correcciones_ia(&corrs).await {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    aplicar_analisis_cluster_ia(&cluster_id, &ids, &analisis)
+                })
+                .await;
+            }
+        }
+    }
+}
+
+pub(crate) fn disparar_induccion_y_consolidacion_en_segundo_plano(defensor: Option<String>) {
+    // Inducción diferida por clústeres + consolidación periódica no bloqueantes en segundo plano
+    tauri::async_runtime::spawn(async move {
+        ejecutar_induccion_cluster_pendiente().await;
+
+        let consolidacion_activa = tauri::async_runtime::spawn_blocking(|| {
+            config::cargar_settings().consolidacion_ia_activa
+        })
+        .await
+        .unwrap_or(false);
+        if consolidacion_activa && intentar_reservar_consolidacion() {
+            let _cons_guard = ConsolidacionGuard;
+            let lote_opt = tauri::async_runtime::spawn_blocking(move || {
+                evaluar_y_preparar_consolidacion_ia(defensor.as_deref())
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(lote) = lote_opt {
+                if let Ok((res_cons, modelo_usado)) = consolidar_memoria_ia(&lote).await {
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        aplicar_consolidacion_ia(&lote, &res_cons, &modelo_usado)
+                    })
+                    .await;
+                }
+            }
+        }
+    });
+}
+
 #[tauri::command]
 async fn cmd_autocompletar_ia(
     texto: String,
@@ -372,16 +426,7 @@ async fn cmd_autocompletar_ia(
     // Si quedó algún clúster coherente listo (N >= 2) pendiente por falta de conexión previa,
     // se induce en segundo plano con 1 sola llamada agrupada (nunca con casos aislados N = 1).
     tauri::async_runtime::spawn(async move {
-        if let Some((cluster_id, corrs)) = obtener_cluster_listo_para_inducir_ia() {
-            if !intentar_reservar_cluster_induccion(&cluster_id) {
-                return;
-            }
-            let _guard = ClusterInduccionGuard(cluster_id.clone());
-            let ids: Vec<String> = corrs.iter().map(|c| c.id.clone()).collect();
-            if let Ok(analisis) = analizar_cluster_correcciones_ia(&corrs).await {
-                let _ = aplicar_analisis_cluster_ia(&cluster_id, &ids, &analisis);
-            }
-        }
+        ejecutar_induccion_cluster_pendiente().await;
     });
     Ok(resultado)
 }
@@ -425,49 +470,7 @@ async fn cmd_registrar_resultado_ia(
     })
     .await?;
 
-    // Inducción diferida por clústeres + consolidación periódica no bloqueantes en segundo plano
-    tauri::async_runtime::spawn(async move {
-        if let Some((cluster_id, corrs)) =
-            tauri::async_runtime::spawn_blocking(obtener_cluster_listo_para_inducir_ia)
-                .await
-                .ok()
-                .flatten()
-        {
-            if intentar_reservar_cluster_induccion(&cluster_id) {
-                let _guard = ClusterInduccionGuard(cluster_id.clone());
-                let ids: Vec<String> = corrs.iter().map(|c| c.id.clone()).collect();
-                if let Ok(analisis) = analizar_cluster_correcciones_ia(&corrs).await {
-                    let _ = tauri::async_runtime::spawn_blocking(move || {
-                        aplicar_analisis_cluster_ia(&cluster_id, &ids, &analisis)
-                    })
-                    .await;
-                }
-            }
-        }
-
-        let consolidacion_activa = tauri::async_runtime::spawn_blocking(|| {
-            config::cargar_settings().consolidacion_ia_activa
-        })
-        .await
-        .unwrap_or(false);
-        if consolidacion_activa && intentar_reservar_consolidacion() {
-            let _cons_guard = ConsolidacionGuard;
-            let lote_opt = tauri::async_runtime::spawn_blocking(move || {
-                evaluar_y_preparar_consolidacion_ia(def_para_bg.as_deref())
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some(lote) = lote_opt {
-                if let Ok((res_cons, modelo_usado)) = consolidar_memoria_ia(&lote).await {
-                    let _ = tauri::async_runtime::spawn_blocking(move || {
-                        aplicar_consolidacion_ia(&lote, &res_cons, &modelo_usado)
-                    })
-                    .await;
-                }
-            }
-        }
-    });
+    disparar_induccion_y_consolidacion_en_segundo_plano(def_para_bg);
 
     Ok(resumen)
 }
@@ -827,10 +830,20 @@ async fn cmd_enviar_caso_masivo(
     comentario_usuario: Option<String>,
     permitir_duplicado: bool,
 ) -> Result<masivo::ResultadoEnvioMasivo, String> {
-    ejecutar_en_hilo_io(move || {
+    let res = ejecutar_en_hilo_io(move || {
         masivo::enviar_caso_masivo(&caso_id, datos_finales, comentario_usuario, permitir_duplicado)
     })
-    .await
+    .await?;
+    let def_para_bg = {
+        let d = res.lote.defensor.trim();
+        if d.is_empty() {
+            None
+        } else {
+            Some(d.to_string())
+        }
+    };
+    disparar_induccion_y_consolidacion_en_segundo_plano(def_para_bg);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -856,6 +869,7 @@ async fn cmd_confirmar_duplicado_masivo(
 async fn cmd_reevaluar_pendientes_masivo(
     app: tauri::AppHandle,
 ) -> Result<masivo::LoteMasivo, String> {
+    ejecutar_induccion_cluster_pendiente().await;
     masivo::reevaluar_pendientes_masivo(app).await
 }
 
@@ -866,7 +880,7 @@ async fn cmd_editar_recien_enviado_masivo(
     comentario_usuario: Option<String>,
     permitir_duplicado: bool,
 ) -> Result<masivo::ResultadoEnvioMasivo, String> {
-    ejecutar_en_hilo_io(move || {
+    let res = ejecutar_en_hilo_io(move || {
         masivo::editar_recien_enviado_masivo(
             &caso_id,
             datos_finales,
@@ -874,7 +888,17 @@ async fn cmd_editar_recien_enviado_masivo(
             permitir_duplicado,
         )
     })
-    .await
+    .await?;
+    let def_para_bg = {
+        let d = res.lote.defensor.trim();
+        if d.is_empty() {
+            None
+        } else {
+            Some(d.to_string())
+        }
+    };
+    disparar_induccion_y_consolidacion_en_segundo_plano(def_para_bg);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -896,6 +920,28 @@ static CIERRE_SYNC_EN_CURSO: AtomicBool = AtomicBool::new(false);
 pub fn run() {
     let builder = tauri::Builder::default().setup(|app| {
         rutas::inicializar_rutas_tauri(app);
+        #[cfg(not(mobile))]
+        {
+            use tauri::Manager;
+            let app_handle = app.handle().clone();
+            match instancia_unica::acquire_lock(move || {
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }) {
+                Ok(guard) => {
+                    app.manage(guard);
+                }
+                Err(instancia_unica::InstanceLockError::AlreadyRunning(_)) => {
+                    std::process::exit(0);
+                }
+                Err(instancia_unica::InstanceLockError::Io(e)) => {
+                    eprintln!("[Lokus] Aviso: no se pudo adquirir bloqueo de instancia única: {}", e);
+                }
+            }
+        }
         Ok(())
     });
 

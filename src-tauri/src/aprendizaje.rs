@@ -87,6 +87,10 @@ const MAX_CHARS_RESUMEN_GENERAL: usize = 900;
 const MAX_CHARS_RESUMEN_DEFENSOR: usize = 1200;
 /// Tope máximo de ítems activos del Playbook ACE por ámbito (general `"*"` o cada defensor).
 const MAX_PLAYBOOK_ITEMS_AMBITO: usize = 30;
+/// Tope máximo de alias en memoria persistente (alineado con `estadistica_ia::MAX_ALIAS`).
+const MAX_ALIAS_MEMORIA: usize = 180;
+/// Máximo de ítems inactivos (tombstones suaves) retenidos por vector en `hechos_semanticos` y `playbook_items`.
+const MAX_INACTIVOS_MEMORIA: usize = 60;
 const DEFAULT_SEMILLA_RNG: u64 = 0x5EED_CAFE_BABE_0001;
 pub const VERSION_FORMATO: u32 = 5;
 const PALABRAS_VACIAS_NOMBRE: [&str; 7] = ["de", "del", "la", "las", "los", "y", "san"];
@@ -977,6 +981,30 @@ pub struct CalibradorOnline {
     pub sesgo_suficiencia: f64,
     pub muestras_suficiencia: u64,
     pub ultima_actualizacion: String,
+    #[serde(default)]
+    pub eval_n: u64,
+    #[serde(default)]
+    pub sum_brier_conf: f64,
+    #[serde(default)]
+    pub sum_brier_suf: f64,
+    #[serde(default)]
+    pub bins_pred_sum: [f64; 5],
+    #[serde(default)]
+    pub bins_obs_sum: [f64; 5],
+    #[serde(default)]
+    pub bins_count: [u64; 5],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct CalibracionDiagnostico {
+    pub muestras_eval: u64,
+    pub brier_confianza: f64,
+    pub ece_confianza: f64,
+    pub brier_suficiencia: f64,
+    pub confianza_media_predicha: f64,
+    pub tasa_acierto_observada: f64,
+    pub sobreconfianza_neta: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -1044,6 +1072,8 @@ pub struct MemoriaAprendizaje {
     #[serde(default)]
     pub page_hinkley_campos: BTreeMap<String, EstadoPageHinkley>,
     #[serde(default)]
+    pub page_hinkley_por_defensor: BTreeMap<String, BTreeMap<String, EstadoPageHinkley>>,
+    #[serde(default)]
     pub page_hinkley_modelos: BTreeMap<String, BTreeMap<String, EstadoPageHinkley>>,
     #[serde(default)]
     pub enfriamiento_aclaracion: u32,
@@ -1110,6 +1140,7 @@ impl Default for MemoriaAprendizaje {
             tabla_alias: Vec::new(),
             cola_induccion: Vec::new(),
             page_hinkley_campos: BTreeMap::new(),
+            page_hinkley_por_defensor: BTreeMap::new(),
             page_hinkley_modelos: BTreeMap::new(),
             enfriamiento_aclaracion: 0,
             llamadas_induccion_llm_total: 0,
@@ -1276,6 +1307,8 @@ pub struct DiagnosticoAprendizaje {
     pub criterios_dinamicos: Vec<CriterioDiagnostico>,
     #[serde(default)]
     pub completitud_campos: Vec<CompletitudCampoDiagnostico>,
+    #[serde(default)]
+    pub calibracion_telemetria: Option<CalibracionDiagnostico>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1349,6 +1382,8 @@ pub struct PaqueteExportacion {
     pub calibrador_confianza: Option<CalibradorOnline>,
     #[serde(default)]
     pub calibradores_por_defensor: BTreeMap<String, CalibradorOnline>,
+    #[serde(default)]
+    pub page_hinkley_por_defensor: BTreeMap<String, BTreeMap<String, EstadoPageHinkley>>,
 }
 
 pub(crate) fn memoria_base_embebida() -> &'static MemoriaAprendizaje {
@@ -1650,22 +1685,62 @@ pub(crate) fn clave_alias_tombstone(
     )
 }
 
-fn regla_bloqueada_por_mapas(
+pub(crate) fn clave_regla_tombstone(id: &str, ambito: &str) -> String {
+    format!("{}|{}", id.trim(), alcance_canonico(ambito))
+}
+
+fn regla_bloqueada_por_mapas_en_ambito(
     tombstones_reglas: &BTreeMap<String, String>,
     resets: &BTreeMap<String, String>,
     r: &ReglaAprendida,
+    ambito_consulta: Option<&str>,
 ) -> bool {
     let ts_regla = if !r.ultima_actualizacion.trim().is_empty() {
         r.ultima_actualizacion.as_str()
     } else {
         r.actualizada.as_str()
     };
-    if let Some(ts_tomb) = tombstones_reglas.get(&r.id) {
-        if ts_regla.trim().is_empty() || ts_tomb.as_str() >= ts_regla.trim() {
+    let ts_regla_trim = ts_regla.trim();
+    let clave_propia = clave_regla_tombstone(&r.id, &r.defensor_alcance);
+    if let Some(ts_tomb) = tombstones_reglas.get(&clave_propia) {
+        if ts_regla_trim.is_empty() || ts_tomb.as_str() >= ts_regla_trim {
+            return true;
+        }
+    }
+    if let Some(amb_c) = ambito_consulta {
+        let amb_norm = alcance_canonico(amb_c);
+        if amb_norm != "*" && es_alcance_general(&r.defensor_alcance) {
+            let clave_amb = clave_regla_tombstone(&r.id, &amb_norm);
+            if let Some(ts_tomb) = tombstones_reglas.get(&clave_amb) {
+                if ts_regla_trim.is_empty() || ts_tomb.as_str() >= ts_regla_trim {
+                    return true;
+                }
+            }
+        }
+    }
+    if es_alcance_general(&r.defensor_alcance) {
+        if let Some(ts_tomb) = tombstones_reglas.get(r.id.trim()) {
+            if ts_regla_trim.is_empty() || ts_tomb.as_str() >= ts_regla_trim {
+                return true;
+            }
+        }
+    } else if let Some(ts_tomb) = tombstones_reglas.get(r.id.trim()) {
+        // Fallback legado solo si no existe entrada compuesta para ese id (archivos anteriores)
+        let prefix = format!("{}|", r.id.trim());
+        let tiene_compuesta = tombstones_reglas.keys().any(|k| k.starts_with(&prefix));
+        if !tiene_compuesta && (ts_regla_trim.is_empty() || ts_tomb.as_str() >= ts_regla_trim) {
             return true;
         }
     }
     item_bloqueado_por_reset_map(resets, &r.defensor_alcance, ts_regla)
+}
+
+fn regla_bloqueada_por_mapas(
+    tombstones_reglas: &BTreeMap<String, String>,
+    resets: &BTreeMap<String, String>,
+    r: &ReglaAprendida,
+) -> bool {
+    regla_bloqueada_por_mapas_en_ambito(tombstones_reglas, resets, r, None)
 }
 
 pub(crate) fn regla_bloqueada_para_inferencia(
@@ -1673,6 +1748,19 @@ pub(crate) fn regla_bloqueada_para_inferencia(
     r: &ReglaAprendida,
 ) -> bool {
     regla_bloqueada_por_mapas(&local.tombstones_reglas, &local.resets_por_ambito, r)
+}
+
+pub(crate) fn regla_bloqueada_para_inferencia_en_ambito(
+    local: &MemoriaAprendizaje,
+    r: &ReglaAprendida,
+    ambito_consulta: &str,
+) -> bool {
+    regla_bloqueada_por_mapas_en_ambito(
+        &local.tombstones_reglas,
+        &local.resets_por_ambito,
+        r,
+        Some(ambito_consulta),
+    )
 }
 
 fn alias_bloqueado_por_mapas(
@@ -1765,6 +1853,7 @@ pub(crate) fn perfil_completitud_efectivo_para_defensor(
             mem.perfil_completitud_defensor
                 .get(amb)
                 .and_then(|m| m.get(campo))
+                .filter(|p| !item_bloqueado_por_reset(local, amb, &p.ultima_actualizacion))
                 .cloned()
         };
         let p = if !def_clave.is_empty() {
@@ -2104,7 +2193,10 @@ pub fn formatear_playbook_y_hechos_para_prompt(
             if !txt_norm.is_empty() {
                 textos_en_local.push((sec_norm.clone(), txt_norm));
             }
-            if it.activo && !it.texto.trim().is_empty() {
+            if it.activo
+                && !it.texto.trim().is_empty()
+                && !item_bloqueado_por_reset(local, ambito_obj, &it.ultima_actualizacion)
+            {
                 let mut clon = it.clone();
                 clon.seccion = sec_norm;
                 activos.push(clon);
@@ -2112,7 +2204,10 @@ pub fn formatear_playbook_y_hechos_para_prompt(
         }
 
         for it in &base.playbook_items {
-            if alcance_canonico(&it.ambito) != ambito_obj || !it.activo || it.texto.trim().is_empty()
+            if alcance_canonico(&it.ambito) != ambito_obj
+                || !it.activo
+                || it.texto.trim().is_empty()
+                || item_bloqueado_por_reset(local, ambito_obj, &it.ultima_actualizacion)
             {
                 continue;
             }
@@ -2204,7 +2299,10 @@ pub fn formatear_playbook_y_hechos_para_prompt(
         if !key.is_empty() {
             claves_local.insert((amb.clone(), key));
         }
-        if h.activo && !h.contenido.trim().is_empty() {
+        if h.activo
+            && !h.contenido.trim().is_empty()
+            && !item_bloqueado_por_reset(local, &amb, &h.ultima_actualizacion)
+        {
             let mut clon = h.clone();
             clon.ambito = amb;
             hechos_activos.push(clon);
@@ -2215,6 +2313,9 @@ pub fn formatear_playbook_y_hechos_para_prompt(
             continue;
         }
         let amb = alcance_canonico(&h.ambito);
+        if item_bloqueado_por_reset(local, &amb, &h.ultima_actualizacion) {
+            continue;
+        }
         let key = normalizar_clave_hecho(&h.clave);
         if (!h.id.trim().is_empty() && ids_local.contains(&h.id))
             || (!key.is_empty() && claves_local.contains(&(amb.clone(), key)))
@@ -2669,6 +2770,39 @@ fn normalizar_y_fusionar_defensores(memoria: &mut MemoriaAprendizaje, fusionar_c
         }
     }
 
+    let ph_prev = std::mem::take(&mut memoria.page_hinkley_por_defensor);
+    for (k, map_in) in ph_prev {
+        let dk = normalizar_clave_defensor(&k);
+        if dk.is_empty() {
+            continue;
+        }
+        registrar_nombre_defensor(&mut memoria.nombres_defensores, &k);
+        let dest = memoria.page_hinkley_por_defensor.entry(dk).or_default();
+        for (campo, ph_in) in map_in {
+            match dest.get(&campo) {
+                Some(act) if (act.n_obs, &act.ultimo_drift) >= (ph_in.n_obs, &ph_in.ultimo_drift) => {}
+                _ => {
+                    dest.insert(campo, ph_in);
+                }
+            }
+        }
+    }
+
+    let tomb_reg_prev = std::mem::take(&mut memoria.tombstones_reglas);
+    for (k, ts) in tomb_reg_prev {
+        let key_norm = if let Some((id_p, amb_p)) = k.rsplit_once('|') {
+            clave_regla_tombstone(id_p, amb_p)
+        } else {
+            k
+        };
+        match memoria.tombstones_reglas.get(&key_norm) {
+            Some(act) if *act >= ts => {}
+            _ => {
+                memoria.tombstones_reglas.insert(key_norm, ts);
+            }
+        }
+    }
+
     let tomb_perf_prev = std::mem::take(&mut memoria.tombstones_perfiles);
     for (k, ts) in tomb_perf_prev {
         let amb = alcance_canonico(&k);
@@ -2877,6 +3011,7 @@ pub(crate) fn renombrar_defensor_en_memoria_struct(
             || memoria.perfiles_sinteticos.contains_key(&clave_nueva)
             || memoria.preferencias_por_defensor.contains_key(&clave_nueva)
             || memoria.estados_consolidacion.contains_key(&clave_nueva)
+            || memoria.page_hinkley_por_defensor.contains_key(&clave_nueva)
             || memoria
                 .reglas
                 .iter()
@@ -3099,6 +3234,48 @@ pub(crate) fn renombrar_defensor_en_memoria_struct(
                 memoria
                     .resets_por_ambito
                     .insert(clave_nueva.clone(), ts_res);
+            }
+        }
+        tocado = true;
+    }
+    if let Some(ph_v) = memoria.page_hinkley_por_defensor.remove(&clave_vieja) {
+        let dest = memoria
+            .page_hinkley_por_defensor
+            .entry(clave_nueva.clone())
+            .or_default();
+        for (campo, ph_in) in ph_v {
+            match dest.get(&campo) {
+                Some(act)
+                    if (act.n_obs, &act.ultimo_drift) >= (ph_in.n_obs, &ph_in.ultimo_drift) => {}
+                _ => {
+                    dest.insert(campo, ph_in);
+                }
+            }
+        }
+        tocado = true;
+    }
+    let tomb_reg_mig: Vec<(String, String)> = memoria
+        .tombstones_reglas
+        .iter()
+        .filter_map(|(k, ts)| {
+            let (id_p, amb_p) = k.rsplit_once('|')?;
+            if alcance_canonico(amb_p) == clave_vieja {
+                Some((k.clone(), ts.clone()))
+            } else {
+                let _ = id_p;
+                None
+            }
+        })
+        .collect();
+    for (k_vieja, ts) in tomb_reg_mig {
+        memoria.tombstones_reglas.remove(&k_vieja);
+        if let Some((id_p, _)) = k_vieja.rsplit_once('|') {
+            let k_nueva = clave_regla_tombstone(id_p, &clave_nueva);
+            match memoria.tombstones_reglas.get(&k_nueva) {
+                Some(act) if *act >= ts => {}
+                _ => {
+                    memoria.tombstones_reglas.insert(k_nueva, ts);
+                }
             }
         }
         tocado = true;
@@ -4321,7 +4498,10 @@ pub fn seleccionar_contexto_detallado_para_defensor<'a>(
     let reglas_local_ap: Vec<&'a ReglaAprendida> = local
         .reglas
         .iter()
-        .filter(|r| regla_aplica_a_defensor(r) && !regla_bloqueada_para_inferencia(local, r))
+        .filter(|r| {
+            regla_aplica_a_defensor(r)
+                && !regla_bloqueada_para_inferencia_en_ambito(local, r, &def_clave)
+        })
         .collect();
     let mut todas_reglas: Vec<&'a ReglaAprendida> =
         Vec::with_capacity(base.reglas.len() + reglas_local_ap.len());
@@ -4329,7 +4509,10 @@ pub fn seleccionar_contexto_detallado_para_defensor<'a>(
     for r_base in base
         .reglas
         .iter()
-        .filter(|r| regla_aplica_a_defensor(r) && !regla_bloqueada_para_inferencia(local, r))
+        .filter(|r| {
+            regla_aplica_a_defensor(r)
+                && !regla_bloqueada_para_inferencia_en_ambito(local, r, &def_clave)
+        })
     {
         let alc_base = alcance_canonico(&r_base.defensor_alcance);
         let suprimida_o_duplicada_en_local = local.reglas.iter().any(|r_loc| {
@@ -6632,13 +6815,112 @@ pub fn cargar_memoria_en(ruta: &Path) -> MemoriaAprendizaje {
     }
 }
 
+fn compactar_tabla_alias_en(tabla: &mut Vec<AliasEstadistico>) {
+    if tabla.len() <= MAX_ALIAS_MEMORIA {
+        return;
+    }
+    tabla.sort_by(|a, b| {
+        let qa = limite_inferior_bayesiano(a.alpha, a.beta);
+        let qb = limite_inferior_bayesiano(b.alpha, b.beta);
+        qb.partial_cmp(&qa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.ultima_actualizacion.cmp(&a.ultima_actualizacion))
+            .then_with(|| a.campo.cmp(&b.campo))
+            .then_with(|| a.entrada_norm.cmp(&b.entrada_norm))
+            .then_with(|| a.canonico.cmp(&b.canonico))
+            .then_with(|| a.defensor_alcance.cmp(&b.defensor_alcance))
+    });
+    tabla.truncate(MAX_ALIAS_MEMORIA);
+}
+
+fn compactar_inactivos_playbook_en(items: &mut Vec<PlaybookItem>) {
+    let n_inactivos = items.iter().filter(|it| !it.activo).count();
+    if n_inactivos <= MAX_INACTIVOS_MEMORIA {
+        return;
+    }
+    let mut activos: Vec<PlaybookItem> = Vec::with_capacity(items.len() - n_inactivos);
+    let mut inactivos: Vec<PlaybookItem> = Vec::with_capacity(n_inactivos);
+    for it in std::mem::take(items) {
+        if it.activo {
+            activos.push(it);
+        } else {
+            inactivos.push(it);
+        }
+    }
+    inactivos.sort_by(|a, b| {
+        b.ultima_actualizacion
+            .cmp(&a.ultima_actualizacion)
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.ambito.cmp(&b.ambito))
+            .then_with(|| a.texto.cmp(&b.texto))
+    });
+    inactivos.truncate(MAX_INACTIVOS_MEMORIA);
+    activos.extend(inactivos);
+    activos.sort_by(|a, b| {
+        a.ambito
+            .cmp(&b.ambito)
+            .then_with(|| a.seccion.cmp(&b.seccion))
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.texto.cmp(&b.texto))
+    });
+    *items = activos;
+}
+
+fn compactar_inactivos_hechos_en(hechos: &mut Vec<HechoSemantico>) {
+    let n_inactivos = hechos.iter().filter(|h| !h.activo).count();
+    if n_inactivos <= MAX_INACTIVOS_MEMORIA {
+        return;
+    }
+    let mut activos: Vec<HechoSemantico> = Vec::with_capacity(hechos.len() - n_inactivos);
+    let mut inactivos: Vec<HechoSemantico> = Vec::with_capacity(n_inactivos);
+    for h in std::mem::take(hechos) {
+        if h.activo {
+            activos.push(h);
+        } else {
+            inactivos.push(h);
+        }
+    }
+    inactivos.sort_by(|a, b| {
+        b.ultima_actualizacion
+            .cmp(&a.ultima_actualizacion)
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.ambito.cmp(&b.ambito))
+            .then_with(|| a.clave.cmp(&b.clave))
+    });
+    inactivos.truncate(MAX_INACTIVOS_MEMORIA);
+    activos.extend(inactivos);
+    activos.sort_by(|a, b| {
+        a.ambito
+            .cmp(&b.ambito)
+            .then_with(|| a.clave.cmp(&b.clave))
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.contenido.cmp(&b.contenido))
+    });
+    *hechos = activos;
+}
+
+fn compactar_colecciones_memoria(memoria: &mut MemoriaAprendizaje) {
+    compactar_tabla_alias_en(&mut memoria.tabla_alias);
+    compactar_inactivos_playbook_en(&mut memoria.playbook_items);
+    compactar_inactivos_hechos_en(&mut memoria.hechos_semanticos);
+}
+
 fn guardar_memoria_en(ruta: &Path, memoria: &MemoriaAprendizaje) -> Result<(), String> {
     if let Some(parent) = ruta.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("No se pudo crear la carpeta de aprendizaje de IA: {}", e))?;
     }
-    let json = serde_json::to_string_pretty(memoria)
-        .map_err(|e| format!("Error serializando el aprendizaje de IA: {}", e))?;
+    let necesita_compactar = memoria.tabla_alias.len() > MAX_ALIAS_MEMORIA
+        || memoria.playbook_items.iter().filter(|it| !it.activo).count() > MAX_INACTIVOS_MEMORIA
+        || memoria.hechos_semanticos.iter().filter(|h| !h.activo).count() > MAX_INACTIVOS_MEMORIA;
+    let json = if necesita_compactar {
+        let mut compactada = memoria.clone();
+        compactar_colecciones_memoria(&mut compactada);
+        serde_json::to_string_pretty(&compactada)
+    } else {
+        serde_json::to_string_pretty(memoria)
+    }
+    .map_err(|e| format!("Error serializando el aprendizaje de IA: {}", e))?;
     // Escritura atómica: archivo temporal + renombrado, para no dejar el JSON a medias.
     let temporal = ruta.with_extension("json.tmp");
     fs::write(&temporal, json)
@@ -6897,15 +7179,30 @@ fn actualizar_metricas_y_credito(
                 });
             actualizar_mc_campo(mc_mod, campo, hubo_fallo, ahora);
 
-            let ph_global = memoria
-                .page_hinkley_campos
-                .entry(campo.to_string())
-                .or_insert_with(|| EstadoPageHinkley {
-                    campo: campo.to_string(),
-                    ..Default::default()
-                });
-            if actualizar_estado_page_hinkley(ph_global, campo, hubo_fallo, ahora) {
-                campos_con_drift.insert(campo.to_string());
+            if def_clave.is_empty() {
+                let ph_global = memoria
+                    .page_hinkley_campos
+                    .entry(campo.to_string())
+                    .or_insert_with(|| EstadoPageHinkley {
+                        campo: campo.to_string(),
+                        ..Default::default()
+                    });
+                if actualizar_estado_page_hinkley(ph_global, campo, hubo_fallo, ahora) {
+                    campos_con_drift.insert(campo.to_string());
+                }
+            } else {
+                let ph_def = memoria
+                    .page_hinkley_por_defensor
+                    .entry(def_clave.to_string())
+                    .or_default()
+                    .entry(campo.to_string())
+                    .or_insert_with(|| EstadoPageHinkley {
+                        campo: campo.to_string(),
+                        ..Default::default()
+                    });
+                if actualizar_estado_page_hinkley(ph_def, campo, hubo_fallo, ahora) {
+                    campos_con_drift.insert(campo.to_string());
+                }
             }
 
             let ph_mod = ph_mod_map
@@ -6958,7 +7255,14 @@ fn actualizar_metricas_y_credito(
 
     if !campos_con_drift.is_empty() {
         for r in &mut memoria.reglas {
-            if campos_con_drift.contains(&r.campo_objetivo) || r.campo_objetivo == "general" {
+            let aplica_regla = if def_clave.is_empty() {
+                es_alcance_general(&r.defensor_alcance)
+            } else {
+                coincide_alcance_defensor(&r.defensor_alcance, def_clave)
+            };
+            if aplica_regla
+                && (campos_con_drift.contains(&r.campo_objetivo) || r.campo_objetivo == "general")
+            {
                 r.alpha = PRIOR_BETA_ALPHA + (r.alpha - PRIOR_BETA_ALPHA).max(0.0) * 0.70;
                 r.beta = PRIOR_BETA_BETA + (r.beta - PRIOR_BETA_BETA).max(0.0) * 0.70;
             }
@@ -7367,9 +7671,13 @@ fn encolar_correccion_en_cluster(
     let (campo_principal, firma) = calcular_firma_error(corr);
     let clave_modelo = format!("{}:{}", corr.proveedor.trim(), corr.modelo.trim());
     let def_clave = corr.defensor_clave.trim();
-    let en_drift = memoria
-        .page_hinkley_campos
-        .get(&campo_principal)
+    let ph_ambito = if def_clave.is_empty() {
+        Some(&memoria.page_hinkley_campos)
+    } else {
+        memoria.page_hinkley_por_defensor.get(def_clave)
+    };
+    let en_drift = ph_ambito
+        .and_then(|m| m.get(&campo_principal))
         .is_some_and(|p| p.drift_detectado)
         || memoria
             .page_hinkley_modelos
@@ -7867,11 +8175,6 @@ pub fn evaluar_candidato_consolidacion(
     ambitos.push("*".to_string());
 
     let madurez = calcular_madurez_sistema(memoria);
-    let tiene_drift = memoria
-        .page_hinkley_campos
-        .values()
-        .any(|p| p.drift_detectado);
-    let drift_bonus = if tiene_drift { 1.2 } else { 0.0 };
 
     let mut mejor_candidato: Option<(f64, TelemetriaDisparoConsolidacion)> = None;
 
@@ -7882,6 +8185,18 @@ pub fn evaluar_candidato_consolidacion(
         if est.extracciones_desde_ultima < 3 {
             continue;
         }
+        let tiene_drift = if ambito == "*" {
+            memoria
+                .page_hinkley_campos
+                .values()
+                .any(|p| p.drift_detectado)
+        } else {
+            memoria
+                .page_hinkley_por_defensor
+                .get(&ambito)
+                .is_some_and(|m| m.values().any(|p| p.drift_detectado))
+        };
+        let drift_bonus = if tiene_drift { 1.2 } else { 0.0 };
         let tiene_nota = est.notas_sin_consolidar > 0;
         let cumple_min_corr = est.correcciones_sin_consolidar >= 2
             || (est.correcciones_sin_consolidar >= 1 && (tiene_drift || tiene_nota));
@@ -8102,10 +8417,18 @@ pub fn preparar_lote_desde_memoria(
                 correcciones: mc.correcciones,
                 precision_ewma: mc.precision_ewma,
                 confianza_q10: limite_inferior_bayesiano(mc.alpha, mc.beta),
-                drift_activo: memoria
-                    .page_hinkley_campos
-                    .get(campo)
-                    .is_some_and(|p| p.drift_detectado),
+                drift_activo: if amb_norm == "*" {
+                    memoria
+                        .page_hinkley_campos
+                        .get(campo)
+                        .is_some_and(|p| p.drift_detectado)
+                } else {
+                    memoria
+                        .page_hinkley_por_defensor
+                        .get(&amb_norm)
+                        .and_then(|m| m.get(campo))
+                        .is_some_and(|p| p.drift_detectado)
+                },
             })
         })
         .collect();
@@ -9026,11 +9349,15 @@ pub fn registrar_resultado_con_rl_en(
         }
 
         // Impulsos de presión de consolidación (defensor + general "*")
+        let ph_map_corr = if def_clave.is_empty() {
+            Some(&memoria.page_hinkley_campos)
+        } else {
+            memoria.page_hinkley_por_defensor.get(&def_clave)
+        };
         let hay_drift_corr = !campos_con_drift.is_empty()
             || corr.campos.iter().any(|fc| {
-                memoria
-                    .page_hinkley_campos
-                    .get(&fc.campo)
+                ph_map_corr
+                    .and_then(|m| m.get(&fc.campo))
                     .is_some_and(|p| p.drift_detectado)
             });
         let impulso_drift = if hay_drift_corr { 1.5 } else { 0.0 };
@@ -10217,8 +10544,9 @@ fn construir_directorio_defensores(
                                 precision_ewma: mc.precision_ewma,
                                 confianza_q10: limite_inferior_bayesiano(mc.alpha, mc.beta),
                                 drift_activo: memoria
-                                    .page_hinkley_campos
-                                    .get(campo)
+                                    .page_hinkley_por_defensor
+                                    .get(&clave)
+                                    .and_then(|m| m.get(campo))
                                     .is_some_and(|ph| ph.drift_detectado),
                             })
                         })
@@ -10501,6 +10829,65 @@ fn construir_diagnostico_desde_memoria(
     construir_diagnostico_para_ambito(memoria, priors, nombres_settings, None)
 }
 
+fn construir_calibracion_diagnostico(cal: &CalibradorOnline) -> Option<CalibracionDiagnostico> {
+    let total_conf_n: u64 = cal.bins_count.iter().sum();
+    if cal.eval_n == 0 && total_conf_n == 0 {
+        return None;
+    }
+    let clamp_unitario = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let mut valid_bin_n: u64 = 0;
+    let mut pred_total = 0.0;
+    let mut obs_total = 0.0;
+    let mut ece_num = 0.0;
+    for b in 0..5 {
+        if cal.bins_count[b] > 0
+            && cal.bins_pred_sum[b].is_finite()
+            && cal.bins_obs_sum[b].is_finite()
+        {
+            valid_bin_n = valid_bin_n.saturating_add(cal.bins_count[b]);
+            pred_total += cal.bins_pred_sum[b];
+            obs_total += cal.bins_obs_sum[b];
+            ece_num += (cal.bins_pred_sum[b] - cal.bins_obs_sum[b]).abs();
+        }
+    }
+    let brier_confianza = if total_conf_n > 0 && cal.sum_brier_conf.is_finite() {
+        clamp_unitario(cal.sum_brier_conf / total_conf_n as f64)
+    } else {
+        0.0
+    };
+    let (ece_confianza, confianza_media_predicha, tasa_acierto_observada) = if valid_bin_n > 0 {
+        let n_f = valid_bin_n as f64;
+        (
+            clamp_unitario(ece_num / n_f),
+            clamp_unitario(pred_total / n_f),
+            clamp_unitario(obs_total / n_f),
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let brier_suficiencia = if cal.eval_n > 0 && cal.sum_brier_suf.is_finite() {
+        clamp_unitario(cal.sum_brier_suf / cal.eval_n as f64)
+    } else {
+        0.0
+    };
+    let muestras_eval = if cal.eval_n > 0 {
+        cal.eval_n
+    } else {
+        total_conf_n
+    };
+    let diff = confianza_media_predicha - tasa_acierto_observada;
+    let sobreconfianza_neta = if diff.is_finite() { diff } else { 0.0 };
+    Some(CalibracionDiagnostico {
+        muestras_eval,
+        brier_confianza,
+        ece_confianza,
+        brier_suficiencia,
+        confianza_media_predicha,
+        tasa_acierto_observada,
+        sobreconfianza_neta,
+    })
+}
+
 fn construir_diagnostico_para_ambito(
     memoria: &MemoriaAprendizaje,
     priors: Option<&IndicePriorsExcel>,
@@ -10524,16 +10911,21 @@ fn construir_diagnostico_para_ambito(
     let anon = Anonimizador::desde_radicados(&radicados_ref).con_escudos_defensores(&escudos);
     let cache_cat = CacheCatalogoAnon::new(&anon);
 
-    let (metricas_globales, metricas_por_modelo, alias_todos, drift_campos_activos) =
+    let (mut metricas_globales, metricas_por_modelo, alias_todos, drift_campos_globales) =
         construir_metricas_diagnostico(memoria, &cache_cat);
-    let metricas_por_campo = if ambito_activo != "*" {
-        if let Some(md) = memoria.metricas_por_defensor.get(&ambito_activo) {
+    let (metricas_por_campo, drift_campos_activos) = if ambito_activo != "*" {
+        let ph_def = memoria.page_hinkley_por_defensor.get(&ambito_activo);
+        let drift_def: Vec<String> = CAMPOS_AUDIENCIA
+            .iter()
+            .filter(|&&c| ph_def.and_then(|m| m.get(c)).is_some_and(|ph| ph.drift_detectado))
+            .map(|c| c.to_string())
+            .collect();
+        let met = if let Some(md) = memoria.metricas_por_defensor.get(&ambito_activo) {
             CAMPOS_AUDIENCIA
                 .iter()
                 .map(|&campo| {
-                    let drift_activo = memoria
-                        .page_hinkley_campos
-                        .get(campo)
+                    let drift_activo = ph_def
+                        .and_then(|m| m.get(campo))
                         .is_some_and(|ph| ph.drift_detectado);
                     if let Some(m) = md.por_campo.get(campo) {
                         CampoDiagnostico {
@@ -10559,10 +10951,16 @@ fn construir_diagnostico_para_ambito(
                 })
                 .collect()
         } else {
+            for c in &mut metricas_globales {
+                c.drift_activo = ph_def
+                    .and_then(|m| m.get(&c.campo))
+                    .is_some_and(|ph| ph.drift_detectado);
+            }
             metricas_globales
-        }
+        };
+        (met, drift_def)
     } else {
-        metricas_globales
+        (metricas_globales, drift_campos_globales)
     };
 
     let alias_validados: Vec<AliasDiagnostico> = alias_todos
@@ -10576,11 +10974,10 @@ fn construir_diagnostico_para_ambito(
             .collect();
 
     let mut reglas_por_estado: BTreeMap<String, usize> = BTreeMap::new();
-    for r in memoria
-        .reglas
-        .iter()
-        .filter(|r| !regla_bloqueada_para_inferencia(memoria, r) && coincide_filtro(&r.defensor_alcance))
-    {
+    for r in memoria.reglas.iter().filter(|r| {
+        !regla_bloqueada_para_inferencia_en_ambito(memoria, r, &ambito_activo)
+            && coincide_filtro(&r.defensor_alcance)
+    }) {
         *reglas_por_estado.entry(r.estado.clone()).or_insert(0) += 1;
     }
 
@@ -10600,7 +10997,7 @@ fn construir_diagnostico_para_ambito(
         .iter()
         .filter(|r| {
             r.estado != "retirada"
-                && !regla_bloqueada_para_inferencia(memoria, r)
+                && !regla_bloqueada_para_inferencia_en_ambito(memoria, r, &ambito_activo)
                 && coincide_filtro(&r.defensor_alcance)
         })
         .map(|r| ReglaDiagnostico {
@@ -10812,7 +11209,8 @@ fn construir_diagnostico_para_ambito(
         });
     }
     for r in memoria.reglas.iter().filter(|r| {
-        !regla_bloqueada_para_inferencia(memoria, r) && coincide_filtro(&r.defensor_alcance)
+        !regla_bloqueada_para_inferencia_en_ambito(memoria, r, &ambito_activo)
+            && coincide_filtro(&r.defensor_alcance)
     }) {
         criterios_dinamicos.push(CriterioDiagnostico {
             id: r.id.clone(),
@@ -10839,7 +11237,7 @@ fn construir_diagnostico_para_ambito(
     let map_h_ambito = memoria.politica_heuristicas.get(&ambito_activo);
     for (clave_h, etiqueta_h, cat_h) in HEURISTICAS_DISPONIBLES {
         let (activa, prob, pausada_manual) =
-            brazo_heuristica_efectivo(&MemoriaAprendizaje::default(), memoria, def_opt_h, clave_h);
+            brazo_heuristica_efectivo(memoria_base_embebida(), memoria, def_opt_h, clave_h);
         let modificada_en_ambito = map_h_ambito.is_some_and(|m| m.contains_key(clave_h));
         let estado_h = match pausada_manual {
             Some(true) => "pausada_usuario",
@@ -10867,7 +11265,7 @@ fn construir_diagnostico_para_ambito(
     }
 
     let perfil_comp =
-        perfil_completitud_efectivo_para_defensor(&MemoriaAprendizaje::default(), memoria, def_opt_h);
+        perfil_completitud_efectivo_para_defensor(memoria_base_embebida(), memoria, def_opt_h);
     let completitud_campos: Vec<CompletitudCampoDiagnostico> = CAMPOS_AUDIENCIA
         .iter()
         .map(|&campo| {
@@ -10885,12 +11283,20 @@ fn construir_diagnostico_para_ambito(
 
     let pref_ef = if ambito_activo != "*" {
         preferencias_efectivas_con_base_para_defensor(
-            &MemoriaAprendizaje::default(),
+            memoria_base_embebida(),
             memoria,
             Some(ambito_activo.as_str()),
         )
     } else {
         memoria.preferencias_estilo.clone()
+    };
+    let calibracion_telemetria = if ambito_activo == "*" {
+        construir_calibracion_diagnostico(&memoria.calibrador_confianza)
+    } else {
+        memoria
+            .calibradores_por_defensor
+            .get(&ambito_activo)
+            .and_then(construir_calibracion_diagnostico)
     };
 
     DiagnosticoAprendizaje {
@@ -10924,6 +11330,7 @@ fn construir_diagnostico_para_ambito(
         ambito_activo,
         criterios_dinamicos,
         completitud_campos,
+        calibracion_telemetria,
     }
 }
 
@@ -11406,6 +11813,7 @@ pub fn exportar_aprendizaje_completo_con_priors_en(
             perfil_completitud_defensor: memoria.perfil_completitud_defensor.clone(),
             calibrador_confianza: Some(memoria.calibrador_confianza.clone()),
             calibradores_por_defensor: memoria.calibradores_por_defensor.clone(),
+            page_hinkley_por_defensor: memoria.page_hinkley_por_defensor.clone(),
         };
         let json = serde_json::to_string_pretty(&paquete)
             .map_err(|e| format!("Error preparando la exportación del aprendizaje: {}", e))?;
@@ -11887,6 +12295,7 @@ pub fn fusionar_memoria_ia_structs(
     fusionar_mapa_ts(&mut dest.resets_por_ambito, &remota.resets_por_ambito, &mut estado_interno_cambio);
 
     // 3. Reglas aprendidas (respetando tombstones y resets)
+    let reglas_antes = dest.reglas.clone();
     {
         let tombstones_reglas = &dest.tombstones_reglas;
         let resets_por_ambito = &dest.resets_por_ambito;
@@ -11897,26 +12306,26 @@ pub fn fusionar_memoria_ia_structs(
         if regla_bloqueada_para_inferencia(dest, r) {
             continue;
         }
+        let amb_r = alcance_canonico(&r.defensor_alcance);
         let mut pos = if !r.id.trim().is_empty() {
-            dest.reglas.iter().position(|x| x.id == r.id)
+            dest.reglas
+                .iter()
+                .position(|x| x.id == r.id && alcance_canonico(&x.defensor_alcance) == amb_r)
         } else {
             None
         };
         if pos.is_none() {
             pos = dest.reglas.iter().position(|x| {
-                x.defensor_alcance == r.defensor_alcance
+                alcance_canonico(&x.defensor_alcance) == amb_r
                     && x.campo_objetivo == r.campo_objetivo
                     && x.tipo_error == r.tipo_error
                     && es_misma_regla(&x.regla, &r.regla)
             });
         }
         if let Some(idx) = pos {
-            if fusionar_regla_idempotente(&mut dest.reglas[idx], r) {
-                res.reglas_actualizadas += 1;
-            }
+            fusionar_regla_idempotente(&mut dest.reglas[idx], r);
         } else {
             dest.reglas.push(r.clone());
-            res.reglas_nuevas += 1;
         }
     }
     if dest.reglas.len() > MAX_REGLAS {
@@ -11930,11 +12339,49 @@ pub fn fusionar_memoria_ia_structs(
                 })
                 .then_with(|| b.ultima_actualizacion.cmp(&a.ultima_actualizacion))
                 .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| {
+                    alcance_canonico(&a.defensor_alcance)
+                        .cmp(&alcance_canonico(&b.defensor_alcance))
+                })
         });
         dest.reglas.truncate(MAX_REGLAS);
     }
+    for r in &dest.reglas {
+        let amb_r = alcance_canonico(&r.defensor_alcance);
+        let prev = if !r.id.trim().is_empty() {
+            reglas_antes
+                .iter()
+                .find(|x| x.id == r.id && alcance_canonico(&x.defensor_alcance) == amb_r)
+        } else {
+            None
+        }
+        .or_else(|| {
+            reglas_antes.iter().find(|x| {
+                alcance_canonico(&x.defensor_alcance) == amb_r
+                    && x.campo_objetivo == r.campo_objetivo
+                    && x.tipo_error == r.tipo_error
+                    && es_misma_regla(&x.regla, &r.regla)
+            })
+        });
+        match prev {
+            None => res.reglas_nuevas += 1,
+            Some(p) if p != r => res.reglas_actualizadas += 1,
+            Some(_) => {}
+        }
+    }
+    if dest.reglas.len() < reglas_antes.len() {
+        estado_interno_cambio = true;
+    }
 
     // 4. Correcciones de IA
+    let correcciones_antes_len = dest.correcciones.len();
+    let correcciones_antes_ids: BTreeSet<String> = dest
+        .correcciones
+        .iter()
+        .filter(|c| !c.id.is_empty())
+        .map(|c| c.id.clone())
+        .collect();
+    let mut corr_modificadas_ids: BTreeSet<String> = BTreeSet::new();
     for c in &remota.correcciones {
         if let Some(idx) = dest
             .correcciones
@@ -11942,11 +12389,10 @@ pub fn fusionar_memoria_ia_structs(
             .position(|x| !c.id.is_empty() && x.id == c.id)
         {
             if fusionar_correccion_idempotente(&mut dest.correcciones[idx], c) {
-                estado_interno_cambio = true;
+                corr_modificadas_ids.insert(c.id.clone());
             }
         } else {
             dest.correcciones.push(c.clone());
-            res.correcciones_nuevas += 1;
         }
     }
     dest.correcciones
@@ -11957,11 +12403,17 @@ pub fn fusionar_memoria_ia_structs(
     }
 
     // 5. Ejemplos positivos ancla
+    let ejemplos_antes_len = dest.ejemplos_aciertos.len();
+    let ejemplos_antes_ids: BTreeSet<String> = dest
+        .ejemplos_aciertos
+        .iter()
+        .filter(|e| !e.id.is_empty())
+        .map(|e| e.id.clone())
+        .collect();
     for e in &remota.ejemplos_aciertos {
         let ya_esta = !e.id.is_empty() && dest.ejemplos_aciertos.iter().any(|x| x.id == e.id);
         if !ya_esta {
             dest.ejemplos_aciertos.push(e.clone());
-            res.ejemplos_nuevos += 1;
         }
     }
     dest.ejemplos_aciertos
@@ -11971,7 +12423,20 @@ pub fn fusionar_memoria_ia_structs(
         dest.ejemplos_aciertos.drain(0..ex);
     }
 
-    // 6. Tabla de alias estadísticos (respetando tombstones y resets)
+    // 6. Tabla de alias estadísticos (respetando tombstones, resets y tope MAX_ALIAS_MEMORIA)
+    let clave_alias_idemp = |a: &AliasEstadistico| {
+        (
+            a.campo.clone(),
+            crate::estadistica_ia::canonizar_entrada_alias(&a.campo, &a.entrada_norm),
+            normalizar_texto_sin_tildes(&a.canonico),
+            alcance_canonico(&a.defensor_alcance),
+        )
+    };
+    let mut alias_antes: BTreeMap<(String, String, String, String), AliasEstadistico> =
+        BTreeMap::new();
+    for a in &dest.tabla_alias {
+        alias_antes.insert(clave_alias_idemp(a), a.clone());
+    }
     {
         let tombstones_alias = &dest.tombstones_alias;
         let resets_por_ambito = &dest.resets_por_ambito;
@@ -11991,7 +12456,6 @@ pub fn fusionar_memoria_ia_structs(
                 && normalizar_texto_sin_tildes(&x.canonico) == can_norm
                 && x.defensor_alcance == a.defensor_alcance
         }) {
-            let antes = exist.clone();
             let (na, nb) = elegir_par_beta_idempotente(
                 exist.alpha,
                 exist.beta,
@@ -12011,13 +12475,21 @@ pub fn fusionar_memoria_ia_structs(
             if a.ultima_actualizacion > exist.ultima_actualizacion {
                 exist.ultima_actualizacion = a.ultima_actualizacion.clone();
             }
-            if *exist != antes {
-                res.alias_actualizados += 1;
-            }
         } else {
             dest.tabla_alias.push(a.clone());
-            res.alias_nuevos += 1;
         }
+    }
+    compactar_tabla_alias_en(&mut dest.tabla_alias);
+    for a in &dest.tabla_alias {
+        let k = clave_alias_idemp(a);
+        match alias_antes.get(&k) {
+            None => res.alias_nuevos += 1,
+            Some(prev) if prev != a => res.alias_actualizados += 1,
+            Some(_) => {}
+        }
+    }
+    if dest.tabla_alias.len() < alias_antes.len() {
+        estado_interno_cambio = true;
     }
 
     // 7. Perfiles sintéticos (respetando tombstones/resets y versión más reciente)
@@ -12057,10 +12529,10 @@ pub fn fusionar_memoria_ia_structs(
     }
 
     // 8. Historial de consolidaciones IA
+    let consolidaciones_antes = dest.consolidaciones_ia.clone();
     for co in &remota.consolidaciones_ia {
         if !co.id.is_empty() && !dest.consolidaciones_ia.iter().any(|x| x.id == co.id) {
             dest.consolidaciones_ia.push(co.clone());
-            res.consolidaciones_nuevas += 1;
         }
     }
     dest.consolidaciones_ia
@@ -12068,6 +12540,14 @@ pub fn fusionar_memoria_ia_structs(
     if dest.consolidaciones_ia.len() > MAX_CONSOLIDACIONES_HISTORIAL {
         let ex = dest.consolidaciones_ia.len() - MAX_CONSOLIDACIONES_HISTORIAL;
         dest.consolidaciones_ia.drain(0..ex);
+    }
+    for co in &dest.consolidaciones_ia {
+        if !consolidaciones_antes.iter().any(|x| x.id == co.id) {
+            res.consolidaciones_nuevas += 1;
+        }
+    }
+    if dest.consolidaciones_ia.len() < consolidaciones_antes.len() {
+        estado_interno_cambio = true;
     }
 
     // 9. Métricas (por campo, modelo y defensor) sin inflación
@@ -12281,6 +12761,25 @@ pub fn fusionar_memoria_ia_structs(
             }
         }
     }
+    for (def_k, map_in) in &remota.page_hinkley_por_defensor {
+        let dk = normalizar_clave_defensor(def_k);
+        if dk.is_empty() {
+            continue;
+        }
+        let dest_map = dest.page_hinkley_por_defensor.entry(dk).or_default();
+        for (c_k, ph_in) in map_in {
+            match dest_map.get(c_k) {
+                Some(act)
+                    if (act.n_obs, &act.ultimo_drift) >= (ph_in.n_obs, &ph_in.ultimo_drift) =>
+                {
+                }
+                _ => {
+                    dest_map.insert(c_k.clone(), ph_in.clone());
+                    estado_interno_cambio = true;
+                }
+            }
+        }
+    }
     for (m_k, map_in) in &remota.page_hinkley_modelos {
         let dest_map = dest.page_hinkley_modelos.entry(m_k.clone()).or_default();
         for (c_k, ph_in) in map_in {
@@ -12298,6 +12797,7 @@ pub fn fusionar_memoria_ia_structs(
     }
 
     // 11. Playbook atómico (ACE): dedup por id o (ambito, seccion, texto_norm), max en util/danino, LWW en ultima_actualizacion
+    let playbook_antes_vec = dest.playbook_items.clone();
     for it in &remota.playbook_items {
         let amb_in = alcance_canonico(&it.ambito);
         let sec_in = normalizar_seccion_playbook(&it.seccion);
@@ -12324,7 +12824,6 @@ pub fn fusionar_memoria_ia_structs(
 
         if let Some(idx) = pos {
             let exist = &mut dest.playbook_items[idx];
-            let antes = exist.clone();
             exist.util = exist.util.max(it.util);
             exist.danino = exist.danino.max(it.danino);
             if exist.creado.is_empty() || (!it.creado.is_empty() && it.creado < exist.creado) {
@@ -12350,15 +12849,11 @@ pub fn fusionar_memoria_ia_structs(
                 }
                 exist.ultima_actualizacion = it.ultima_actualizacion.clone();
             }
-            if *exist != antes {
-                res.playbook_items_actualizados += 1;
-            }
         } else {
             let mut nuevo = it.clone();
             nuevo.ambito = amb_in;
             nuevo.seccion = sec_in;
             dest.playbook_items.push(nuevo);
-            res.playbook_items_nuevos += 1;
         }
     }
     dest.playbook_items.sort_by(|a, b| {
@@ -12370,6 +12865,7 @@ pub fn fusionar_memoria_ia_structs(
     });
 
     // 12. Hechos semánticos (Mem0): dedup por id o (ambito, clave) con LWW por ultima_actualizacion
+    let hechos_antes_vec = dest.hechos_semanticos.clone();
     for h in &remota.hechos_semanticos {
         let amb_in = alcance_canonico(&h.ambito);
         let clave_norm_in = normalizar_clave_hecho(&h.clave);
@@ -12394,7 +12890,6 @@ pub fn fusionar_memoria_ia_structs(
 
         if let Some(idx) = pos {
             let exist = &mut dest.hechos_semanticos[idx];
-            let antes = exist.clone();
             let ord_in = (
                 h.ultima_actualizacion.as_str(),
                 !h.activo,
@@ -12417,14 +12912,10 @@ pub fn fusionar_memoria_ia_structs(
                 exist.origen = h.origen.clone();
                 exist.ultima_actualizacion = h.ultima_actualizacion.clone();
             }
-            if *exist != antes {
-                res.hechos_actualizados += 1;
-            }
         } else {
             let mut nuevo = h.clone();
             nuevo.ambito = amb_in;
             dest.hechos_semanticos.push(nuevo);
-            res.hechos_nuevos += 1;
         }
     }
     dest.hechos_semanticos.sort_by(|a, b| {
@@ -12536,6 +13027,87 @@ pub fn fusionar_memoria_ia_structs(
             alcance_canonico(&e.defensor_clave) != *amb_r
                 || (!e.registrada.trim().is_empty() && e.registrada.as_str() > ts_r.as_str())
         });
+    }
+
+    for c in &dest.correcciones {
+        if c.id.is_empty() || !correcciones_antes_ids.contains(&c.id) {
+            res.correcciones_nuevas += 1;
+        } else if corr_modificadas_ids.contains(&c.id) {
+            estado_interno_cambio = true;
+        }
+    }
+    if dest.correcciones.len() < correcciones_antes_len {
+        estado_interno_cambio = true;
+    }
+    for e in &dest.ejemplos_aciertos {
+        if e.id.is_empty() || !ejemplos_antes_ids.contains(&e.id) {
+            res.ejemplos_nuevos += 1;
+        }
+    }
+    if dest.ejemplos_aciertos.len() < ejemplos_antes_len {
+        estado_interno_cambio = true;
+    }
+
+    // Podar tombstones inactivos antiguos manteniendo idempotencia estricta en contadores
+    compactar_inactivos_playbook_en(&mut dest.playbook_items);
+    compactar_inactivos_hechos_en(&mut dest.hechos_semanticos);
+
+    for it in &dest.playbook_items {
+        let amb_i = alcance_canonico(&it.ambito);
+        let sec_i = normalizar_seccion_playbook(&it.seccion);
+        let txt_i = normalizar_texto_sin_tildes(&it.texto);
+        let prev = if !it.id.trim().is_empty() {
+            playbook_antes_vec.iter().find(|x| x.id == it.id)
+        } else {
+            None
+        }
+        .or_else(|| {
+            if txt_i.is_empty() {
+                None
+            } else {
+                playbook_antes_vec.iter().find(|x| {
+                    alcance_canonico(&x.ambito) == amb_i
+                        && normalizar_seccion_playbook(&x.seccion) == sec_i
+                        && normalizar_texto_sin_tildes(&x.texto) == txt_i
+                })
+            }
+        });
+        match prev {
+            None => res.playbook_items_nuevos += 1,
+            Some(p) if p != it => res.playbook_items_actualizados += 1,
+            Some(_) => {}
+        }
+    }
+    if dest.playbook_items.len() < playbook_antes_vec.len() {
+        estado_interno_cambio = true;
+    }
+
+    for h in &dest.hechos_semanticos {
+        let amb_h = alcance_canonico(&h.ambito);
+        let clave_h = normalizar_clave_hecho(&h.clave);
+        let prev = if !h.id.trim().is_empty() {
+            hechos_antes_vec.iter().find(|x| x.id == h.id)
+        } else {
+            None
+        }
+        .or_else(|| {
+            if clave_h.is_empty() {
+                None
+            } else {
+                hechos_antes_vec.iter().find(|x| {
+                    alcance_canonico(&x.ambito) == amb_h
+                        && normalizar_clave_hecho(&x.clave) == clave_h
+                })
+            }
+        });
+        match prev {
+            None => res.hechos_nuevos += 1,
+            Some(p) if p != h => res.hechos_actualizados += 1,
+            Some(_) => {}
+        }
+    }
+    if dest.hechos_semanticos.len() < hechos_antes_vec.len() {
+        estado_interno_cambio = true;
     }
 
     let cambios_visibles = res.reglas_nuevas
@@ -12664,6 +13236,7 @@ pub fn memoria_desde_paquete_exportacion(paq: &PaqueteExportacion) -> MemoriaApr
         mem.calibrador_confianza = cal.clone();
     }
     mem.calibradores_por_defensor = paq.calibradores_por_defensor.clone();
+    mem.page_hinkley_por_defensor = paq.page_hinkley_por_defensor.clone();
 
     mem.tabla_alias = if !paq.tabla_alias_raw.is_empty() {
         paq.tabla_alias_raw.clone()
@@ -13096,6 +13669,45 @@ pub fn registrar_descarte_falta_info(
     )
 }
 
+pub fn registrar_confirmacion_duplicado_en(
+    ruta: &Path,
+    _texto: &str,
+    defensor: Option<&str>,
+    comentario_usuario: Option<&str>,
+) -> Result<ResumenAprendizaje, String> {
+    let _guard = BLOQUEO_MEMORIA.lock().unwrap_or_else(|e| e.into_inner());
+    let mut memoria = cargar_memoria_en(ruta);
+    let ahora = Local::now().to_rfc3339();
+    let def_clave = defensor.map(normalizar_clave_defensor).unwrap_or_default();
+    if let Some(def_raw) = defensor {
+        registrar_nombre_defensor(&mut memoria.nombres_defensores, def_raw);
+    }
+    if let Some(com) = comentario_usuario.map(colapsar_espacios).filter(|s| !s.is_empty()) {
+        if promover_comentario_usuario_en_memoria(&mut memoria, &def_clave, &com, &[], None, &ahora) {
+            let amb_nota = if def_clave.is_empty() {
+                "*"
+            } else {
+                def_clave.as_str()
+            };
+            let est_nota = memoria
+                .estados_consolidacion
+                .entry(amb_nota.to_string())
+                .or_default();
+            est_nota.notas_sin_consolidar = est_nota.notas_sin_consolidar.saturating_add(1);
+        }
+    }
+    guardar_memoria_en(ruta, &memoria)?;
+    Ok(resumen_de(&memoria, false))
+}
+
+pub fn registrar_confirmacion_duplicado(
+    texto: &str,
+    defensor: Option<&str>,
+    comentario_usuario: Option<&str>,
+) -> Result<ResumenAprendizaje, String> {
+    registrar_confirmacion_duplicado_en(&ruta_memoria(), texto, defensor, comentario_usuario)
+}
+
 pub fn obtener_diagnostico_aprendizaje_ambito(ambito: Option<&str>) -> DiagnosticoAprendizaje {
     obtener_diagnostico_aprendizaje_para_ambito_en(&ruta_memoria(), ambito)
 }
@@ -13126,7 +13738,7 @@ pub fn gestionar_criterio_ia_en(
                     .unwrap_or_else(|| "*".to_string());
                 let def_opt = if amb == "*" { None } else { Some(amb.as_str()) };
                 let (activa_act, _, _) =
-                    brazo_heuristica_efectivo(&MemoriaAprendizaje::default(), &memoria, def_opt, id_limpio);
+                    brazo_heuristica_efectivo(memoria_base_embebida(), &memoria, def_opt, id_limpio);
                 let map_amb = memoria
                     .politica_heuristicas
                     .entry(amb.clone())
@@ -13141,6 +13753,9 @@ pub fn gestionar_criterio_ia_en(
                     "reactivar" => {
                         arm.pausada_manual = Some(false);
                         arm.alpha += 1.0;
+                    }
+                    "auto" => {
+                        arm.pausada_manual = None;
                     }
                     "invertir" => {
                         let nueva_activa = !activa_act;
@@ -13235,53 +13850,83 @@ pub fn gestionar_criterio_ia_en(
                 item.ultima_actualizacion = ahora;
             }
             "regla" => {
-                if !memoria.reglas.iter().any(|r| r.id == id_limpio) {
-                    if let Some(rb) = memoria_base_embebida()
+                let amb_act = ambito_actual
+                    .map(alcance_canonico)
+                    .unwrap_or_else(|| "*".to_string());
+                let pos_en_ambito = memoria.reglas.iter().position(|r| {
+                    r.id == id_limpio && alcance_canonico(&r.defensor_alcance) == amb_act
+                });
+                let idx_objetivo = if let Some(idx) = pos_en_ambito {
+                    idx
+                } else {
+                    let origen_opt = memoria
                         .reglas
                         .iter()
-                        .find(|r| r.id == id_limpio)
-                    {
-                        memoria.reglas.push(rb.clone());
-                    }
-                }
-                let regla = memoria
-                    .reglas
-                    .iter_mut()
-                    .find(|r| r.id == id_limpio)
-                    .ok_or_else(|| "No se encontró la regla indicada.".to_string())?;
-                match acc.as_str() {
-                    "editar" => {
-                        let t = colapsar_espacios(texto_nuevo.unwrap_or(""));
-                        if t.chars().count() < 6 {
-                            return Err("La regla debe tener al menos 6 caracteres.".to_string());
-                        }
-                        regla.regla = t;
-                        regla.triggers = extraer_triggers_texto(&regla.regla, 8);
-                        regla.origen = "preferencia_usuario".to_string();
-                        regla.estado = "activa".to_string();
-                    }
-                    "pausar" => {
-                        regla.estado = "cuarentena".to_string();
-                    }
-                    "reactivar" => {
-                        regla.estado = "activa".to_string();
-                        regla.alpha = regla.alpha.max(4.0);
-                    }
-                    "olvidar" | "eliminar" => {
-                        regla.estado = "retirada".to_string();
+                        .find(|r| r.id == id_limpio && es_alcance_general(&r.defensor_alcance))
+                        .cloned()
+                        .or_else(|| {
+                            memoria_base_embebida()
+                                .reglas
+                                .iter()
+                                .find(|r| r.id == id_limpio)
+                                .cloned()
+                        });
+                    if let Some(mut clon) = origen_opt {
+                        clon.defensor_alcance = if amb_act == "*" {
+                            "*".to_string()
+                        } else {
+                            amb_act.clone()
+                        };
+                        memoria.reglas.push(clon);
+                        memoria.reglas.len() - 1
+                    } else if amb_act == "*" && !id_limpio.starts_with("base-") {
                         memoria
-                            .tombstones_reglas
-                            .insert(id_limpio.to_string(), ahora.clone());
+                            .reglas
+                            .iter()
+                            .position(|r| r.id == id_limpio)
+                            .ok_or_else(|| "No se encontró la regla indicada.".to_string())?
+                    } else {
+                        return Err("No se encontró la regla indicada.".to_string());
                     }
-                    "mover_ambito" => {
-                        regla.defensor_alcance = ambito_nuevo
-                            .map(alcance_canonico)
-                            .unwrap_or_else(|| "*".to_string());
+                };
+                let (regla_id_final, regla_alcance_final) = {
+                    let regla = &mut memoria.reglas[idx_objetivo];
+                    match acc.as_str() {
+                        "editar" => {
+                            let t = colapsar_espacios(texto_nuevo.unwrap_or(""));
+                            if t.chars().count() < 6 {
+                                return Err("La regla debe tener al menos 6 caracteres.".to_string());
+                            }
+                            regla.regla = t;
+                            regla.triggers = extraer_triggers_texto(&regla.regla, 8);
+                            regla.origen = "preferencia_usuario".to_string();
+                            regla.estado = "activa".to_string();
+                        }
+                        "pausar" => {
+                            regla.estado = "cuarentena".to_string();
+                        }
+                        "reactivar" => {
+                            regla.estado = "activa".to_string();
+                            regla.alpha = regla.alpha.max(4.0);
+                        }
+                        "olvidar" | "eliminar" => {
+                            regla.estado = "retirada".to_string();
+                        }
+                        "mover_ambito" => {
+                            regla.defensor_alcance = ambito_nuevo
+                                .map(alcance_canonico)
+                                .unwrap_or_else(|| "*".to_string());
+                        }
+                        _ => return Err(format!("Acción no soportada para regla: {}", acc)),
                     }
-                    _ => return Err(format!("Acción no soportada para regla: {}", acc)),
+                    regla.actualizada = ahora.clone();
+                    regla.ultima_actualizacion = ahora.clone();
+                    (regla.id.clone(), regla.defensor_alcance.clone())
+                };
+                if matches!(acc.as_str(), "olvidar" | "eliminar") {
+                    let clave_tomb = clave_regla_tombstone(&regla_id_final, &regla_alcance_final);
+                    memoria.tombstones_reglas.insert(clave_tomb, ahora);
                 }
-                regla.actualizada = ahora.clone();
-                regla.ultima_actualizacion = ahora;
             }
             _ => return Err(format!("Tipo de criterio desconocido: {}", tipo)),
         }
@@ -13412,12 +14057,18 @@ pub fn reiniciar_memoria_ambito_en(
 
         for r in &memoria.reglas {
             if alcance_canonico(&r.defensor_alcance) == amb {
-                memoria.tombstones_reglas.insert(r.id.clone(), ahora.clone());
+                memoria.tombstones_reglas.insert(
+                    clave_regla_tombstone(&r.id, &r.defensor_alcance),
+                    ahora.clone(),
+                );
             }
         }
         for r in &memoria_base_embebida().reglas {
             if alcance_canonico(&r.defensor_alcance) == amb {
-                memoria.tombstones_reglas.insert(r.id.clone(), ahora.clone());
+                memoria.tombstones_reglas.insert(
+                    clave_regla_tombstone(&r.id, &r.defensor_alcance),
+                    ahora.clone(),
+                );
             }
         }
         for a in &memoria.tabla_alias {
@@ -13459,17 +14110,20 @@ pub fn reiniciar_memoria_ambito_en(
         if amb == "*" {
             memoria.preferencias_estilo = PreferenciasEstilo::default();
             memoria.calibrador_confianza = CalibradorOnline::default();
+            memoria.page_hinkley_campos.clear();
             memoria.correcciones.retain(|c| !es_alcance_general(&c.defensor_clave));
             memoria.ejemplos_aciertos.retain(|e| !es_alcance_general(&e.defensor_clave));
         } else {
             memoria.preferencias_por_defensor.remove(&amb);
             memoria.calibradores_por_defensor.remove(&amb);
             memoria.metricas_por_defensor.remove(&amb);
+            memoria.page_hinkley_por_defensor.remove(&amb);
             memoria.correcciones.retain(|c| alcance_canonico(&c.defensor_clave) != amb);
             memoria.ejemplos_aciertos.retain(|e| alcance_canonico(&e.defensor_clave) != amb);
             memoria.cola_induccion.retain(|c| alcance_canonico(&c.defensor_clave) != amb);
         }
 
+        compactar_colecciones_memoria(&mut memoria);
         guardar_memoria_en(ruta, &memoria)?;
     }
     Ok(obtener_diagnostico_aprendizaje_para_ambito_en(
@@ -19057,5 +19711,553 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_m1_page_hinkley_tombstones_resets_higiene_calibracion_y_duplicado() {
+        let dir = std::env::temp_dir().join(format!(
+            "lokus_m1_aprendizaje_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ruta = dir.join(NOMBRE_ARCHIVO_MEMORIA);
+
+        let def_a = "Dra. Ana Aislada";
+        let def_b = "Dr. Luis Sano";
+        let def_a_k = normalizar_clave_defensor(def_a);
+        let def_b_k = normalizar_clave_defensor(def_b);
+
+        // 1) Page-Hinkley por defensor: 10 aciertos base + 8 fallos de Ana en motivo no disparan drift para Luis
+        let ok_base = audiencia_base();
+        for i in 0..10 {
+            registrar_resultado_con_rl_en(
+                &ruta,
+                &format!("Audiencia realizada sin novedad base {}", i),
+                &ok_base,
+                &ok_base,
+                "openai",
+                "gpt-5-mini",
+                &[],
+                Some(def_a),
+                None,
+                None,
+                &[],
+                None,
+            )
+            .unwrap();
+        }
+        let mut p_err = audiencia_base();
+        p_err.realizada = "NO".into();
+        p_err.motivo = "Usuario".into();
+        let mut f_err = p_err.clone();
+        f_err.motivo = "Fiscalía".into();
+        for i in 0..8 {
+            registrar_resultado_con_rl_en(
+                &ruta,
+                &format!("Cambio de criterio de fiscalia caso {}", i),
+                &p_err,
+                &f_err,
+                "openai",
+                "gpt-5-mini",
+                &[],
+                Some(def_a),
+                None,
+                None,
+                &[],
+                None,
+            )
+            .unwrap();
+        }
+        let diag_a = obtener_diagnostico_aprendizaje_para_ambito_en(&ruta, Some(def_a));
+        let diag_b = obtener_diagnostico_aprendizaje_para_ambito_en(&ruta, Some(def_b));
+        assert!(
+            diag_a.drift_campos_activos.contains(&"motivo".to_string()),
+            "Ana debe tener drift en motivo: {:?}",
+            diag_a.drift_campos_activos
+        );
+        assert!(
+            diag_b.drift_campos_activos.is_empty(),
+            "Luis no debe heredar drift de Ana: {:?}",
+            diag_b.drift_campos_activos
+        );
+        let mem_ph = cargar_memoria_en(&ruta);
+        assert!(mem_ph.page_hinkley_campos.is_empty());
+        assert!(mem_ph
+            .page_hinkley_por_defensor
+            .get(&def_a_k)
+            .and_then(|m| m.get("motivo"))
+            .is_some_and(|p| p.drift_detectado));
+        assert!(!mem_ph.page_hinkley_por_defensor.contains_key(&def_b_k));
+
+        // 2) Telemetría empírica Brier/ECE poblada en diagnóstico de Ana
+        let cal_tel = diag_a
+            .calibracion_telemetria
+            .as_ref()
+            .expect("Ana debe tener calibracion_telemetria tras 18 evaluaciones");
+        assert_eq!(cal_tel.muestras_eval, 18);
+        assert!((0.0..=1.0).contains(&cal_tel.brier_confianza));
+        assert!((0.0..=1.0).contains(&cal_tel.ece_confianza));
+        assert!((0.0..=1.0).contains(&cal_tel.brier_suficiencia));
+        assert!(diag_b.calibracion_telemetria.is_none());
+
+        // 3) Tombstone compuesto (id, ambito) al olvidar regla base-* en ámbito de Ana
+        let id_base = memoria_base_embebida().reglas[0].id.clone();
+        gestionar_criterio_ia_en(
+            &ruta,
+            "olvidar",
+            "regla",
+            &id_base,
+            None,
+            None,
+            Some(def_a),
+        )
+        .unwrap();
+        let mem_tomb = cargar_memoria_en(&ruta);
+        assert!(mem_tomb
+            .tombstones_reglas
+            .contains_key(&clave_regla_tombstone(&id_base, &def_a_k)));
+        assert!(!mem_tomb.tombstones_reglas.contains_key(&id_base));
+        assert!(!mem_tomb
+            .tombstones_reglas
+            .contains_key(&clave_regla_tombstone(&id_base, "*")));
+        assert!(regla_bloqueada_para_inferencia_en_ambito(
+            &mem_tomb,
+            &memoria_base_embebida().reglas[0],
+            &def_a_k
+        ));
+        assert!(!regla_bloqueada_para_inferencia_en_ambito(
+            &mem_tomb,
+            &memoria_base_embebida().reglas[0],
+            &def_b_k
+        ));
+
+        // 4) Reset "auto" en heurística restaura pausada_manual = None
+        gestionar_criterio_ia_en(
+            &ruta,
+            "pausar",
+            "heuristica",
+            "mantener_cto",
+            None,
+            None,
+            Some(def_a),
+        )
+        .unwrap();
+        assert_eq!(
+            cargar_memoria_en(&ruta).politica_heuristicas[&def_a_k]["mantener_cto"]
+                .pausada_manual,
+            Some(true)
+        );
+        gestionar_criterio_ia_en(
+            &ruta,
+            "auto",
+            "heuristica",
+            "mantener_cto",
+            None,
+            None,
+            Some(def_a),
+        )
+        .unwrap();
+        assert_eq!(
+            cargar_memoria_en(&ruta).politica_heuristicas[&def_a_k]["mantener_cto"]
+                .pausada_manual,
+            None
+        );
+
+        // 5) Propagación de item_bloqueado_por_reset en perfil_completitud y playbook/hechos
+        let mut base_sim = MemoriaAprendizaje::default();
+        base_sim
+            .perfil_completitud_defensor
+            .entry(def_a_k.clone())
+            .or_default()
+            .insert(
+                "radicado".into(),
+                PerfilCompletitudCampo {
+                    presencia_alpha: 10.0,
+                    presencia_beta: 1.0,
+                    modo_usuario: "exigir".into(),
+                    ultima_actualizacion: "2020-01-01T00:00:00Z".into(),
+                },
+            );
+        base_sim.playbook_items.push(PlaybookItem {
+            id: "pb-base-a".into(),
+            seccion: "general".into(),
+            ambito: def_a_k.clone(),
+            texto: "Item previo al reset".into(),
+            util: 5,
+            danino: 0,
+            activo: true,
+            creado: "2020-01-01T00:00:00Z".into(),
+            ultima_actualizacion: "2020-01-01T00:00:00Z".into(),
+        });
+        base_sim.hechos_semanticos.push(HechoSemantico {
+            id: "h-base-a".into(),
+            ambito: def_a_k.clone(),
+            categoria: "juzgado".into(),
+            clave: "viejo".into(),
+            contenido: "Hecho previo al reset".into(),
+            confianza: 0.9,
+            activo: true,
+            origen: "usuario_directo".into(),
+            ultima_actualizacion: "2020-01-01T00:00:00Z".into(),
+        });
+        let mut local_res = MemoriaAprendizaje::default();
+        local_res
+            .resets_por_ambito
+            .insert(def_a_k.clone(), "2026-12-05T00:00:00Z".into());
+        let comp_res = perfil_completitud_efectivo_para_defensor(&base_sim, &local_res, Some(def_a));
+        assert_eq!(comp_res["radicado"].modo_usuario, "auto");
+        let (_, pb_def, hechos_res) =
+            formatear_playbook_y_hechos_para_prompt(&base_sim, &local_res, Some(def_a));
+        assert!(pb_def.is_none());
+        assert!(hechos_res.is_empty());
+
+        // 6) Higiene de crecimiento: MAX_ALIAS=180 + poda de 60 inactivos idempotente en fusión
+        let mut mem_a = MemoriaAprendizaje::default();
+        for i in 0..MAX_ALIAS_MEMORIA {
+            mem_a.tabla_alias.push(AliasEstadistico {
+                campo: "juzgado".into(),
+                entrada_norm: format!("ja{}", i),
+                canonico: format!("Juzgado {} Penal Municipal", i),
+                alpha: 5.0,
+                beta: 1.2,
+                defensor_alcance: "*".into(),
+                defensores_confirmantes: vec![],
+                ultima_actualizacion: "2026-12-05T10:00:00Z".into(),
+            });
+        }
+        for i in 0..MAX_INACTIVOS_MEMORIA {
+            mem_a.hechos_semanticos.push(HechoSemantico {
+                id: format!("h-inact-{}", i),
+                ambito: "*".into(),
+                categoria: "general".into(),
+                clave: format!("k_{}", i),
+                contenido: format!("Inactivo {}", i),
+                confianza: 0.5,
+                activo: false,
+                origen: "sistema".into(),
+                ultima_actualizacion: format!("2026-12-05T10:{:02}:00Z", i % 60),
+            });
+            mem_a.playbook_items.push(PlaybookItem {
+                id: format!("pb-inact-{}", i),
+                seccion: "general".into(),
+                ambito: "*".into(),
+                texto: format!("Inactivo pb {}", i),
+                util: 0,
+                danino: 3,
+                activo: false,
+                creado: "2026-12-05T09:00:00Z".into(),
+                ultima_actualizacion: format!("2026-12-05T10:{:02}:00Z", i % 60),
+            });
+        }
+        let mut mem_b = MemoriaAprendizaje::default();
+        mem_b.tabla_alias.push(AliasEstadistico {
+            campo: "juzgado".into(),
+            entrada_norm: "j_debil".into(),
+            canonico: "Juzgado Debil Penal".into(),
+            alpha: 1.5, // menor q10 que los 180 existentes
+            beta: 2.0,
+            defensor_alcance: "*".into(),
+            defensores_confirmantes: vec![],
+            ultima_actualizacion: "2020-01-01T00:00:00Z".into(),
+        });
+        mem_b.hechos_semanticos.push(HechoSemantico {
+            id: "h-inact-viejo".into(),
+            ambito: "*".into(),
+            categoria: "general".into(),
+            clave: "k_viejo".into(),
+            contenido: "Inactivo muy viejo".into(),
+            confianza: 0.5,
+            activo: false,
+            origen: "sistema".into(),
+            ultima_actualizacion: "2020-01-01T00:00:00Z".into(),
+        });
+        mem_b.playbook_items.push(PlaybookItem {
+            id: "pb-inact-viejo".into(),
+            seccion: "general".into(),
+            ambito: "*".into(),
+            texto: "Inactivo pb muy viejo".into(),
+            util: 0,
+            danino: 3,
+            activo: false,
+            creado: "2020-01-01T00:00:00Z".into(),
+            ultima_actualizacion: "2020-01-01T00:00:00Z".into(),
+        });
+
+        let res_m1 = fusionar_memoria_ia_structs(&mut mem_a, &mem_b);
+        assert_eq!(mem_a.tabla_alias.len(), MAX_ALIAS_MEMORIA);
+        assert_eq!(
+            mem_a.hechos_semanticos.iter().filter(|h| !h.activo).count(),
+            MAX_INACTIVOS_MEMORIA
+        );
+        assert_eq!(
+            mem_a.playbook_items.iter().filter(|p| !p.activo).count(),
+            MAX_INACTIVOS_MEMORIA
+        );
+        assert_eq!(
+            res_m1.cambios_totales, 0,
+            "Items truncados/podados por tope no deben inflar cambios_totales (evita ping-pong)"
+        );
+        let res_m2 = fusionar_memoria_ia_structs(&mut mem_a, &mem_b);
+        assert_eq!(res_m2.cambios_totales, 0);
+
+        // 7) registrar_confirmacion_duplicado_en: promueve comentario pero NO infla aciertos ni calibrador
+        let ruta_dup = dir.join("dup.json");
+        let res_dup = registrar_confirmacion_duplicado_en(
+            &ruta_dup,
+            "Audiencia duplicada",
+            Some(def_b),
+            Some("Siempre exigir radicado CUI"),
+        )
+        .unwrap();
+        assert_eq!(res_dup.aciertos, 0);
+        let mem_dup = cargar_memoria_en(&ruta_dup);
+        assert_eq!(mem_dup.aciertos, 0);
+        assert!(mem_dup.ejemplos_aciertos.is_empty());
+        assert!(mem_dup.metricas_campos.is_empty());
+        assert!(mem_dup.metricas_por_defensor.is_empty());
+        assert_eq!(mem_dup.calibrador_confianza.muestras_confianza, 0);
+        assert_eq!(mem_dup.calibrador_confianza.muestras_suficiencia, 0);
+        assert!(mem_dup
+            .hechos_semanticos
+            .iter()
+            .any(|h| h.contenido == "Siempre exigir radicado CUI" && h.activo));
+        assert_eq!(
+            mem_dup.estados_consolidacion[&def_b_k].notas_sin_consolidar,
+            1
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_gate2_gestionar_criterio_base_sin_secuestro_entre_ambitos() {
+        let dir = preparar_dir("gate2_criterio");
+        let ruta = dir.join("mem.json");
+
+        let mut base_regla = memoria_base_embebida().reglas[0].clone();
+        let id_base = base_regla.id.clone();
+        base_regla.defensor_alcance = "ana".to_string();
+        base_regla.estado = "activa".to_string();
+        base_regla.alpha = 7.0;
+
+        let mut mem = MemoriaAprendizaje::default();
+        mem.reglas.push(base_regla);
+        guardar_memoria_en(&ruta, &mem).unwrap();
+
+        // 1) Accionar en ámbito "*" no debe secuestrar el clon de "ana"
+        gestionar_criterio_ia_en(&ruta, "olvidar", "regla", &id_base, None, None, None).unwrap();
+        let mem_tras_general = cargar_memoria_en(&ruta);
+        let clon_ana = mem_tras_general
+            .reglas
+            .iter()
+            .find(|r| r.id == id_base && alcance_canonico(&r.defensor_alcance) == "ana")
+            .expect("El clon de Ana debe conservarse intacto");
+        assert_eq!(clon_ana.estado, "activa");
+        let regla_general = mem_tras_general
+            .reglas
+            .iter()
+            .find(|r| r.id == id_base && es_alcance_general(&r.defensor_alcance))
+            .expect("Debe crearse entrada general '*' desde memoria_base_embebida");
+        assert_eq!(regla_general.estado, "retirada");
+        assert!(mem_tras_general
+            .tombstones_reglas
+            .contains_key(&clave_regla_tombstone(&id_base, "*")));
+        assert!(!mem_tras_general
+            .tombstones_reglas
+            .contains_key(&clave_regla_tombstone(&id_base, "ana")));
+
+        // 2) mover_ambito desde "luis" (sin clon propio) no debe secuestrar el clon de "ana"
+        gestionar_criterio_ia_en(
+            &ruta,
+            "mover_ambito",
+            "regla",
+            &id_base,
+            None,
+            Some("carlos"),
+            Some("luis"),
+        )
+        .unwrap();
+        let mem_tras_mover = cargar_memoria_en(&ruta);
+        assert!(
+            mem_tras_mover
+                .reglas
+                .iter()
+                .any(|r| r.id == id_base && alcance_canonico(&r.defensor_alcance) == "ana"),
+            "El clon de Ana no debe moverse a Carlos"
+        );
+        assert!(
+            mem_tras_mover
+                .reglas
+                .iter()
+                .any(|r| r.id == id_base && alcance_canonico(&r.defensor_alcance) == "carlos"),
+            "Debe insertarse un nuevo clon para Carlos"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_gate2_fusion_reglas_base_por_defensor_sin_colision() {
+        let base_regla = memoria_base_embebida().reglas[0].clone();
+        let id_base = base_regla.id.clone();
+
+        let mut mem_a = MemoriaAprendizaje::default();
+        mem_a.instancia_id = "inst-a".into();
+        let mut r_ana = base_regla.clone();
+        r_ana.defensor_alcance = "ana".into();
+        r_ana.alpha = 8.0;
+        r_ana.beta = 1.0;
+        r_ana.estado = "activa".into();
+        mem_a.reglas.push(r_ana);
+
+        let mut mem_b = MemoriaAprendizaje::default();
+        mem_b.instancia_id = "inst-b".into();
+        let mut r_luis = base_regla;
+        r_luis.defensor_alcance = "luis".into();
+        r_luis.alpha = 3.0;
+        r_luis.beta = 4.0;
+        r_luis.estado = "cuarentena".into();
+        mem_b.reglas.push(r_luis);
+
+        let res1 = fusionar_memoria_ia_structs(&mut mem_a, &mem_b);
+        assert_eq!(res1.reglas_nuevas, 1);
+        assert_eq!(mem_a.reglas.len(), 2);
+
+        let ana = mem_a
+            .reglas
+            .iter()
+            .find(|r| r.id == id_base && alcance_canonico(&r.defensor_alcance) == "ana")
+            .unwrap();
+        assert!((ana.alpha - 8.0).abs() < 1e-6);
+        assert_eq!(ana.estado, "activa");
+
+        let luis = mem_a
+            .reglas
+            .iter()
+            .find(|r| r.id == id_base && alcance_canonico(&r.defensor_alcance) == "luis")
+            .unwrap();
+        assert!((luis.alpha - 3.0).abs() < 1e-6);
+        assert!((luis.beta - 4.0).abs() < 1e-6);
+        assert_eq!(luis.estado, "cuarentena");
+
+        let res2 = fusionar_memoria_ia_structs(&mut mem_a, &mem_b);
+        assert_eq!(res2.cambios_totales, 0);
+    }
+
+    #[test]
+    fn test_gate2_fusion_truncado_reglas_y_correcciones_idempotente() {
+        let mut mem_a = MemoriaAprendizaje::default();
+        mem_a.instancia_id = "inst-a".into();
+        for i in 0..MAX_REGLAS {
+            mem_a.reglas.push(ReglaAprendida {
+                id: format!("r-fuerte-{}", i),
+                tipo_error: "juzgado".into(),
+                campo_objetivo: "juzgado".into(),
+                regla: format!("Regla fuerte {}", i),
+                estado: "activa".into(),
+                alpha: 10.0,
+                beta: 1.0,
+                defensor_alcance: "*".into(),
+                ultima_actualizacion: format!("2026-12-05T10:{:02}:00Z", i % 60),
+                ..Default::default()
+            });
+        }
+        let corr_con = |id: &str, registrada: &str| CorreccionIa {
+            id: id.into(),
+            registrada: registrada.into(),
+            proveedor: "openai".into(),
+            modelo: "gpt-5-mini".into(),
+            texto_original: "nota".into(),
+            prediccion: audiencia_base(),
+            final_usuario: audiencia_base(),
+            campos: vec![],
+            estado: "pendiente".into(),
+            regla_generada: String::new(),
+            regla_id_asociada: String::new(),
+            pregunta_ia: String::new(),
+            nota_usuario: String::new(),
+            exportada: false,
+            defensor_clave: String::new(),
+        };
+        for i in 0..MAX_CORRECCIONES {
+            mem_a.correcciones.push(corr_con(
+                &format!("c-rec-{}", i),
+                &format!("2026-12-05T10:{:02}:{:02}Z", (i / 60) % 60, i % 60),
+            ));
+        }
+
+        let mut mem_b = MemoriaAprendizaje::default();
+        mem_b.instancia_id = "inst-b".into();
+        mem_b.reglas.push(ReglaAprendida {
+            id: "r-debil-descartada".into(),
+            tipo_error: "juzgado".into(),
+            campo_objetivo: "juzgado".into(),
+            regla: "Regla debil descartada".into(),
+            estado: "cuarentena".into(),
+            alpha: 1.0,
+            beta: 5.0,
+            defensor_alcance: "*".into(),
+            ultima_actualizacion: "2020-01-01T00:00:00Z".into(),
+            ..Default::default()
+        });
+        mem_b.correcciones.push(corr_con("c-vieja-descartada", "2020-01-01T00:00:00Z"));
+
+        let res_solo_descartadas = fusionar_memoria_ia_structs(&mut mem_a, &mem_b);
+        assert_eq!(mem_a.reglas.len(), MAX_REGLAS);
+        assert_eq!(mem_a.correcciones.len(), MAX_CORRECCIONES);
+        assert_eq!(res_solo_descartadas.reglas_nuevas, 0);
+        assert_eq!(res_solo_descartadas.correcciones_nuevas, 0);
+        assert_eq!(res_solo_descartadas.cambios_totales, 0);
+
+        // Ahora agregamos una regla fuerte y una corrección más reciente que sí sobreviven
+        mem_b.reglas.push(ReglaAprendida {
+            id: "r-nueva-fuerte".into(),
+            tipo_error: "juzgado".into(),
+            campo_objetivo: "juzgado".into(),
+            regla: "Regla nueva muy fuerte".into(),
+            estado: "activa".into(),
+            alpha: 25.0,
+            beta: 1.0,
+            defensor_alcance: "*".into(),
+            ultima_actualizacion: "2026-12-06T12:00:00Z".into(),
+            ..Default::default()
+        });
+        mem_b.correcciones.push(corr_con("c-nueva-reciente", "2026-12-06T12:00:00Z"));
+
+        let res_con_sobrevivientes = fusionar_memoria_ia_structs(&mut mem_a, &mem_b);
+        assert_eq!(mem_a.reglas.len(), MAX_REGLAS);
+        assert_eq!(mem_a.correcciones.len(), MAX_CORRECCIONES);
+        assert_eq!(res_con_sobrevivientes.reglas_nuevas, 1);
+        assert_eq!(res_con_sobrevivientes.correcciones_nuevas, 1);
+        assert_eq!(res_con_sobrevivientes.cambios_totales, 2);
+
+        let res_idem = fusionar_memoria_ia_structs(&mut mem_a, &mem_b);
+        assert_eq!(res_idem.reglas_nuevas, 0);
+        assert_eq!(res_idem.correcciones_nuevas, 0);
+        assert_eq!(res_idem.cambios_totales, 0);
+    }
+
+    #[test]
+    fn test_gate2_calibracion_diagnostico_no_finito_no_null() {
+        let cal = CalibradorOnline {
+            eval_n: 5,
+            sum_brier_conf: f64::NAN,
+            sum_brier_suf: f64::INFINITY,
+            bins_pred_sum: [2.4, f64::NAN, 0.0, 0.0, 0.0],
+            bins_obs_sum: [2.0, f64::NEG_INFINITY, 0.0, 0.0, 0.0],
+            bins_count: [3, 2, 0, 0, 0],
+            ..Default::default()
+        };
+        let diag = construir_calibracion_diagnostico(&cal).expect("Debe producir diagnóstico finito");
+        assert!(diag.brier_confianza.is_finite());
+        assert!(diag.ece_confianza.is_finite());
+        assert!(diag.brier_suficiencia.is_finite());
+        assert!(diag.confianza_media_predicha.is_finite());
+        assert!(diag.tasa_acierto_observada.is_finite());
+        assert!(diag.sobreconfianza_neta.is_finite());
+        assert!((diag.confianza_media_predicha - (2.4 / 3.0)).abs() < 1e-6);
+        let json = serde_json::to_string(&diag).unwrap();
+        assert!(!json.contains("null"), "Telemetría no debe serializar null: {}", json);
     }
 }

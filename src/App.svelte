@@ -1,5 +1,5 @@
 <script>
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { invoke as tauriInvoke } from "@tauri-apps/api/core";
   import { listen as tauriListen } from "@tauri-apps/api/event";
   import {
@@ -149,6 +149,7 @@
   let filaEditando = $state(null);
   let numeroEditando = $state(null);
   let radicadoEditando = $state("");
+  let edicionOriginalPayload = $state("");
 
   // Modales y confirmaciones
   let modalActivo = $state(null);
@@ -544,12 +545,34 @@
     inputRadicadoEl?.focus();
   }
 
-  function cancelarEdicion() {
+  function aplicarCancelacionEdicion() {
     modoEdicion = false;
     filaEditando = null;
     numeroEditando = null;
     radicadoEditando = "";
+    edicionOriginalPayload = "";
     limpiarFormulario();
+  }
+
+  function hayCambiosEdicionSinGuardar() {
+    if (!modoEdicion || !edicionOriginalPayload) return false;
+    return JSON.stringify(construirPayloadFormulario()) !== edicionOriginalPayload;
+  }
+
+  function cancelarEdicion(forzar = false) {
+    if (!forzar && hayCambiosEdicionSinGuardar()) {
+      abrirConfirmacion(
+        "Descartar cambios sin guardar",
+        `Tienes modificaciones sin guardar en el registro #${numeroEditando}. ¿Descartar los cambios y salir de la edición?`,
+        "Descartar cambios",
+        true,
+        () => {
+          aplicarCancelacionEdicion();
+        }
+      );
+      return;
+    }
+    aplicarCancelacionEdicion();
   }
 
   function construirPayloadFormulario() {
@@ -602,6 +625,7 @@
         filaEditando = null;
         numeroEditando = null;
         radicadoEditando = "";
+        edicionOriginalPayload = "";
         duplicadoDetectado = null;
         limpiarFormulario();
         modalActivo = null;
@@ -1245,9 +1269,25 @@
     }
   }
 
-  async function seleccionarArchivo(nombre) {
+  async function seleccionarArchivo(nombre, forzar = false) {
+    if (nombre !== archivoActual && !forzar && hayCambiosEdicionSinGuardar()) {
+      abrirConfirmacion(
+        "Cambiar de planilla con cambios sin guardar",
+        `Tienes modificaciones sin guardar en el registro #${numeroEditando}. Si cambias a '${nombre}' se descartarán esos cambios.`,
+        "Descartar y cambiar",
+        true,
+        async () => {
+          aplicarCancelacionEdicion();
+          await seleccionarArchivo(nombre, true);
+        }
+      );
+      return;
+    }
     if (nombre !== archivoActual) {
       ocultarAclaracionDescontextualizada();
+      if (modoEdicion) {
+        aplicarCancelacionEdicion();
+      }
     }
     archivoActual = nombre;
     await recargarArchivoActual();
@@ -1747,11 +1787,12 @@
     realizada = reg.realizada || "";
     motivoSeleccionado = reg.realizada === "NO" ? reg.motivo : "";
     observaciones = reg.observaciones || "";
+    edicionOriginalPayload = JSON.stringify(construirPayloadFormulario());
     vistaActiva = "formulario";
   }
 
   function clonarBaseParaNuevaSesion(reg) {
-    cancelarEdicion();
+    cancelarEdicion(true);
     radicado = reg.radicado;
     aplicarJuzgadoAlFormulario(reg.juzgado);
     aplicarTipoAlFormulario(reg.tipo);
@@ -1775,7 +1816,7 @@
           await recargarArchivoActual();
           cargarResumenAprendizaje();
           if (modoEdicion && filaEditando === reg.fila_excel) {
-            cancelarEdicion();
+            cancelarEdicion(true);
           }
           mostrarToast(`Registro #${reg.numero} eliminado`, "info");
           programarAutoSyncDrive();
@@ -2657,6 +2698,20 @@
     }
   }
 
+  async function enfocarBusquedaRegistros() {
+    if (vistaActiva !== "listado") {
+      cambiarVista("listado");
+    }
+    await tick();
+    const inputEl = document.getElementById("registros-busqueda-input");
+    if (inputEl instanceof HTMLElement) {
+      inputEl.focus();
+      if (inputEl instanceof HTMLInputElement) {
+        inputEl.select();
+      }
+    }
+  }
+
   function manejarTecladoGlobal(e) {
     if (e.isComposing) return;
     const key = e.key.toLowerCase();
@@ -2718,6 +2773,9 @@
     } else if (key === "3") {
       e.preventDefault();
       cambiarVista("estadisticas");
+    } else if (key === "k") {
+      e.preventDefault();
+      enfocarBusquedaRegistros();
     } else if (key === "f" || key === "e") {
       e.preventDefault();
       cambiarVista(vistaActiva === "listado" ? "formulario" : "listado");
@@ -2831,6 +2889,39 @@
   }
 
   onMount(() => {
+    const actualizarImeInset = () => {
+      if (typeof window === "undefined" || typeof document === "undefined") return;
+      const vv = window.visualViewport;
+      if (!vv) {
+        document.documentElement.style.setProperty("--ime-inset", "0px");
+        return;
+      }
+      const inset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+      document.documentElement.style.setProperty("--ime-inset", `${inset}px`);
+    };
+    let focusScrollTimer = null;
+    const manejarFocusInScroll = (e) => {
+      const target = e?.target;
+      if (!(target instanceof HTMLElement)) return;
+      const tag = target.tagName;
+      if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") return;
+      if (target instanceof HTMLInputElement && target.type === "hidden") return;
+      if (target.hidden) return;
+      if (focusScrollTimer) clearTimeout(focusScrollTimer);
+      focusScrollTimer = setTimeout(() => {
+        focusScrollTimer = null;
+        if (!target.isConnected || document.activeElement !== target) return;
+        const prefersReduced =
+          typeof window !== "undefined" &&
+          window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+        try {
+          target.scrollIntoView({
+            block: "center",
+            behavior: prefersReduced ? "auto" : "smooth",
+          });
+        } catch (_) {}
+      }, 140);
+    };
     const manejarVisibilitySync = () => {
       if (typeof document === "undefined") return;
       if (document.visibilityState === "hidden") {
@@ -2839,6 +2930,10 @@
         sincronizarAlVolverEnSegundoPlano();
       }
     };
+    actualizarImeInset();
+    const vv = typeof window !== "undefined" ? window.visualViewport : null;
+    vv?.addEventListener("resize", actualizarImeInset);
+    vv?.addEventListener("scroll", actualizarImeInset);
     if (typeof window !== "undefined") {
       window.__lokusHandleAndroidBack = manejarAtrasAndroid;
       window.__lokusOnGoogleAuthCallback = procesarCallbackGoogleAndroid;
@@ -2847,6 +2942,7 @@
     }
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", manejarVisibilitySync);
+      document.addEventListener("focusin", manejarFocusInScroll);
     }
     const intervaloAutoSyncDrive = setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
@@ -2864,8 +2960,13 @@
     return () => {
       cancelarAutoSyncDriveProgramado();
       clearInterval(intervaloAutoSyncDrive);
+      if (focusScrollTimer) clearTimeout(focusScrollTimer);
+      vv?.removeEventListener("resize", actualizarImeInset);
+      vv?.removeEventListener("scroll", actualizarImeInset);
       if (typeof document !== "undefined") {
+        document.documentElement.style.setProperty("--ime-inset", "0px");
         document.removeEventListener("visibilitychange", manejarVisibilitySync);
+        document.removeEventListener("focusin", manejarFocusInScroll);
       }
       if (typeof window !== "undefined") {
         if (window.__lokusHandleAndroidBack === manejarAtrasAndroid) {
@@ -3170,6 +3271,7 @@
       {#if vistaActiva === "formulario"}
         <AudienciaForm
           {archivoActual}
+          sinPlanillas={archivosDisponibles.length === 0}
           {registros}
           {juzgadosGuardados}
           {tiposGuardados}
@@ -3195,8 +3297,10 @@
           bind:inputRadicadoEl
           {formResetTick}
           onSubmit={() => guardarOActualizar(false)}
-          onCancelarEdicion={cancelarEdicion}
+          onCancelarEdicion={() => cancelarEdicion()}
           onLimpiar={limpiarFormulario}
+          onCrearArchivo={() => abrirCrearArchivoModal()}
+          onAbrirImportar={() => abrirModalPortabilidad("importar")}
           onProcesarConIa={procesarConIa}
           onAbrirConfigIa={abrirConfiguracionIa}
           onVerTodos={() => cambiarVista("listado")}

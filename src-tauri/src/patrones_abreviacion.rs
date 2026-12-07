@@ -747,7 +747,7 @@ pub(crate) fn es_abreviacion_corta_juzgado(texto: &str) -> bool {
     (tiene_num && solo_cortos) || (toks.len() == 1 && toks[0].len() <= 5)
 }
 
-fn es_identidad_alias(entrada: &str, canonico: &str) -> bool {
+pub(crate) fn es_identidad_alias(entrada: &str, canonico: &str) -> bool {
     let e = normalizar_clave_entidad(entrada);
     let c = normalizar_clave_entidad(canonico);
     if !e.is_empty() && e == c {
@@ -1241,6 +1241,8 @@ struct ResultadoAlcance {
     patrones: Vec<PatronAbreviacionInferido>,
     /// (campo, patron_entrada) -> conjunto de `canon_norm` activos observados en este alcance
     canonicos_observados: BTreeMap<(String, String), BTreeSet<String>>,
+    /// (campo, patron_entrada) -> conjunto de `(slot_valor, canon_norm)` retractados (`beta > alpha`)
+    retractadas_por_patron: BTreeMap<(String, String), BTreeSet<(String, String)>>,
 }
 
 fn inducir_en_alcance(aliases: &[&AliasEstadistico], alcance_etiqueta: &str) -> ResultadoAlcance {
@@ -1281,14 +1283,30 @@ fn inducir_en_alcance(aliases: &[&AliasEstadistico], alcance_etiqueta: &str) -> 
 
     let mut patrones = Vec::new();
     let mut canonicos_observados: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut retractadas_por_patron: BTreeMap<(String, String), BTreeSet<(String, String)>> =
+        BTreeMap::new();
 
     for ((campo, patron_entrada), grupo) in grupos {
+        if !grupo.retractadas.is_empty() {
+            retractadas_por_patron.insert(
+                (campo.clone(), patron_entrada.clone()),
+                grupo.retractadas.clone(),
+            );
+        }
         let Some(tipo_slot) = grupo.tipo_slot else {
             continue;
         };
         if grupo.activas_por_slot.is_empty() {
             continue;
         }
+
+        let retracciones_sin_activo = grupo
+            .retractadas
+            .iter()
+            .filter(|(sv, _)| !grupo.activas_por_slot.contains_key(sv))
+            .map(|(sv, _)| sv.as_str())
+            .collect::<BTreeSet<&str>>()
+            .len();
 
         let mut total_instancias = 0usize;
         // canon_norm -> (ejemplos_distintos, suma_evidencia_pos, mejor_display, mejor_fecha, mejor_q10)
@@ -1354,7 +1372,8 @@ fn inducir_en_alcance(aliases: &[&AliasEstadistico], alcance_etiqueta: &str) -> 
         if ejemplos_distintos < 2 || total_instancias < 2 {
             continue;
         }
-        let consistencia = ejemplos_distintos as f64 / total_instancias as f64;
+        let total_con_retracciones = total_instancias + retracciones_sin_activo;
+        let consistencia = ejemplos_distintos as f64 / total_con_retracciones as f64;
         let umbral_cons = match tipo_slot {
             TipoSlotPatron::Numerico => UMBRAL_CONSISTENCIA_NUM,
             TipoSlotPatron::Texto => UMBRAL_CONSISTENCIA_TEXTO,
@@ -1384,7 +1403,7 @@ fn inducir_en_alcance(aliases: &[&AliasEstadistico], alcance_etiqueta: &str) -> 
             patron_canonico: display,
             defensor_alcance: alcance_etiqueta.to_string(),
             ejemplos_distintos,
-            total_instancias,
+            total_instancias: total_con_retracciones,
             consistencia,
             confianza_q10,
             origen: "alias".to_string(),
@@ -1394,6 +1413,7 @@ fn inducir_en_alcance(aliases: &[&AliasEstadistico], alcance_etiqueta: &str) -> 
     ResultadoAlcance {
         patrones,
         canonicos_observados,
+        retractadas_por_patron,
     }
 }
 
@@ -1527,6 +1547,7 @@ pub fn inducir_patrones_abreviacion_para_defensor(
         ResultadoAlcance {
             patrones: Vec::new(),
             canonicos_observados: BTreeMap::new(),
+            retractadas_por_patron: BTreeMap::new(),
         }
     } else {
         inducir_en_alcance(&aliases_def, &def_clave)
@@ -1546,10 +1567,15 @@ pub fn inducir_patrones_abreviacion_para_defensor(
         if claves_presentes.contains(&key) {
             continue;
         }
-        // Si el defensor activo ya registró ejemplos contradictorios para este patrón, bloquear "*"
+        let gen_cn = normalizar_clave_entidad(&p.patron_canonico);
+        // Si el defensor activo ya registró ejemplos contradictorios o retracciones para este patrón, bloquear "*"
         if let Some(obs_def) = res_def.canonicos_observados.get(&key) {
-            let gen_cn = normalizar_clave_entidad(&p.patron_canonico);
             if obs_def.iter().any(|c| c != &gen_cn) {
+                continue;
+            }
+        }
+        if let Some(ret_def) = res_def.retractadas_por_patron.get(&key) {
+            if ret_def.iter().any(|(_, cn)| cn == &gen_cn) {
                 continue;
             }
         }
@@ -1557,11 +1583,12 @@ pub fn inducir_patrones_abreviacion_para_defensor(
         finales.push(p);
     }
 
-    // Respaldo frío en Excel para `j {N}` si no existe ninguna evidencia en tabla_alias
+    // Respaldo frío en Excel para `j {N}` si no existe ninguna evidencia ni retracción en tabla_alias
     let key_j = ("juzgado".to_string(), "j {N}".to_string());
     if !def_clave.is_empty()
         && !claves_presentes.contains(&key_j)
         && !res_def.canonicos_observados.contains_key(&key_j)
+        && !res_def.retractadas_por_patron.contains_key(&key_j)
     {
         if let Some(pr) = priors {
             if let Some(pat_grafo) = inducir_patron_respaldo_grafo(pr, &def_clave) {
@@ -3775,6 +3802,122 @@ mod tests {
         assert_eq!(
             res_otro.exactas.first().map(|e| e.2.as_str()),
             Some("Juzgado 10 Penal Municipal de Valledupar")
+        );
+    }
+
+    #[test]
+    fn test_m1_retracciones_reducen_consistencia_y_bloquean_herencia_y_grafo() {
+        let base = MemoriaAprendizaje::default();
+        let settings = AppSettings::default();
+        let def = "Dra. Sofía Retracción";
+        let def_k = normalizar_clave_defensor(def);
+
+        // 1) 2 slots activos + 1 slot retractado => consistencia = 2/3 < 0.85 (no induce)
+        let mut mem_cons = MemoriaAprendizaje::default();
+        mem_cons.tabla_alias.push(AliasEstadistico {
+            campo: "juzgado".into(),
+            entrada_norm: "j9".into(),
+            canonico: "Juzgado 9 Penal Municipal".into(),
+            alpha: 4.0,
+            beta: 1.2,
+            defensor_alcance: def_k.clone(),
+            defensores_confirmantes: vec![def_k.clone()],
+            ultima_actualizacion: "2026-12-01T08:00:00Z".into(),
+        });
+        mem_cons.tabla_alias.push(AliasEstadistico {
+            campo: "juzgado".into(),
+            entrada_norm: "j3".into(),
+            canonico: "Juzgado 3 Penal Municipal".into(),
+            alpha: 4.0,
+            beta: 1.2,
+            defensor_alcance: def_k.clone(),
+            defensores_confirmantes: vec![def_k.clone()],
+            ultima_actualizacion: "2026-12-01T08:05:00Z".into(),
+        });
+        mem_cons.tabla_alias.push(AliasEstadistico {
+            campo: "juzgado".into(),
+            entrada_norm: "j10".into(),
+            canonico: "Juzgado 10 Penal Municipal".into(),
+            alpha: 1.0,
+            beta: 4.0,
+            defensor_alcance: def_k.clone(),
+            defensores_confirmantes: vec![def_k.clone()],
+            ultima_actualizacion: "2026-12-01T09:00:00Z".into(),
+        });
+        let pats_cons = inducir_patrones_abreviacion_para_defensor(
+            &base,
+            &mem_cons,
+            None,
+            Some(def),
+        );
+        assert!(
+            pats_cons.is_empty(),
+            "Retracción sin activo debe contar en consistencia e impedir inducción: {:?}",
+            pats_cons
+        );
+
+        // 2) Retracción en defensor (sin entradas activas propias) bloquea herencia "*" y respaldo de grafo Excel
+        let mut mem_gen = MemoriaAprendizaje::default();
+        for n in [1, 2, 3] {
+            mem_gen.tabla_alias.push(AliasEstadistico {
+                campo: "juzgado".into(),
+                entrada_norm: format!("j{}", n),
+                canonico: format!("Juzgado {} Penal Municipal", n),
+                alpha: 5.0,
+                beta: 1.2,
+                defensor_alcance: "*".into(),
+                defensores_confirmantes: vec!["otro_1".into(), "otro_2".into()],
+                ultima_actualizacion: "2026-12-01T08:00:00Z".into(),
+            });
+        }
+        mem_gen.tabla_alias.push(AliasEstadistico {
+            campo: "juzgado".into(),
+            entrada_norm: "j4".into(),
+            canonico: "Juzgado 4 Penal Municipal".into(),
+            alpha: 1.0,
+            beta: 4.5,
+            defensor_alcance: def_k.clone(),
+            defensores_confirmantes: vec![def_k.clone()],
+            ultima_actualizacion: "2026-12-01T09:00:00Z".into(),
+        });
+
+        let mut priors = IndicePriorsExcel::default();
+        for n in [1, 2, 3] {
+            priors
+                .grafo
+                .defensor_sigla_a_juzgado
+                .entry(def_k.clone())
+                .or_default()
+                .entry(format!("j{}", n))
+                .or_default()
+                .insert(format!("Juzgado {} Penal Municipal", n), 3);
+        }
+
+        let res_def = resolver_abreviaciones_y_patrones_en_texto(
+            "Audiencia ante J5 a las 09:00",
+            &base,
+            &mem_gen,
+            &settings,
+            &priors,
+            Some(def),
+        );
+        assert!(
+            res_def.inferidas.is_empty(),
+            "Retracción del defensor debe bloquear tanto '*' como el respaldo de grafo Excel: {:?}",
+            res_def.inferidas
+        );
+
+        let res_otro = resolver_abreviaciones_y_patrones_en_texto(
+            "Audiencia ante J5 a las 09:00",
+            &base,
+            &mem_gen,
+            &settings,
+            &priors,
+            Some("Dr. Luis Sin Retracción"),
+        );
+        assert_eq!(
+            res_otro.inferidas.first().map(|p| p.expansion_sugerida.as_str()),
+            Some("Juzgado 5 Penal Municipal")
         );
     }
 }

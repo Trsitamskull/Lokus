@@ -17,6 +17,7 @@ config/ia_aprendizaje.json*
 config/uso_catalogos.json*
 config/drive_sync.json*
 config/lote_masivo_activo.json*
+config/.lokus.instance.lock
 *.env
 *.env.*
 *.keystore

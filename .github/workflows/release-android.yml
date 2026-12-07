@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Tag del release destino (ej: v5.2.1). Si se envía, compila ese tag y adjunta al release."
+        description: "Tag del release destino (ej: v5.5.0). Si se envía, compila ese tag y adjunta al release."
         required: false
         type: string
   push:
@@ -12,10 +12,88 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify:
+    name: Pre-Release Verification Gate
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout tag solicitado (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != ''
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+        run: git checkout --end-of-options "$RELEASE_TAG"
+
+      - name: Install Linux system dependencies (WebKit/Tauri)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend (required before cargo test)
+        run: npm run build
+
+      - name: Static UI audit (lokus-ui-craft)
+        run: |
+          set +e
+          python3 .agents/skills/lokus-ui-craft/scripts/audit_ui.py --root src --format json > audit_ui.json
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+            echo "audit_ui.py failed unexpectedly with exit code $rc" >&2
+            exit "$rc"
+          fi
+          node -e '
+            const fs = require("fs");
+            const report = JSON.parse(fs.readFileSync("audit_ui.json", "utf8"));
+            console.log("audit_ui total_issues:", report.total_issues, report.summary_by_rule);
+            if (typeof report.total_issues !== "number" || report.total_issues > 18) {
+              console.error("UI audit regression: expected <= 18, got", report.total_issues);
+              process.exit(1);
+            }
+          '
+          rm -f audit_ui.json
+
+      - name: Run Playwright UI tests
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:ui
+
+      - name: Run ingesta E2E suite
+        run: node tests/e2e_ingesta/check_suite.mjs
+
+      - name: Validate Android configurator script (--check)
+        run: node scripts/configure-android.mjs --check
+
+      - name: Run Rust test suite
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
   build-android:
+    needs: verify
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -24,7 +102,9 @@ jobs:
 
       - name: Checkout tag solicitado (workflow_dispatch)
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != ''
-        run: git checkout "${{ github.event.inputs.release_tag }}"
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+        run: git checkout --end-of-options "$RELEASE_TAG"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -49,7 +129,7 @@ jobs:
           key: android-aarch64
 
       - name: Install frontend dependencies
-        run: npm ci || npm install
+        run: npm ci
 
       - name: Configurar entorno base de Android SDK y NDK
         shell: bash
@@ -95,6 +175,7 @@ jobs:
           set -euo pipefail
           npx tauri android init --ci --skip-targets-install
           node scripts/configure-android.mjs
+          node scripts/configure-android.mjs --check
 
       - name: Instalar plataforma SDK requerida según compileSdk
         shell: bash
@@ -208,11 +289,15 @@ jobs:
           cp "$APK_PATH" "$APK_OUT"
           cp "$AAB_PATH" "$AAB_OUT"
 
+          sha256sum "$APK_OUT" "$AAB_OUT" > SHA256SUMS-android.txt
+          cat SHA256SUMS-android.txt
+
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "should_attach=$SHOULD_ATTACH" >> "$GITHUB_OUTPUT"
           echo "apk_out=$APK_OUT" >> "$GITHUB_OUTPUT"
           echo "aab_out=$AAB_OUT" >> "$GITHUB_OUTPUT"
+          echo "sha256_out=SHA256SUMS-android.txt" >> "$GITHUB_OUTPUT"
 
       - name: Upload Android artifacts (workflow artifact)
         uses: actions/upload-artifact@v4
@@ -221,6 +306,7 @@ jobs:
           path: |
             ${{ steps.vars.outputs.apk_out }}
             ${{ steps.vars.outputs.aab_out }}
+            ${{ steps.vars.outputs.sha256_out }}
 
       - name: Esperar release antes de subir Android
         if: steps.vars.outputs.should_attach == 'true'
@@ -240,7 +326,7 @@ jobs:
           done
           gh release view "$TAG"
 
-      - name: Adjuntar APK y AAB al release
+      - name: Adjuntar APK, AAB y SHA256SUMS-android.txt al release
         if: steps.vars.outputs.should_attach == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -250,4 +336,5 @@ jobs:
           gh release upload "${{ steps.vars.outputs.tag }}" \
             "${{ steps.vars.outputs.apk_out }}" \
             "${{ steps.vars.outputs.aab_out }}" \
+            "${{ steps.vars.outputs.sha256_out }}" \
             --clobber

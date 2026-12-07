@@ -368,6 +368,20 @@
     };
   });
 
+  let calibracionTelemetria = $derived.by(() => {
+    const c = diagnosticoIa?.calibracion_telemetria;
+    if (!c || typeof c !== "object") return null;
+    return {
+      muestrasEval: Number(c.muestras_eval ?? 0),
+      brierConfianza: Number(c.brier_confianza ?? 0),
+      eceConfianza: Number(c.ece_confianza ?? 0),
+      brierSuficiencia: Number(c.brier_suficiencia ?? 0),
+      confianzaMediaPredicha: Number(c.confianza_media_predicha ?? 0),
+      tasaAciertoObservada: Number(c.tasa_acierto_observada ?? 0),
+      sobreconfianzaNeta: Number(c.sobreconfianza_neta ?? 0),
+    };
+  });
+
   async function manejarEliminarItemPlaybook(itemId) {
     if (!itemId || !onEliminarItemPlaybookIa || eliminandoId) return;
     eliminandoId = itemId;
@@ -1248,6 +1262,70 @@
                   <span class="ia-diag-metric-value">{eficienciaIa.autoverifCambios}</span>
                 </div>
               </div>
+            </section>
+
+            <section class="ia-diag-section ia-calibration-section">
+              <h3 class="ia-diag-subtitle ia-subtitle-with-icon">
+                <Gauge size={13} />
+                <span>Calibración de confianza</span>
+              </h3>
+              {#if calibracionTelemetria && calibracionTelemetria.muestrasEval > 0}
+                <div class="ia-diag-metrics-row">
+                  <div
+                    class="ia-diag-metric-box"
+                    title="Error cuadrático medio de probabilidad (Brier) en confianza; menor es mejor"
+                  >
+                    <span class="ia-diag-metric-label">Brier confianza</span>
+                    <span class="ia-diag-metric-value">
+                      {calibracionTelemetria.brierConfianza.toFixed(3)}
+                    </span>
+                  </div>
+                  <div
+                    class="ia-diag-metric-box"
+                    title="Error de calibración esperado (ECE) en 5 cubetas; menor es mejor"
+                  >
+                    <span class="ia-diag-metric-label">ECE confianza</span>
+                    <span class="ia-diag-metric-value">
+                      {calibracionTelemetria.eceConfianza.toFixed(3)}
+                    </span>
+                  </div>
+                  <div
+                    class="ia-diag-metric-box"
+                    title="Brier de suficiencia de información; menor es mejor"
+                  >
+                    <span class="ia-diag-metric-label">Brier suficiencia</span>
+                    <span class="ia-diag-metric-value">
+                      {calibracionTelemetria.brierSuficiencia.toFixed(3)}
+                    </span>
+                  </div>
+                  <div
+                    class="ia-diag-metric-box"
+                    title="Confianza media predicha frente a tasa real de acierto en {calibracionTelemetria.muestrasEval} evaluaciones"
+                  >
+                    <span class="ia-diag-metric-label">Media / Real</span>
+                    <span class="ia-diag-metric-value">
+                      {Math.round(calibracionTelemetria.confianzaMediaPredicha * 100)}% / {Math.round(calibracionTelemetria.tasaAciertoObservada * 100)}%
+                    </span>
+                  </div>
+                  <div
+                    class="ia-diag-metric-box"
+                    title="Diferencia entre confianza media predicha y tasa real de acierto"
+                  >
+                    <span class="ia-diag-metric-label">Sobreconfianza neta</span>
+                    <span class="ia-diag-metric-value">
+                      {calibracionTelemetria.sobreconfianzaNeta >= 0 ? "+" : ""}{(calibracionTelemetria.sobreconfianzaNeta * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                  <div class="ia-diag-metric-box">
+                    <span class="ia-diag-metric-label">Muestras evaluadas</span>
+                    <span class="ia-diag-metric-value">{calibracionTelemetria.muestrasEval}</span>
+                  </div>
+                </div>
+              {:else}
+                <p class="ia-diag-empty">
+                  Aún no hay evaluaciones suficientes para medir calibración de confianza en este ámbito.
+                </p>
+              {/if}
             </section>
 
             <section class="ia-diag-section ia-playbook-section">

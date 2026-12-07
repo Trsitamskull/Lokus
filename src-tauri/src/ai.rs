@@ -18,9 +18,10 @@ use crate::aprendizaje::{
 use crate::config::{cargar_settings, guardar_settings, AppSettings};
 use crate::estadistica_ia::{
     evaluar_confianza_y_suficiencia, juzgados_base,
-    resolver_alias_exacto_validado_con_base_para_defensor, resolver_hora_con_prior,
+    resolver_alias_exacto_validado_con_base_para_defensor,
+    resolver_alias_validado_con_base_para_defensor, resolver_hora_con_prior,
     seleccionar_candidatos_prompt_con_base_para_defensor, texto_contiene_indicio_juzgado,
-    CandidatosPrompt, MotorEstadisticoLocal,
+    texto_contiene_indicio_juzgado_especifico, CandidatosPrompt, MotorEstadisticoLocal,
 };
 use crate::excel::cargar_priors_actuales;
 use crate::models::{
@@ -188,7 +189,6 @@ fn expandir_abreviaciones_y_compacto(texto: &str, current_year: i32) -> String {
             r"(?i)\bSERA REPROGRAMADA\b",
             "La audiencia será reprogramada",
         ),
-        (r"(?i)\bSE FIJO\b", "Se fijó nueva fecha"),
         (r"(?i)\bSIN NOVEDAD\b", "Se realizó sin novedad"),
         (r"(?i)\bSE EFECTUO\b", "Se efectuó correctamente"),
         (r"(?i)\bEMP\b", "elementos materiales probatorios"),
@@ -199,6 +199,8 @@ fn expandir_abreviaciones_y_compacto(texto: &str, current_year: i32) -> String {
             out = re.replace_all(&out, rep).to_string();
         }
     }
+
+    out = normalizar_se_fijo_contextual(&out);
 
     // Formatos de hora con puntuación irregular ("HORA. 12:00", "HORA; 8:00", "HORA: 2.30")
     if let Ok(re_hora) = Regex::new(r"(?i)\bHORA\s*[.;:]\s*(\d{1,2})\s*[.:]\s*(\d{2})\b") {
@@ -218,6 +220,84 @@ fn expandir_abreviaciones_y_compacto(texto: &str, current_year: i32) -> String {
             .to_string();
     }
 
+    out
+}
+
+fn normalizar_se_fijo_contextual(texto: &str) -> String {
+    static RE_SE_FIJO: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re) = RE_SE_FIJO
+        .get_or_init(|| Regex::new(r"(?i)\b(no\s+)?se\s+fij[oó]\b").ok())
+        .as_ref()
+    else {
+        return texto.to_string();
+    };
+    let mut out = String::with_capacity(texto.len() + 16);
+    let mut last = 0usize;
+    for caps in re.captures_iter(texto) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        out.push_str(&texto[last..m.start()]);
+        if caps.get(1).is_some() {
+            out.push_str("no se fijó");
+            last = m.end();
+            continue;
+        }
+        let resto_raw = texto[m.end()..].trim_start();
+        let pref_norm = normalizar_texto_sin_tildes(
+            &resto_raw.chars().take(48).collect::<String>(),
+        );
+        let es_objeto_realizacion = [
+            "sentencia",
+            "fallo",
+            "lectura",
+            "audiencia",
+            "juicio",
+            "continuacion",
+            "su continuacion",
+            "fecha de lectura",
+            "fecha para lectura",
+            "fecha para continuar",
+            "fecha de audiencia",
+            "fecha de juicio",
+        ]
+        .iter()
+        .any(|p| pref_norm.starts_with(p));
+        let rep = if pref_norm.starts_with("nueva fecha") || es_objeto_realizacion {
+            "Se fijó"
+        } else if let Some(despues_para) = pref_norm.strip_prefix("para ") {
+            if [
+                "lectura",
+                "continuar",
+                "continuacion",
+                "sentencia",
+                "fallo",
+                "juicio",
+                "audiencia",
+            ]
+            .iter()
+            .any(|p| despues_para.starts_with(p))
+            {
+                "Se fijó"
+            } else {
+                "Se fijó nueva fecha"
+            }
+        } else if resto_raw.is_empty()
+            || resto_raw.starts_with(|c: char| {
+                matches!(c, '.' | ',' | ';' | ':' | ')') || c.is_ascii_digit()
+            })
+            || pref_norm.starts_with("el ")
+            || pref_norm.starts_with("dia ")
+            || pref_norm.starts_with("fecha")
+        {
+            "Se fijó nueva fecha"
+        } else {
+            "Se fijó"
+        };
+        out.push_str(rep);
+        last = m.end();
+    }
+    out.push_str(&texto[last..]);
     out
 }
 
@@ -560,7 +640,7 @@ fn mapear_tipo_audiencia_con_usuario(tipo_ia: &str, tipos_usuario: &[String]) ->
     ("Otra".to_string(), limpio.to_string())
 }
 
-fn normalizar_clave_juzgado_flexible(texto: &str) -> String {
+fn normalizar_clave_juzgado_flexible_con_cto(texto: &str, mantener_cto: bool) -> String {
     let base = normalizar_clave_catalogo(texto);
     if base.is_empty() {
         return base;
@@ -569,7 +649,7 @@ fn normalizar_clave_juzgado_flexible(texto: &str) -> String {
     let tiene_calificador_mpal = tokens_raw
         .iter()
         .any(|t| matches!(*t, "penal" | "promiscuo"));
-    let mut out: Vec<String> = Vec::with_capacity(tokens_raw.len());
+    let mut out: Vec<String> = Vec::with_capacity(tokens_raw.len() + 2);
     for &tok in &tokens_raw {
         if tok.chars().all(|c| c.is_ascii_digit()) {
             let sin_ceros = tok.trim_start_matches('0');
@@ -580,6 +660,11 @@ fn normalizar_clave_juzgado_flexible(texto: &str) -> String {
             });
         } else if tok == "mpal" && tiene_calificador_mpal {
             out.push("municipal".to_string());
+        } else if tok == "cto" && !mantener_cto {
+            if out.last().map(String::as_str) != Some("del") {
+                out.push("del".to_string());
+            }
+            out.push("circuito".to_string());
         } else if tok == "funciones" {
             out.push("funcion".to_string());
         } else {
@@ -589,7 +674,11 @@ fn normalizar_clave_juzgado_flexible(texto: &str) -> String {
     out.join(" ")
 }
 
-fn normalizar_juzgado_catalogo(juzgado_ia: &str, juzgados_usuario: &[String]) -> String {
+fn normalizar_juzgado_catalogo_con_cto(
+    juzgado_ia: &str,
+    juzgados_usuario: &[String],
+    mantener_cto: bool,
+) -> String {
     let limpio = limpiar_valor_opcional_vacio(juzgado_ia);
     if limpio.is_empty() {
         return String::new();
@@ -610,22 +699,26 @@ fn normalizar_juzgado_catalogo(juzgado_ia: &str, juzgados_usuario: &[String]) ->
     {
         return oficial.clone();
     }
-    let norm_flex = normalizar_clave_juzgado_flexible(&limpio);
+    let norm_flex = normalizar_clave_juzgado_flexible_con_cto(&limpio, mantener_cto);
     if !norm_flex.is_empty() {
         if let Some(usr) = juzgados_usuario
             .iter()
-            .find(|j| normalizar_clave_juzgado_flexible(j) == norm_flex)
+            .find(|j| normalizar_clave_juzgado_flexible_con_cto(j, mantener_cto) == norm_flex)
         {
             return usr.clone();
         }
         if let Some(oficial) = juzgados_base()
             .iter()
-            .find(|j| normalizar_clave_juzgado_flexible(j) == norm_flex)
+            .find(|j| normalizar_clave_juzgado_flexible_con_cto(j, mantener_cto) == norm_flex)
         {
             return oficial.clone();
         }
     }
     limpio
+}
+
+fn normalizar_juzgado_catalogo(juzgado_ia: &str, juzgados_usuario: &[String]) -> String {
+    normalizar_juzgado_catalogo_con_cto(juzgado_ia, juzgados_usuario, true)
 }
 
 fn extraer_fechas_reprogramacion(texto: &str) -> String {
@@ -2829,6 +2922,65 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
     )
 }
 
+fn texto_contiene_indicio_tipo(
+    texto: &str,
+    memoria_base: &MemoriaAprendizaje,
+    memoria_local: &MemoriaAprendizaje,
+    tipos_usuario: &[String],
+    defensor: Option<&str>,
+) -> bool {
+    if resolver_alias_validado_con_base_para_defensor(
+        memoria_base,
+        memoria_local,
+        "tipo",
+        texto,
+        0.55,
+        defensor,
+    )
+    .is_some()
+    {
+        return true;
+    }
+    let norm = normalizar_texto_sin_tildes(texto);
+    if tipos_usuario
+        .iter()
+        .any(|t| !t.trim().is_empty() && norm.contains(&normalizar_clave_catalogo(t)))
+    {
+        return true;
+    }
+    [
+        "audiencia",
+        "juicio oral",
+        "preparatoria",
+        "acusacion",
+        "preclusion",
+        "imputacion",
+        "concentrada",
+        "preliminar",
+        "control de garantias",
+        "control de legalidad",
+        "medida de aseguramiento",
+        "medidas de aseguramiento",
+        "alegatos",
+        "conciliacion",
+        "individualizacion de pena",
+        "reparacion integral",
+        "nulidad",
+        "prorroga",
+        "revision de medida",
+        "verificacion de cumplimiento",
+        "principio de oportunidad",
+        "libertad",
+        "sentido de fallo",
+        "lectura de fallo",
+        "sustitucion",
+        "revocatoria",
+        "legalizacion",
+    ]
+    .iter()
+    .any(|p| norm.contains(p))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
     texto: &str,
@@ -2886,11 +3038,56 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
         heuristica_activa_para_defensor(memoria_base, memoria_local, defensor, clave)
     };
 
-    let mut radicado = limpiar_ruido_sin_radicado(&get_str("radicado"));
+    let raw_radicado = limpiar_ruido_sin_radicado(&get_str("radicado"));
+    let raw_tipo = limpiar_valor_opcional_vacio(&get_str("tipo_audiencia"));
+    let raw_fecha = normalizar_fecha_ia(&limpiar_valor_opcional_vacio(&get_str("fecha")));
+    let raw_hora = limpiar_valor_opcional_vacio(&get_str("hora"));
+    let raw_minuto = limpiar_valor_opcional_vacio(&get_str("minuto"));
+    let (hora_norm, minuto_norm) = normalizar_hora_minuto_ia(&raw_hora, &raw_minuto);
+    let raw_juzgado = limpiar_valor_opcional_vacio(&get_str("juzgado"));
+    let mut se_realizo_raw = get_str("se_realizo").to_uppercase();
+    if se_realizo_raw == "SÍ" {
+        se_realizo_raw = "SI".to_string();
+    }
+    let raw_motivo = if !get_str("motivo").is_empty() {
+        get_str("motivo")
+    } else {
+        get_str("motivos")
+    };
+    let raw_obs_limpia = limpiar_observacion_vacia(get_str("observaciones"));
+
+    // Snapshot crudo canónico del LLM ANTES de cualquier heurística o prior post-LLM
+    let (tipo_aud_raw, tipo_otra_raw) =
+        mapear_tipo_audiencia_con_usuario(&raw_tipo, tipos_usuario);
+    let raw_llm_snap = AudienciaInput {
+        radicado: raw_radicado.clone(),
+        tipo: if !tipo_otra_raw.is_empty() {
+            tipo_otra_raw
+        } else {
+            tipo_aud_raw
+        },
+        fecha: raw_fecha.clone(),
+        hora: if !hora_norm.is_empty() && !minuto_norm.is_empty() {
+            format!("{}:{}", hora_norm, minuto_norm)
+        } else {
+            String::new()
+        },
+        juzgado: normalizar_juzgado_catalogo(&raw_juzgado, juzgados_usuario),
+        realizada: se_realizo_raw.clone(),
+        motivo: mapear_motivo_a_indice(&raw_motivo)
+            .map(|i| MOTIVOS_LABELS[i].to_string())
+            .unwrap_or_default(),
+        observaciones: raw_obs_limpia.clone(),
+    };
+
+    let mut radicado = raw_radicado;
+    let nums_en_texto = extraer_numeros_radicado(texto);
     let mut proc_vinculado = None;
+    let mut proc_vinculado_desde_texto = false;
     for num in extraer_numeros_radicado(if radicado.is_empty() { texto } else { &radicado }) {
         if let Some(p) = priors.procesos_por_numero.get(&num) {
             proc_vinculado = Some(p.clone());
+            proc_vinculado_desde_texto = nums_en_texto.contains(&num);
             break;
         }
     }
@@ -2911,7 +3108,6 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
         }
     }
 
-    let raw_tipo = limpiar_valor_opcional_vacio(&get_str("tipo_audiencia"));
     let tipo_resuelto = resolver_alias_exacto_validado_con_base_para_defensor(
         memoria_base,
         memoria_local,
@@ -2930,12 +3126,31 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
                 defensor,
             )
             .or_else(|| {
-                proc_vinculado
-                    .as_ref()
-                    .map(|p| p.tipo_habitual.clone())
-                    .filter(|s| !s.is_empty())
+                if proc_vinculado_desde_texto {
+                    proc_vinculado
+                        .as_ref()
+                        .filter(|p| p.frecuencia >= 2)
+                        .map(|p| p.tipo_habitual.clone())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
             })
-            .or_else(|| motor_pred.tipo_sugerido.clone())
+            .or_else(|| {
+                if proc_vinculado_desde_texto
+                    || texto_contiene_indicio_tipo(
+                        texto,
+                        memoria_base,
+                        memoria_local,
+                        tipos_usuario,
+                        defensor,
+                    )
+                {
+                    motor_pred.tipo_sugerido.clone()
+                } else {
+                    None
+                }
+            })
             .unwrap_or_default()
         } else {
             raw_tipo.clone()
@@ -2944,14 +3159,11 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
     let (tipo_audiencia, tipo_otra) =
         mapear_tipo_audiencia_con_usuario(&tipo_resuelto, tipos_usuario);
 
-    let fecha = normalizar_fecha_ia(&limpiar_valor_opcional_vacio(&get_str("fecha")));
-    let raw_hora = limpiar_valor_opcional_vacio(&get_str("hora"));
-    let raw_minuto = limpiar_valor_opcional_vacio(&get_str("minuto"));
-    let (hora_norm, minuto_norm) = normalizar_hora_minuto_ia(&raw_hora, &raw_minuto);
+    let fecha = raw_fecha;
     let (hora, minuto, _) = resolver_hora_con_prior(&hora_norm, &minuto_norm, texto, priors);
 
-    let raw_juzgado = limpiar_valor_opcional_vacio(&get_str("juzgado"));
     let hay_indicio_juzgado = texto_contiene_indicio_juzgado(texto);
+    let hay_indicio_juzgado_especifico = texto_contiene_indicio_juzgado_especifico(texto);
     let gate_juzgado_on = heur_activa("gate_juzgado_sin_indicio");
     let juzgado_bruto = if raw_juzgado.is_empty() {
         let por_abrev_exacta = resolver_abreviacion_exacta_unica_en_texto(
@@ -2980,15 +3192,24 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
         });
         por_sigla
             .or_else(|| {
-                if hay_indicio_juzgado || !gate_juzgado_on {
+                if !hay_indicio_juzgado {
+                    return None;
+                }
+                let por_proc = if proc_vinculado_desde_texto {
                     proc_vinculado
                         .as_ref()
                         .map(|p| p.juzgado_habitual.clone())
                         .filter(|s| !s.is_empty())
-                        .or_else(|| motor_pred.juzgado_sugerido.clone())
                 } else {
                     None
-                }
+                };
+                por_proc.or_else(|| {
+                    if hay_indicio_juzgado_especifico {
+                        motor_pred.juzgado_sugerido.clone()
+                    } else {
+                        None
+                    }
+                })
             })
             .unwrap_or_default()
     } else if !hay_indicio_juzgado && gate_juzgado_on {
@@ -3017,48 +3238,17 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
         })
         .unwrap_or(raw_juzgado.clone())
     };
+    let mantener_cto_on = heur_activa("mantener_cto");
     if !juzgado_bruto.is_empty()
         && normalizar_texto_sin_tildes(&juzgado_bruto).split_whitespace().any(|w| w == "cto")
-        && heur_activa("mantener_cto")
+        && mantener_cto_on
     {
         heuristicas_aplicadas.push("mantener_cto".to_string());
     }
-    let juzgado = normalizar_juzgado_catalogo(&juzgado_bruto, juzgados_usuario);
+    let juzgado =
+        normalizar_juzgado_catalogo_con_cto(&juzgado_bruto, juzgados_usuario, mantener_cto_on);
 
-    let mut se_realizo_raw = get_str("se_realizo").to_uppercase();
-    if se_realizo_raw == "SÍ" {
-        se_realizo_raw = "SI".to_string();
-    }
     let mut se_realizo = se_realizo_raw.clone();
-
-    let raw_motivo = if !get_str("motivo").is_empty() {
-        get_str("motivo")
-    } else {
-        get_str("motivos")
-    };
-    let raw_obs_limpia = limpiar_observacion_vacia(get_str("observaciones"));
-
-    // Snapshot crudo del LLM (antes de heurísticas deterministas SI/NO, motivo y observaciones)
-    let raw_llm_snap = AudienciaInput {
-        radicado: radicado.clone(),
-        tipo: if !tipo_otra.is_empty() {
-            tipo_otra.clone()
-        } else {
-            tipo_audiencia.clone()
-        },
-        fecha: fecha.clone(),
-        hora: if !hora.is_empty() && !minuto.is_empty() {
-            format!("{}:{}", hora, minuto)
-        } else {
-            String::new()
-        },
-        juzgado: normalizar_juzgado_catalogo(&raw_juzgado, juzgados_usuario),
-        realizada: se_realizo_raw.clone(),
-        motivo: mapear_motivo_a_indice(&raw_motivo)
-            .map(|i| MOTIVOS_LABELS[i].to_string())
-            .unwrap_or_default(),
-        observaciones: raw_obs_limpia.clone(),
-    };
 
     let texto_norm = quitar_tildes(&texto.to_lowercase());
     let dice_si_realizada = [
@@ -3127,14 +3317,20 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
     let mut motivo_final = String::new();
 
     if se_realizo == "NO" {
+        let mut uso_override_motivo = false;
         if let Some(idx) = mapear_motivo_a_indice(&raw_motivo) {
             motivo_final = MOTIVOS_LABELS[idx].to_string();
         } else if let Some(idx) = mapear_motivo_a_indice(&motivo_inferido) {
             motivo_final = MOTIVOS_LABELS[idx].to_string();
-        } else if motor_pred.motivo_confianza >= 0.60 {
+        } else if !motor_pred.drift_motivo
+            && motor_pred.motivo_confianza >= 0.60
+            && heur_activa("override_local_motivo")
+        {
             if let Some(ref pred_m) = motor_pred.motivo {
                 if let Some(idx) = mapear_motivo_a_indice(pred_m) {
                     motivo_final = MOTIVOS_LABELS[idx].to_string();
+                    heuristicas_aplicadas.push("override_local_motivo".to_string());
+                    uso_override_motivo = true;
                 }
             }
         }
@@ -3157,9 +3353,11 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
                     );
                     if !(es_reaccion && hay_causa_principal_expl) {
                         if motivo_final != candidato {
-                            heuristicas_aplicadas.push("override_local_motivo".to_string());
+                            if !uso_override_motivo {
+                                heuristicas_aplicadas.push("override_local_motivo".to_string());
+                            }
+                            motivo_final = candidato.to_string();
                         }
-                        motivo_final = candidato.to_string();
                     }
                 }
             }
@@ -5696,5 +5894,262 @@ mod tests {
             "El crítico debe detectar fecha futura prohibida en observaciones: {:?}",
             dudas
         );
+    }
+
+    #[test]
+    fn test_m1_raw_llm_snap_temprano_gates_backfill_cto_se_fijo_y_motivo_bandit() {
+        use crate::aprendizaje::BrazoHeuristica;
+        use crate::models::ProcesoHabitual;
+
+        let mut mem = MemoriaAprendizaje::default();
+        let def = Some("Dra. Ana Prueba");
+        let def_k = normalizar_clave_defensor("Dra. Ana Prueba");
+        let mut priors = IndicePriorsExcel::default();
+        priors.procesos_por_numero.insert(
+            "200016001075202600055".into(),
+            ProcesoHabitual {
+                radicado_completo: "JUAN PEREZ - 200016001075202600055".into(),
+                juzgado_habitual: "Juzgado 3 Penal del Circuito".into(),
+                tipo_habitual: "Audiencia preparatoria".into(),
+                defensor_habitual: "Dra. Ana Prueba".into(),
+                frecuencia: 1, // < 2: no debe rellenar tipo_habitual
+                procesado_habitual: "JUAN PEREZ".into(),
+                ultima_fecha: "05/11/2026".into(),
+                ultima_tipo: "Audiencia preparatoria".into(),
+                ultima_realizada: "SI".into(),
+                ultimo_motivo: String::new(),
+            },
+        );
+        priors.horas_freq.insert(9, 5);
+
+        // 1) raw_llm_snap temprano conserva vacíos/crudos del LLM antes de post-procesamiento
+        let motor_con_sug = PrediccionLocalResumen {
+            tipo_sugerido: Some("Audiencia concentrada".into()),
+            juzgado_sugerido: Some("Juzgado 3 Penal del Circuito".into()),
+            motivo: Some("Fiscalía".into()),
+            motivo_confianza: 0.72,
+            ..Default::default()
+        };
+        let raw_vacio = json!({
+            "radicado": "",
+            "tipo_audiencia": "",
+            "fecha": "12/11/2026",
+            "hora": "",
+            "minuto": "",
+            "juzgado": "",
+            "se_realizo": "SI",
+            "motivo": "",
+            "observaciones": ""
+        });
+        let out_snap = arbitrar_salida_hibrida_con_base_catalogos_y_pred(
+            "Diligencia con JUAN PEREZ a las 9 am sin novedad",
+            &raw_vacio,
+            &MemoriaAprendizaje::default(),
+            &mem,
+            &priors,
+            Vec::new(),
+            Vec::new(),
+            motor_con_sug.clone(),
+            &[],
+            &[],
+            def,
+        );
+        let snap = out_snap.raw_llm.as_ref().expect("raw_llm debe existir");
+        assert_eq!(snap.radicado, "", "raw_llm.radicado no debe incluir backfill");
+        assert_eq!(snap.tipo, "", "raw_llm.tipo no debe incluir backfill");
+        assert_eq!(snap.hora, "", "raw_llm.hora no debe incluir prior horario");
+        assert_eq!(
+            out_snap.tipo_audiencia, "",
+            "Texto genérico sin indicio de tipo ni radicado >= 2 no debe alucinar tipo_sugerido"
+        );
+        assert_eq!(
+            out_snap.juzgado, "",
+            "Sin indicio de juzgado no debe rellenar juzgado_sugerido"
+        );
+
+        // 2) Mención genérica aislada de "juzgado" sin número/calificador/municipio tampoco rellena juzgado_sugerido,
+        //    ni siquiera con gate_juzgado_sin_indicio pausado
+        mem.politica_heuristicas
+            .entry(def_k.clone())
+            .or_default()
+            .insert(
+                "gate_juzgado_sin_indicio".into(),
+                BrazoHeuristica {
+                    alpha: 1.0,
+                    beta: 4.0,
+                    pausada_manual: Some(true),
+                    ultima_actualizacion: "2026-12-01T10:00:00Z".into(),
+                },
+            );
+        let out_juz_generico = arbitrar_salida_hibrida_con_base_catalogos_y_pred(
+            "Me conecté al juzgado a las 9 am y no se realizó",
+            &raw_vacio,
+            &MemoriaAprendizaje::default(),
+            &mem,
+            &priors,
+            Vec::new(),
+            Vec::new(),
+            motor_con_sug.clone(),
+            &[],
+            &[],
+            def,
+        );
+        assert_eq!(
+            out_juz_generico.juzgado, "",
+            "Mención genérica 'juzgado' sin calificadores/números no debe disparar juzgado_sugerido"
+        );
+
+        // Con frecuencia >= 2 y radicado explícito en el texto sí respalda tipo_habitual
+        priors
+            .procesos_por_numero
+            .get_mut("200016001075202600055")
+            .unwrap()
+            .frecuencia = 3;
+        let out_proc = arbitrar_salida_hibrida_con_base_catalogos_y_pred(
+            "Audiencia proceso 200016001075202600055 en Juzgado 3 Penal del Circuito",
+            &raw_vacio,
+            &MemoriaAprendizaje::default(),
+            &mem,
+            &priors,
+            Vec::new(),
+            Vec::new(),
+            motor_con_sug.clone(),
+            &[],
+            &[],
+            def,
+        );
+        assert_eq!(out_proc.tipo_audiencia, "Audiencia preparatoria");
+        assert_eq!(out_proc.juzgado, "Juzgado 3 Penal del Circuito");
+
+        // 3) mantener_cto causal: activo conserva "Cto", pausado expande "cto" -> "del circuito" contra catálogo
+        let raw_cto = json!({
+            "radicado": "JUAN PEREZ - 200016001075202600055",
+            "tipo_audiencia": "Audiencia preparatoria",
+            "fecha": "12/11/2026",
+            "hora": "09",
+            "minuto": "00",
+            "juzgado": "Juzgado 1 Penal Cto Especializado de Valledupar",
+            "se_realizo": "SI",
+            "motivo": "",
+            "observaciones": ""
+        });
+        let out_cto_on = arbitrar_salida_hibrida_con_base_catalogos_y_pred(
+            "Audiencia en Juzgado 1 Penal Cto Especializado de Valledupar",
+            &raw_cto,
+            &MemoriaAprendizaje::default(),
+            &mem,
+            &priors,
+            Vec::new(),
+            Vec::new(),
+            PrediccionLocalResumen::default(),
+            &[],
+            &[],
+            def,
+        );
+        assert_eq!(out_cto_on.juzgado, "Juzgado 1 Penal Cto Especializado de Valledupar");
+        assert!(out_cto_on.heuristicas_aplicadas.contains(&"mantener_cto".to_string()));
+
+        mem.politica_heuristicas
+            .entry(def_k.clone())
+            .or_default()
+            .insert(
+                "mantener_cto".into(),
+                BrazoHeuristica {
+                    alpha: 1.0,
+                    beta: 4.0,
+                    pausada_manual: Some(true),
+                    ultima_actualizacion: "2026-12-01T10:00:00Z".into(),
+                },
+            );
+        let out_cto_off = arbitrar_salida_hibrida_con_base_catalogos_y_pred(
+            "Audiencia en Juzgado 1 Penal Cto Especializado de Valledupar",
+            &raw_cto,
+            &MemoriaAprendizaje::default(),
+            &mem,
+            &priors,
+            Vec::new(),
+            Vec::new(),
+            PrediccionLocalResumen::default(),
+            &[],
+            &[],
+            def,
+        );
+        assert_eq!(
+            out_cto_off.juzgado,
+            "Juzgado 1 Penal del Circuito Especializado de Valledupar"
+        );
+        assert!(!out_cto_off.heuristicas_aplicadas.contains(&"mantener_cto".to_string()));
+
+        // 4) "SE FIJO" contextual no corrompe sentencia/fallo/lectura/audiencia
+        let exp_sent = expandir_abreviaciones_y_compacto(
+            "Se realizo juicio oral y se fijo sentencia para el viernes",
+            2026,
+        );
+        assert!(!exp_sent.to_lowercase().contains("nueva fecha"), "{}", exp_sent);
+        assert!(exp_sent.contains("sentencia"), "{}", exp_sent);
+        let exp_lect = expandir_abreviaciones_y_compacto("se fijo lectura de fallo", 2026);
+        assert!(!exp_lect.to_lowercase().contains("nueva fecha"), "{}", exp_lect);
+        let exp_aplaza = expandir_abreviaciones_y_compacto("SE FIJO PARA EL 20 DE NOVIEMBRE", 2026);
+        assert!(exp_aplaza.contains("Se fijó nueva fecha"), "{}", exp_aplaza);
+
+        // 5) Fallback de motivo sometido a drift_motivo y bandit override_local_motivo
+        let raw_no = json!({
+            "radicado": "JUAN PEREZ - 200016001075202600055",
+            "tipo_audiencia": "Audiencia preparatoria",
+            "fecha": "12/11/2026",
+            "hora": "09",
+            "minuto": "00",
+            "juzgado": "Juzgado 1 Penal Municipal",
+            "se_realizo": "NO",
+            "motivo": "",
+            "observaciones": ""
+        });
+        let out_mot_on = arbitrar_salida_hibrida_con_base_catalogos_y_pred(
+            "No se realizó en Juzgado 1 Penal Municipal",
+            &raw_no,
+            &MemoriaAprendizaje::default(),
+            &mem,
+            &priors,
+            Vec::new(),
+            Vec::new(),
+            motor_con_sug.clone(),
+            &[],
+            &[],
+            def,
+        );
+        assert_eq!(out_mot_on.motivo, "Fiscalía");
+        assert!(out_mot_on
+            .heuristicas_aplicadas
+            .contains(&"override_local_motivo".to_string()));
+
+        mem.politica_heuristicas
+            .entry(def_k)
+            .or_default()
+            .insert(
+                "override_local_motivo".into(),
+                BrazoHeuristica {
+                    alpha: 1.0,
+                    beta: 4.0,
+                    pausada_manual: Some(true),
+                    ultima_actualizacion: "2026-12-01T10:00:00Z".into(),
+                },
+            );
+        let out_mot_off = arbitrar_salida_hibrida_con_base_catalogos_y_pred(
+            "No se realizó en Juzgado 1 Penal Municipal",
+            &raw_no,
+            &MemoriaAprendizaje::default(),
+            &mem,
+            &priors,
+            Vec::new(),
+            Vec::new(),
+            motor_con_sug,
+            &[],
+            &[],
+            def,
+        );
+        assert_eq!(out_mot_off.motivo, "");
+        assert!(!out_mot_off
+            .heuristicas_aplicadas
+            .contains(&"override_local_motivo".to_string()));
     }
 }

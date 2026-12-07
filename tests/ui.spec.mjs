@@ -3,20 +3,29 @@ import { test, expect } from "@playwright/test";
 function mockTauriInit(opts = {}) {
   const configured = Boolean(opts?.configured);
   const sinDefensorInicial = Boolean(opts?.sinDefensor);
-  const carpetasIniciales = [
-    "2026",
-    "2026/Enero",
-    ...(Array.isArray(opts?.extraCarpetas) ? opts.extraCarpetas : []),
-  ];
+  const sinArchivosInicial = Boolean(opts?.sinArchivos);
+  const carpetasIniciales = sinArchivosInicial
+    ? []
+    : [
+        "2026",
+        "2026/Enero",
+        ...(Array.isArray(opts?.extraCarpetas) ? opts.extraCarpetas : []),
+      ];
   let carpetas = [...carpetasIniciales];
   let ordenCarpetas = [...carpetasIniciales];
   const extraArchivos = Array.isArray(opts?.extraArchivos) ? opts.extraArchivos : [];
-  let archivos = ["2026/Enero/audiencias_enero.xlsx", ...extraArchivos];
-  const defensoresPorArchivo = {
-    "2026/Enero/audiencias_enero.xlsx": sinDefensorInicial ? "" : "Dra. Laura Gómez",
-  };
-  for (const extra of extraArchivos) {
-    defensoresPorArchivo[extra] = opts?.defensoresPorArchivo?.[extra] ?? "Dra. Laura Gómez";
+  let archivos = sinArchivosInicial
+    ? []
+    : ["2026/Enero/audiencias_enero.xlsx", ...extraArchivos];
+  const defensoresPorArchivo = sinArchivosInicial
+    ? {}
+    : {
+        "2026/Enero/audiencias_enero.xlsx": sinDefensorInicial ? "" : "Dra. Laura Gómez",
+      };
+  if (!sinArchivosInicial) {
+    for (const extra of extraArchivos) {
+      defensoresPorArchivo[extra] = opts?.defensoresPorArchivo?.[extra] ?? "Dra. Laura Gómez";
+    }
   }
   const colores = { "2026": "azul", "2026/Enero": "verde" };
   let defensores = [
@@ -2993,7 +3002,7 @@ test.describe("Lokus UI smoke checks", () => {
     await page.goto("/");
 
     await page.getByRole("tab", { name: /Procesos Masivos/i }).click();
-    await expect(page.getByRole("heading", { level: 2, name: "Procesos Masivos" })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1, name: "Procesos Masivos" })).toBeVisible();
     await expect(page.locator(".masivo-cap-pill")).toContainText("1/100");
     await expect(page.locator(".masivo-cap-pill")).toContainText("99 libres");
 
@@ -3220,7 +3229,7 @@ test.describe("Lokus UI smoke checks", () => {
 
     expect(await page.evaluate(() => window.__lokusHandleAndroidBack())).toBe("handled");
     await expect(editDialog).toBeHidden();
-    await expect(page.getByRole("heading", { level: 2, name: "Procesos Masivos" })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1, name: "Procesos Masivos" })).toBeVisible();
 
     // Segundo Atrás vuelve a Nueva Audiencia
     expect(await page.evaluate(() => window.__lokusHandleAndroidBack())).toBe("handled");
@@ -3373,6 +3382,270 @@ test.describe("Lokus UI smoke checks", () => {
     expect(calls.masivoRechazar).toHaveLength(0);
     expect(calls.masivoEnviar).toHaveLength(1);
     expect(calls.masivoEnviar[0].casoId).toBe("c-falta");
+
+    expect(errors).toEqual([]);
+  });
+
+  test("M5: onboarding de primer uso cuando no existen planillas (archivosDisponibles = [])", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    await page.addInitScript(mockTauriInit, { configured: false, sinArchivos: true });
+    await page.goto("/");
+
+    const banner = page.locator(".onboarding-banner");
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText("Comienza creando tu primera planilla");
+
+    const btnCrear = banner.getByRole("button", { name: "Crear primera planilla" });
+    const btnImportar = banner.getByRole("button", { name: "Importar respaldo (.lokus) / Drive" });
+    await expect(btnCrear).toBeVisible();
+    await expect(btnImportar).toBeVisible();
+
+    await btnCrear.click();
+    const dialog = page.locator("dialog[open]");
+    await expect(dialog).toBeVisible();
+    await expect(
+      dialog.getByRole("heading", { level: 2, name: /Nuevo archivo de audiencias/i })
+    ).toBeVisible();
+    await dialog.getByRole("button", { name: "Cancelar" }).click();
+    await expect(dialog).toBeHidden();
+
+    await btnImportar.click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("tab", { name: /Importar/i })).toHaveAttribute("aria-selected", "true");
+    await expect(dialog.getByRole("tab", { name: /Nube \(Drive\)/i })).toBeVisible();
+    await dialog.locator(".modal-footer").getByRole("button", { name: "Cerrar" }).click();
+    await expect(dialog).toBeHidden();
+
+    expect(errors).toEqual([]);
+  });
+
+  test("M5: accesibilidad con <h1> único por vista en las 4 pestañas y restauración de foco al cerrar modal", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    await page.addInitScript(mockTauriInit, { configured: true });
+    await page.goto("/");
+
+    const vistas = [
+      { tab: /Nueva Audiencia/i, esperado: /Nueva Audiencia Judicial/i },
+      { tab: /Registros/i, esperado: /Registros de la Planilla/i },
+      { tab: /Procesos Masivos/i, esperado: /Procesos Masivos/i },
+      { tab: /Estadísticas/i, esperado: /Estadísticas Mensuales/i },
+    ];
+
+    for (const v of vistas) {
+      await page.getByRole("tab", { name: v.tab }).click();
+      const h1 = page.locator("h1");
+      await expect(h1).toHaveCount(1);
+      await expect(h1).toBeVisible();
+      await expect(h1).toHaveText(v.esperado);
+    }
+
+    // Restauración de foco al cerrar un modal abierto desde su botón disparador
+    const triggerIa = page.locator(".ai-config-trigger");
+    await triggerIa.focus();
+    await triggerIa.click();
+    const dialog = page.locator("dialog[open]");
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: "Cerrar", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(triggerIa).toBeFocused();
+
+    expect(errors).toEqual([]);
+  });
+
+  test("M5: Ctrl+K cambia a Registros y enfoca #registros-busqueda-input desde cualquier vista", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    await page.addInitScript(mockTauriInit, { configured: true });
+    await page.goto("/");
+
+    await expect(page.getByRole("tab", { name: /Nueva Audiencia/i })).toHaveAttribute(
+      "aria-selected",
+      "true"
+    );
+    await page.keyboard.press("Control+k");
+
+    await expect(page.getByRole("tab", { name: /Registros/i })).toHaveAttribute(
+      "aria-selected",
+      "true"
+    );
+    const searchInput = page.locator("#registros-busqueda-input");
+    await expect(searchInput).toBeVisible();
+    await expect(searchInput).toBeFocused();
+
+    // Repetir desde Estadísticas
+    await page.getByRole("tab", { name: /Estadísticas/i }).click();
+    await expect(page.getByRole("heading", { level: 1, name: /Estadísticas Mensuales/i })).toBeVisible();
+    await page.keyboard.press("Control+k");
+    await expect(searchInput).toBeVisible();
+    await expect(searchInput).toBeFocused();
+
+    expect(errors).toEqual([]);
+  });
+
+  test("M5: edición con cambios sin guardar pide confirmación al cancelar o cambiar de planilla y preserva cambios si se cancela", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    await page.addInitScript(mockTauriInit, {
+      configured: true,
+      extraArchivos: ["2026/Enero/audiencias_febrero.xlsx"],
+    });
+    await page.goto("/");
+
+    // Entrar en modo edición sobre el registro #1
+    await page.getByRole("tab", { name: /Registros/i }).click();
+    await page.getByRole("button", { name: "Editar este registro" }).first().click();
+    await expect(page.locator(".dossier-banner-edit")).toContainText("Editando registro #1");
+
+    const obsInput = page.locator("#observaciones");
+    await obsInput.fill("Modificación temporal sin guardar");
+
+    // 1. Intentar cancelar edición -> debe abrir diálogo de confirmación y preservar edición si se pulsa Cancelar
+    await page.getByRole("button", { name: "Cancelar edición" }).click();
+    const confirmDialog = page.locator("dialog[open]");
+    await expect(confirmDialog).toBeVisible();
+    await expect(confirmDialog.getByRole("heading", { level: 2, name: "Descartar cambios sin guardar" })).toBeVisible();
+    await confirmDialog.getByRole("button", { name: "Cancelar" }).click();
+    await expect(confirmDialog).toBeHidden();
+    await expect(page.locator(".dossier-banner-edit")).toBeVisible();
+    await expect(obsInput).toHaveValue("Modificación temporal sin guardar");
+
+    // 2. Intentar cambiar a otra planilla en el panel lateral -> debe pedir confirmación y preservar si se cancela
+    await page.getByRole("button", { name: "audiencias_febrero", exact: true }).click();
+    await expect(confirmDialog).toBeVisible();
+    await expect(
+      confirmDialog.getByRole("heading", { level: 2, name: "Cambiar de planilla con cambios sin guardar" })
+    ).toBeVisible();
+    await confirmDialog.getByRole("button", { name: "Cancelar" }).click();
+    await expect(confirmDialog).toBeHidden();
+    await expect(page.locator(".dossier-banner-edit")).toBeVisible();
+    await expect(obsInput).toHaveValue("Modificación temporal sin guardar");
+
+    // 3. Confirmar cambio de planilla -> descarta modoEdicion y carga la nueva planilla
+    await page.getByRole("button", { name: "audiencias_febrero", exact: true }).click();
+    await expect(confirmDialog).toBeVisible();
+    await confirmDialog.getByRole("button", { name: "Descartar y cambiar" }).click();
+    await expect(confirmDialog).toBeHidden();
+    await expect(page.locator(".dossier-banner-edit")).toHaveCount(0);
+    await expect(page.locator(".active-doc-name")).toContainText("audiencias_febrero");
+    await expect(obsInput).toHaveValue("");
+
+    expect(errors).toEqual([]);
+  });
+
+  test("M5: móvil 360x780 mantiene cero desbordamiento horizontal y maneja visualViewport (--ime-inset) y focusin scroll", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    await page.setViewportSize({ width: 360, height: 780 });
+    await page.addInitScript(() => {
+      const listeners = { resize: [], scroll: [] };
+      const vvMock = {
+        height: 780,
+        width: 360,
+        offsetTop: 0,
+        offsetLeft: 0,
+        scale: 1,
+        addEventListener(type, fn) {
+          if (listeners[type]) listeners[type].push(fn);
+        },
+        removeEventListener(type, fn) {
+          if (listeners[type]) {
+            listeners[type] = listeners[type].filter((f) => f !== fn);
+          }
+        },
+        __emit(type) {
+          for (const fn of listeners[type] || []) fn();
+        },
+      };
+      Object.defineProperty(window, "visualViewport", {
+        configurable: true,
+        value: vvMock,
+      });
+      window.__LOKUS_VV_MOCK__ = vvMock;
+      window.__LOKUS_SCROLL_INTO_VIEW_CALLS__ = [];
+      const origScrollIntoView = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = function (arg) {
+        window.__LOKUS_SCROLL_INTO_VIEW_CALLS__.push({
+          id: this.id || "",
+          tag: this.tagName,
+          block: arg && typeof arg === "object" ? arg.block : "",
+        });
+        return origScrollIntoView.apply(this, arguments);
+      };
+    });
+    await page.addInitScript(mockTauriInit, { configured: true });
+    await page.goto("/");
+
+    // Verificar 0 desbordamiento horizontal en las 4 vistas a 360x780
+    for (const tabName of [/Nueva Audiencia/i, /Registros/i, /Procesos Masivos/i, /Estadísticas/i]) {
+      await page.getByRole("tab", { name: tabName }).click();
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth
+      );
+      expect(overflow).toBe(false);
+    }
+
+    await page.getByRole("tab", { name: /Nueva Audiencia/i }).click();
+
+    // Simular apertura de teclado virtual IME vía visualViewport resize -> --ime-inset = 280px
+    const insetOpen = await page.evaluate(() => {
+      window.__LOKUS_VV_MOCK__.height = window.innerHeight - 280;
+      window.__LOKUS_VV_MOCK__.__emit("resize");
+      return document.documentElement.style.getPropertyValue("--ime-inset");
+    });
+    expect(insetOpen).toBe("280px");
+
+    // Verificar que focusin en input/textarea programa scrollIntoView({ block: "center" })
+    await page.locator("#observaciones").focus();
+    await expect
+      .poll(async () => {
+        const calls = await page.evaluate(() => window.__LOKUS_SCROLL_INTO_VIEW_CALLS__);
+        return calls.some((c) => c.id === "observaciones" && c.block === "center");
+      })
+      .toBe(true);
+
+    // Simular cierre de teclado virtual -> --ime-inset vuelve a 0px y sin overflow
+    const insetClosed = await page.evaluate(() => {
+      window.__LOKUS_VV_MOCK__.height = window.innerHeight;
+      window.__LOKUS_VV_MOCK__.__emit("resize");
+      return {
+        inset: document.documentElement.style.getPropertyValue("--ime-inset"),
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    expect(insetClosed.inset).toBe("0px");
+    expect(insetClosed.overflow).toBe(false);
 
     expect(errors).toEqual([]);
   });

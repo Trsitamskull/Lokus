@@ -14,7 +14,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "🏛️ Gestor de Audiencias Judiciales",
+        "title": "Lokus — Gestor de Audiencias Judiciales",
         "width": 1400,
         "height": 900,
         "minWidth": 420,
@@ -25,17 +25,37 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data: blob: https://lh3.googleusercontent.com https://*.googleusercontent.com; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+      "devCsp": null
     }
   },
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "Productivity",
+    "copyright": "Copyright © 2026 Jose David Bustamante Sánchez",
+    "shortDescription": "Gestor de Audiencias Judiciales para Defensoría Pública",
+    "longDescription": "Lokus es una aplicación de escritorio y móvil diseñada para la gestión de audiencias judiciales de la Defensoría Pública, con registro estructurado en plantillas Excel oficiales, extracción asistida por IA local y en la nube, procesamiento masivo por lotes y sincronización con Google Drive.",
+    "linux": {
+      "deb": {
+        "section": "utils"
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    },
     "windows": {
       "webviewInstallMode": {
         "type": "embedBootstrapper",
         "silent": true
+      },
+      "nsis": {
+        "languages": ["Spanish", "English"],
+        "displayLanguageSelector": true
       }
+    },
+    "android": {
+      "minSdkVersion": 24
     },
     "icon": [
       "icons/32x32.png",

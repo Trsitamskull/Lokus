@@ -152,10 +152,25 @@
   let sugerenciaNombreEditar = $derived(generarNombrePlanilla(archivoEditarDefensor));
 
   let dialogEl = $state(null);
+  let previousActiveElement = null;
 
   $effect(() => {
-    if (modalActivo && dialogEl && !dialogEl.open) {
-      dialogEl.showModal();
+    if (modalActivo) {
+      if (!previousActiveElement && typeof document !== "undefined") {
+        const active = document.activeElement;
+        if (active instanceof HTMLElement && active !== document.body) {
+          previousActiveElement = active;
+        }
+      }
+      if (dialogEl && !dialogEl.open) {
+        dialogEl.showModal();
+      }
+    } else if (previousActiveElement) {
+      const target = previousActiveElement;
+      previousActiveElement = null;
+      if (target.isConnected && typeof target.focus === "function") {
+        target.focus();
+      }
     }
   });
 
@@ -1876,6 +1891,7 @@
         <div class="shortcut-grid">
           <div class="shortcut-row"><span>Guardar audiencia</span><span class="kbd">Ctrl+S</span></div>
           <div class="shortcut-row"><span>Autocompletar IA</span><span class="kbd">Ctrl+I</span></div>
+          <div class="shortcut-row"><span>Buscar en registros</span><span class="kbd">Ctrl+K</span></div>
           <div class="shortcut-row"><span>Nuevo archivo</span><span class="kbd">Ctrl+N</span></div>
           <div class="shortcut-row"><span>Cambiar de sección</span><span class="kbd">Ctrl+1 / 2 / 3</span></div>
           <div class="shortcut-row"><span>Limpiar campos</span><span class="kbd">Ctrl+L</span></div>

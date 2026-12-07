@@ -10,8 +10,8 @@ Este documento constituye la memoria persistente, la especificación operativa y
 
 1. **Archivo canónico compartido:** Este `AGENTS.md` es la fuente única de verdad del repositorio. Para principios de diseño, escepticismo inicial, desaprendizaje y calibración del motor de autoaprendizaje, consulta [`docs/AI_LEARNING_PHILOSOPHY.md`](docs/AI_LEARNING_PHILOSOPHY.md).
 2. **Regla obligatoria de Memoria Centralizada (`docs/memory/`):**
-   - **Antes de leer código extenso o editar:** consulta primero [`docs/memory/INDEX.md`](docs/memory/INDEX.md), [`docs/memory/PROJECT_CONTEXT.md`](docs/memory/PROJECT_CONTEXT.md), [`docs/memory/PROGRESS_LOG.md`](docs/memory/PROGRESS_LOG.md) y el dominio afectado (por ahora, para todo lo relacionado con IA y autoaprendizaje: [`docs/memory/ai-learning/ARCHITECTURE.md`](docs/memory/ai-learning/ARCHITECTURE.md), [`DECISIONS.md`](docs/memory/ai-learning/DECISIONS.md) y [`AUDIT_AND_ROADMAP.md`](docs/memory/ai-learning/AUDIT_AND_ROADMAP.md)) para localizar símbolos y decisiones sin releer archivos completos en cada iteración.
-   - **Después de cada cambio relevante o decisión técnica:** actualiza los archivos correspondientes en `docs/memory/` (mapa de arquitectura si cambian símbolos o flujos, `DECISIONS.md` si se toma una nueva decisión arquitectónica, `AUDIT_AND_ROADMAP.md` si se cierra o detecta deuda) y registra la entrada verificada en [`docs/memory/PROGRESS_LOG.md`](docs/memory/PROGRESS_LOG.md). Las carpetas reservadas a futuro (como `docs/memory/ui/`) se poblarán únicamente cuando se acuerde documentar ese dominio.
+   - **Antes de leer código extenso o editar:** consulta primero [`docs/memory/INDEX.md`](docs/memory/INDEX.md), [`docs/memory/PROJECT_CONTEXT.md`](docs/memory/PROJECT_CONTEXT.md), [`docs/memory/PROGRESS_LOG.md`](docs/memory/PROGRESS_LOG.md) y el dominio afectado (para IA y autoaprendizaje: [`docs/memory/ai-learning/ARCHITECTURE.md`](docs/memory/ai-learning/ARCHITECTURE.md), [`DECISIONS.md`](docs/memory/ai-learning/DECISIONS.md) y [`AUDIT_AND_ROADMAP.md`](docs/memory/ai-learning/AUDIT_AND_ROADMAP.md); para interfaz y Android: [`docs/memory/ui/README.md`](docs/memory/ui/README.md) y [`DESIGN.md`](DESIGN.md)) para localizar símbolos y decisiones sin releer archivos completos en cada iteración.
+   - **Después de cada cambio relevante o decisión técnica:** actualiza los archivos correspondientes en `docs/memory/` (mapa de arquitectura si cambian símbolos o flujos, `DECISIONS.md` si se toma una nueva decisión arquitectónica, `AUDIT_AND_ROADMAP.md` si se cierra o detecta deuda, `ui/README.md` si cambia la arquitectura de interfaz) y registra la entrada verificada en [`docs/memory/PROGRESS_LOG.md`](docs/memory/PROGRESS_LOG.md).
 3. **Orden de precedencia:** Si existen reglas adicionales en subdirectorios o habilidades en `.agents/skills/`, aplica la regla de proximidad: el archivo más específico al módulo editado prevalece.
 4. **Mantenimiento continuo:** Cualquier cambio en la arquitectura, dependencias fijadas, esquema de la plantilla Excel o proveedores de IA debe reflejarse inmediatamente aquí y en `docs/memory/`.
 
@@ -29,36 +29,39 @@ Este documento constituye la memoria persistente, la especificación operativa y
 | **Proveedores de IA soportados** | **OpenAI** (`gpt-5-mini`, `gpt-4o-mini`, `gpt-4o`) y **Google Gemini** (`gemini-2.5-flash`, `gemini-2.0-flash`) para autocompletado de formulario a partir de texto libre |
 | **Comando de instalación** | `npm install` (frontend) y resolución automática de crates con `cargo` en `src-tauri/` |
 | **Comando de inicio / desarrollo** | `npm run tauri dev` (en rama `rust-tauri`) / `./.lokusvenv/bin/python3 main.py` (en rama `legacy-python`) |
-| **Comando de pruebas** | `cd src-tauri && cargo test` (pruebas unitarias y de caracterización en Rust) |
+| **Comando de pruebas** | `npm run build && cargo test --manifest-path src-tauri/Cargo.toml --offline`, `npm run test:ui`, `node tests/e2e_ingesta/check_suite.mjs`, `node scripts/configure-android.mjs --check` |
 | **Gestión de configuración y secretos** | `config/settings.json` (rama Rust) y `config/config.py` (rama Python). **Ambos ignorados en `.gitignore`; prohibido subir claves a Git** |
 
 ### 2.2 Estructura de directorios y responsabilidades
 
-1. **Frontend y vistas (`src/` e `index.html`):**
-   - `src/App.svelte`: Orquestador principal de estado, barra superior, comandos IPC y atajos globales.
+1. **Frontend y vistas (`src/`, `public/` e `index.html`):**
+   - `index.html` + `public/theme-init.js`: inicialización síncrona de tema (`light`/`dark`) libre de scripts inline para cumplir la CSP estricta (`script-src 'self'`).
+   - `src/App.svelte`: Orquestador principal de estado, barra superior, comandos IPC, atajos globales (incluido `Ctrl+K` para enfocar `#registros-busqueda-input`), cálculo reactivo de `--ime-inset` (`visualViewport`) + `scrollIntoView` en `focusin`, y protección de cambios sin guardar en `modoEdicion` al cancelar o cambiar de planilla.
    - `src/lib/constants.js`: Catálogos oficiales del frontend (`TIPOS_AUDIENCIA`, `MOTIVOS_LABELS`, `HORAS_RAPIDAS`, `JUZGADOS_BASE`, `normalizarClaveCatalogo`).
-   - `src/lib/components/`: Componentes modulares Svelte 5 (`Sidebar.svelte`, `AudienciaForm.svelte`, `RegistrosTable.svelte`, `ProcesosMasivosView.svelte`, `MasivoEditModal.svelte`, `EstadisticasView.svelte`, `Modals.svelte`, `ConfigIaModal.svelte`, `CustomSelect.svelte`, `AutocompleteInput.svelte`, `DatePickerInput.svelte`).
-   - `src/app.css`: Sistema de temas (`data-theme="dark"` y `data-theme="light"`), barras de scroll integradas y CSS `@container` responsivo.
-2. **Backend y lógica de dominio en Rust (`src-tauri/src/`):**
+   - `src/lib/components/`: Componentes modulares Svelte 5 (`Sidebar.svelte`, `AudienciaForm.svelte` con guía de primer uso `.onboarding-banner`, `RegistrosTable.svelte`, `ProcesosMasivosView.svelte`, `MasivoEditModal.svelte`, `EstadisticasView.svelte`, `Modals.svelte` con captura/restauración de foco, `ConfigIaModal.svelte` con `calibracion_telemetria`, `CustomSelect.svelte`, `AutocompleteInput.svelte`, `DatePickerInput.svelte`).
+   - `src/app.css`: Sistema de temas (`data-theme="dark"` y `data-theme="light"`), barras de scroll integradas, `overscroll-behavior-y: none`, soporte `--ime-inset` y CSS `@container` responsivo.
+2. **Backend, seguridad y lógica de dominio en Rust (`src-tauri/`):**
    - `models.rs`: Estructuras `AudienciaInput`, `RegistroAudiencia`, `TotalesExcel`, `IndicePriorsExcel` (`GrafoAsociaciones`), catálogos oficiales, normalizadores (`normalizar_clave_catalogo`, `normalizar_clave_defensor`), mapeo `mapear_motivo_a_indice` y validadores.
    - `excel.rs`: Motor `umya-spreadsheet`, plantilla embebida, respaldos, `.lokus_estadisticas.json`, índice incremental de priors `v3` (`.lokus_priors.json`) e invalidación por cambio de defensor.
    - `paquete.rs` y `sync_drive.rs`: Exportación/importación `.lokus` y sincronización OAuth2 PKCE + `drive.appdata` con fusión idempotente sin secretos ni pérdida por conflicto.
-   - `ai.rs`: Preprocesador, cliente HTTP dual (OpenAI + Gemini con caché y autoverificación selectiva), arbitraje híbrido y puente con calibración local.
-   - `aprendizaje.rs`: **Memoria `v5`** (`ia_aprendizaje.json`, ver detalle completo en [`docs/memory/ai-learning/ARCHITECTURE.md`](docs/memory/ai-learning/ARCHITECTURE.md)).
-   - `masivo.rs`: Segmentación determinista/LLM para `.pdf`/`.docx`/`.txt`/`.csv`, workers concurrentes, duplicados y retroalimentación masiva hacia Excel e IA.
-   - `estadistica_ia.rs`: Motor estadístico local (`AdaGrad` L2, `BM25 k-NN`, alias Beta, calibrador online L2 con *cold-start skepticism* y detección de suficiencia).
-   - `patrones_abreviacion.rs`: Generalización de abreviaciones exactas y parametrizadas `{N}`/`{X}` por defensor y herencia desde `"*"`.
+   - `ai.rs`: Preprocesador, cliente HTTP dual (OpenAI + Gemini con caché y autoverificación selectiva), captura temprana de `raw_llm_snap`, arbitraje híbrido con guardias anti-alucinación/bandits (`mantener_cto`, `override_local_motivo`) y puente con calibración local.
+   - `aprendizaje.rs`: **Memoria `v5`** (`ia_aprendizaje.json`, ver detalle completo en [`docs/memory/ai-learning/ARCHITECTURE.md`](docs/memory/ai-learning/ARCHITECTURE.md)), con aislamiento por defensor en `page_hinkley_por_defensor`, `tombstones_reglas` (`clave_regla_tombstone`), `CalibracionDiagnostico` (Brier/ECE) y `registrar_confirmacion_duplicado[_en]`.
+   - `masivo.rs`: Segmentación determinista/LLM para `.pdf`/`.docx`/`.txt`/`.csv`, workers concurrentes, duplicados (sin inflar `aciertos` ni `CalibradorOnline`) y retroalimentación masiva hacia Excel e IA.
+   - `estadistica_ia.rs`: Motor estadístico local (`AdaGrad` L2, `BM25 k-NN`, alias Beta sin auto-alias identidad, calibrador online L2 con *cold-start skepticism*, Brier/ECE y detección de suficiencia).
+   - `patrones_abreviacion.rs`: Generalización de abreviaciones exactas y parametrizadas `{N}`/`{X}` por defensor, conteo de retracciones en `consistencia` y bloqueo de herencia `"*"`/grafo Excel ante retracciones.
    - `uso_catalogos.rs`: Conteo histórico de uso en `Tipo de audiencia`, `Hora` y `Juzgado` (`config/uso_catalogos.json`).
    - `ingesta.rs` y `bin/lokus_ingestar.rs`: CLI de mantenedor para curar `resources/aprendizaje_base.json` e `ingesta_ledger.json` (ver `docs/PLAN_INGESTA_AUTOAPRENDIZAJE.md` y `docs/INGESTA_REPORTE_REAL.md`).
+   - `instancia_unica.rs`: Bloqueo nativo de instancia única en escritorio (`#[cfg(not(mobile))]`, `std` puro vía `127.0.0.1` + `config/.lokus.instance.lock` ignorado en `.gitignore`, con recuperación ante lock corrupto/obsoleto y enfoque de ventana existente).
    - `config.rs`: Lectura/escritura de `config/settings.json` (incluyendo `consolidacion_ia_activa`, `usar_resumen_consolidado` y deduplicación de defensores sin honoríficos) y enmascaramiento de API Keys para la interfaz.
    - `rutas.rs`: Resolución multiplataforma de directorios persistentes inicializada desde `PathResolver` de Tauri v2 en `.setup()` (obligatoria en Android para `app_data_dir/{config,archivos_creados,exportaciones}` donde `dirs::*` retorna `None`) y lectura segura acotada de archivos exportados (`leer_archivo_exportado_en` con protección contra *path traversal*) para compartirlos en Android.
-   - `lib.rs` y `main.rs`: Registro de comandos IPC (`#[tauri::command]`), inicialización de `rutas::inicializar_rutas_tauri` en `.setup()`, `cmd_leer_archivo_exportado`, exigencia de Defensor Público obligatorio al crear nuevas planillas (`cmd_crear_archivo`), edición/renombre de planillas (`cmd_renombrar_archivo`), paso de `defensor` y `prediccion_local` a comandos IA, `cmd_responder_aclaracion_ia` (`es_dato_externo`), `cmd_consolidar_memoria_ia`, migración de memoria al renombrar defensores (`cmd_renombrar_defensor`) y arranque de Tauri v2 (`#[cfg_attr(mobile, tauri::mobile_entry_point)]`).
+   - `lib.rs` y `main.rs`: Registro de comandos IPC (`#[tauri::command]`), inicialización de `rutas::inicializar_rutas_tauri` y `instancia_unica::acquire_lock` en `.setup()`, helper compartido `disparar_induccion_y_consolidacion_en_segundo_plano`, `cmd_leer_archivo_exportado`, exigencia de Defensor Público obligatorio al crear nuevas planillas (`cmd_crear_archivo`), edición/renombre de planillas (`cmd_renombrar_archivo`), paso de `defensor` y `prediccion_local` a comandos IA, `cmd_responder_aclaracion_ia`, `cmd_consolidar_memoria_ia`, migración de memoria al renombrar defensores (`cmd_renombrar_defensor`) y arranque de Tauri v2 (`#[cfg_attr(mobile, tauri::mobile_entry_point)]`).
+   - `tauri.conf.json`, `capabilities/default.json`, `Cargo.toml` y `tests/flujo_produccion.rs`: CSP estricta en producción (`devCsp: null` en desarrollo), metadatos `bundle` (`android.minSdkVersion: 24`, NSIS bilingüe, Linux `.deb`/`.appimage`), `platforms` explícitas en capabilities, `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `opt-level = "s"`) y pruebas de integración de flujo de producción.
 3. **Plantilla oficial y datos de usuario:**
    - `templates/plantilla_audiencias.xlsx`: Plantilla oficial de la Defensoría del Pueblo (**INMUTABLE**).
    - `archivos_creados/`: Carpeta local de trabajo en desarrollo (en instaladores de escritorio se ubica en `Documentos/Lokus/archivos_creados/`; en Android dentro de `app_data_dir/archivos_creados/`). Ignorada en Git; incluye `.respaldos/` con hasta 3 versiones previas por planilla.
-4. **Habilidades del proyecto (`.agents/skills/`) y Automatización de Releases:**
+4. **Habilidades del proyecto (`.agents/skills/`), CI/CD y Automatización de Releases:**
    - `.agents/skills/lokus-judicial-domain/SKILL.md`: Especificación detallada del formato Excel de la Defensoría del Pueblo y reglas jurídicas de extracción con IA.
-   - `CHANGELOG.md`, `scripts/extract-release-notes.mjs` y `scripts/configure-android.mjs`: Notas automáticas para `.github/workflows/release-windows-linux.yml` y configuración idempotente del proyecto Android (insets reales edge-to-edge/IME, botón Atrás, puente nativo `window.LokusAndroid` con `MediaStore` + `FileProvider`, reglas ProGuard y firma release) usada por `.github/workflows/release-android.yml`.
+   - `CHANGELOG.md`, `scripts/extract-release-notes.mjs`, `scripts/configure-android.mjs` y [`docs/DISTRIBUCION_Y_RELEASE.md`](docs/DISTRIBUCION_Y_RELEASE.md): Notas automáticas para `.github/workflows/release-windows-linux.yml`, configuración idempotente y endurecimiento Android (`WebSettings`, guarda `isInBackground`, insets IME, botón Atrás, puente `window.LokusAndroid` con `MediaStore` + `FileProvider`, ProGuard, firma release y validación `--check`) usada por `.github/workflows/release-android.yml`, e integración continua en `.github/workflows/ci.yml` con sumas por plataforma (`SHA256SUMS-{linux,windows,android}.txt`).
 
 ### 2.3 Convenciones de estilo, diseño y zonas protegidas
 
@@ -139,7 +142,7 @@ Cuando el desarrollador deje comentarios `// TODO (AI): ...` o marque una funci�
 ## 8. Higiene en Control de Versiones (Git)
 
 1. **Ramas del repositorio:**
-   - `rust-tauri`: Desarrollo activo de Lokus v3.0 (Rust + Tauri v2 + Svelte 5).
+   - `rust-tauri`: Desarrollo activo de Lokus `v5.5.0` (Rust + Tauri v2 + Svelte 5).
    - `legacy-python` (y tag `v2.0-python-flet`): Respaldo congelado de la versión en Python + Flet 1.1.2.
 2. **Un commit por unidad coherente:** Mensajes descriptivos en español (`feat:`, `fix:`, `refactor:`, `docs:`) sin mezclar cambios inconexos.
 
@@ -157,7 +160,7 @@ Cuando el desarrollador deje comentarios `// TODO (AI): ...` o marque una funci�
 
 1. ¿Se respetaron las coordenadas exactas de `plantilla_audiencias.xlsx` (filas `11..110`, totales en `111`, motivos en `I..P`)?
 2. ¿Se mantuvo el código DRY tanto en Rust (`src-tauri/src/`) como en Svelte 5 (`src/`)?
-3. ¿Pasan todas las pruebas de Rust (`cd src-tauri && cargo test`) sin advertencias críticas?
+3. ¿Pasan todas las pruebas (`npm run build && cargo test --manifest-path src-tauri/Cargo.toml --offline`, `audit_ui.py`, `npm run test:ui`, `node tests/e2e_ingesta/check_suite.mjs` y `node scripts/configure-android.mjs --check`) sin advertencias críticas?
 4. ¿Están libres de API Keys todos los archivos rastreados por Git?
 5. ¿Se consultó y actualizó [`docs/memory/`](docs/memory/INDEX.md) (incluida una entrada en `PROGRESS_LOG.md` y el estado de dominio correspondiente) tras el cambio?
 6. **Higiene de disco en `src-tauri/target`:**

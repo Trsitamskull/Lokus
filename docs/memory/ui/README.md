@@ -1,11 +1,47 @@
-# Memoria de Interfaz de Usuario (`docs/memory/ui/`) — Reservado
+# Arquitectura de Interfaz de Usuario y Android (`docs/memory/ui/`, `v5.5.0`)
 
-> **Estado:** *Preparado para uso futuro (sin poblar todavía).*
-> Por indicación del proyecto, la documentación detallada y bitácora de componentes Svelte 5, CSS `@container` y flujos Android se registrará en esta carpeta cuando se trabaje formalmente en esa etapa.
+> **Estado:** **Activo** (actualizado `2026-12-06` para `v5.5.0`).
+> Referencia operativa complementaria a [`DESIGN.md`](../../../DESIGN.md) (tokens, tipografía, radios y excepciones de auditoría).
 
-## Referencias actuales mientras esta carpeta permanece en espera
-- Sistema de diseño, tokens de color, radios y elevación: [`../../DESIGN.md`](../../DESIGN.md)
-- Reglas y auditoría de interfaz (`lokus-ui-craft`): `.agents/skills/lokus-ui-craft/SKILL.md` y `python3 .agents/skills/lokus-ui-craft/scripts/audit_ui.py --root src --format json`
-- Pruebas E2E vigentes: [`../../tests/ui.spec.mjs`](../../tests/ui.spec.mjs)
+---
 
-*Cuando se documente este dominio, crear `ARCHITECTURE.md` (mapa de vistas y modales en `src/`) y `DECISIONS.md` siguiendo la misma estructura que `docs/memory/ai-learning/`.*
+## 1. Pila y Restricciones Inmutables
+- **Framework:** Svelte 5 exclusivamente con Runes (`$state`, `$derived`, `$effect`, `$props`, `$bindable`). Prohibida sintaxis Svelte 3/4 (`export let`, `$:`).
+- **Estilos y Layout:** CSS Variables nativas en `src/app.css` (`data-theme="dark"` / `data-theme="light"`), CSS Container Queries (`@container app` y `@container workspace`), `@lucide/svelte` para iconografía (prohibidos emojis Unicode) y Pointer Events para Drag & Drop en `Sidebar.svelte`.
+- **Seguridad CSP (`tauri.conf.json` + `index.html` + `public/theme-init.js`):**
+  - La política de producción exige `script-src 'self'` sin `'unsafe-inline'`.
+  - La carga síncrona inicial del tema (`localStorage.getItem("color-scheme")`) se movió de `<script>` inline en `index.html` a `public/theme-init.js`.
+- **Compuerta estática (`audit_ui.py`):** `python3 .agents/skills/lokus-ui-craft/scripts/audit_ui.py --root src --format json` debe mantenerse con `total_issues <= 18` (0 hallazgos nuevos sobre las 18 excepciones documentadas en `DESIGN.md` §7).
+
+---
+
+## 2. Mapa de Archivos y Componentes Clave (`src/`)
+
+| Archivo | Rol principal | Detalles clave (`v5.5.0`) |
+| :--- | :--- | :--- |
+| `index.html` + `public/theme-init.js` | Arranque HTML y tema sin *flash* | `viewport-fit=cover`, carga síncrona de `data-theme` bajo `script-src 'self'` |
+| `src/App.svelte` | Orquestador global, IPC, atajos y ciclo de vida | `Ctrl+K` (salta a `listado` + `await tick()` + enfoca `#registros-busqueda-input`), listener `visualViewport` (`--ime-inset`) + `focusin` (`scrollIntoView` a `140ms`), confirmación de cambios sin guardar en `modoEdicion` (`edicionOriginalPayload` en `cancelarEdicion` / `seleccionarArchivo`), props `sinPlanillas` / `onCrearArchivo` / `onAbrirImportar` hacia `AudienciaForm` |
+| `src/app.css` | Sistema de diseño y layout responsivo | `overscroll-behavior-y: none` en `html, body` y `.desktop-frame`; `--ime-inset: 0px` integrado con `max(env(safe-area-inset-bottom, 0px), var(--ime-inset, 0px))` en `.workspace-scroll`, `.dossier-actions`, `.modal-body` y `.toast` |
+| `src/lib/components/AudienciaForm.svelte` | Formulario principal e IA | Tarjeta plana `.onboarding-banner` cuando `archivoActual === null && sinPlanillas && !modoEdicion` (botones **"Crear primera planilla"** e **"Importar respaldo (.lokus) / Drive"**), `<h1>` `.dossier-title`, cuadro `.ia-clarify-panel` |
+| `src/lib/components/RegistrosTable.svelte` | Tabla/tarjetas de audiencias | `<h1>` `.dossier-title`, buscador `#registros-busqueda-input` con `aria-label="Buscar registros"`, columnas numéricas `tabular-nums` |
+| `src/lib/components/ProcesosMasivosView.svelte` | Procesamiento masivo por lotes | Encabezado principal corregido a `<h1 class="masivo-title">` para coherencia `h1` en las 4 vistas |
+| `src/lib/components/EstadisticasView.svelte` | Métricas y fila 111 | `<h1>` `.dossier-title`, tarjetas KPI y desglose de causales `I..P` |
+| `src/lib/components/ConfigIaModal.svelte` | Configuración IA y diagnóstico | Jerarquía secuencial `h2 -> h3 -> h4`, pestañas `Conexión y ajustes` / `Aprendizaje y memoria`, bloque `calibracion_telemetria` (Brier confianza/suficiencia, ECE, confianza media vs acierto observado y sobreconfianza neta) en `<details class="ia-tech-details">` |
+| `src/lib/components/Modals.svelte` | Diálogos `<dialog>` unificados | Captura `previousActiveElement` al abrir `modalActivo` y restaura el foco al desmontar/cerrar; modal `F1` documenta `Ctrl+K` |
+| `src/lib/components/Sidebar.svelte` | Árbol de carpetas/planillas | Pointer Events D&D (`5px` umbral), menú contextual unificado y menú táctil `⋮` (`34px × 34px` en `pointer: coarse`) |
+| `src/lib/components/{CustomSelect,AutocompleteInput,DatePickerInput,MasivoEditModal}.svelte` | Controles reutilizables y edición masiva | Teclado accesible, `tabular-nums`, captura `12h` y edición inline de catálogos |
+
+---
+
+## 3. Flujo Móvil Android (`scripts/configure-android.mjs` + CSS `--ime-inset`)
+- **Preventivo contra doble padding IME:** `AndroidManifest.xml` usa `windowSoftInputMode="adjustResize"` y `MainActivity.kt` aplica `WindowInsetsCompat.Type.ime()` con `WindowInsetsCompat.CONSUMED`. En el frontend, `src/App.svelte` calcula `--ime-inset` como `Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop))` (si `adjustResize` ya redujo `window.innerHeight`, `--ime-inset` permanece en `0px` sin duplicar espacio).
+- **Ciclo de vida y WebView endurecido (`scripts/configure-android.mjs`):**
+  - `MainActivity.kt` protege `__lokusOnAppBackground` con bandera `isInBackground` (reiniciada en `onResume`) para evitar doble disparo en `onPause` + `onStop`.
+  - `onWebViewCreate` fija `allowFileAccess = false`, `allowContentAccess = false`, `mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW` y `setGeolocationEnabled(false)`.
+  - Validación idempotente sin Android SDK local mediante `node scripts/configure-android.mjs --check`.
+
+---
+
+## 4. Validación UI / E2E
+- **Auditoría estática:** `python3 .agents/skills/lokus-ui-craft/scripts/audit_ui.py --root src --format json` (`<= 18`).
+- **E2E Playwright (`tests/ui.spec.mjs`):** `npm run test:ui` (Desktop + móvil `360x780` con mock IPC Tauri, cubriendo onboarding sin planillas, `<h1>` en las 4 vistas, `Ctrl+K`, confirmación de edición sucia al cancelar/cambiar archivo, retorno de foco en modales y cero desbordamiento horizontal móvil).

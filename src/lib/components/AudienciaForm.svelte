@@ -7,6 +7,8 @@
     SlidersHorizontal,
     HelpCircle,
     Plus,
+    FilePlus2,
+    Upload,
   } from "@lucide/svelte";
   import CustomSelect from "./CustomSelect.svelte";
   import DatePickerInput from "./DatePickerInput.svelte";
@@ -20,6 +22,7 @@
 
   let {
     archivoActual = null,
+    sinPlanillas = false,
     registros = [],
     juzgadosGuardados = [],
     tiposGuardados = [],
@@ -47,6 +50,8 @@
     onSubmit,
     onCancelarEdicion,
     onLimpiar,
+    onCrearArchivo = null,
+    onAbrirImportar = null,
     onProcesarConIa,
     onAbrirConfigIa,
     onVerTodos,
@@ -515,6 +520,44 @@
         </p>
       </div>
     </div>
+
+    {#if archivoActual === null && sinPlanillas && !modoEdicion}
+      <div
+        class="onboarding-banner"
+        role="region"
+        aria-label="Primeros pasos en Lokus"
+      >
+        <div class="onboarding-banner-head">
+          <div class="onboarding-banner-icon" aria-hidden="true">
+            <FilePlus2 size={18} strokeWidth={2} />
+          </div>
+          <div class="onboarding-banner-copy">
+            <h2 class="onboarding-banner-title">Comienza creando tu primera planilla</h2>
+            <p class="onboarding-banner-text">
+              Lokus organiza tus audiencias en archivos Excel (.xlsx) por Defensor Público, o puedes restaurar un respaldo previo (.lokus) o desde Google Drive.
+            </p>
+          </div>
+        </div>
+        <div class="onboarding-banner-actions">
+          <button
+            type="button"
+            class="btn btn-solid"
+            onclick={() => onCrearArchivo?.()}
+          >
+            <FilePlus2 size={14} />
+            <span>Crear primera planilla</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-subtle"
+            onclick={() => onAbrirImportar?.()}
+          >
+            <Upload size={14} />
+            <span>Importar respaldo (.lokus) / Drive</span>
+          </button>
+        </div>
+      </div>
+    {/if}
 
     {#if modoEdicion}
       <div class="dossier-banner-edit">

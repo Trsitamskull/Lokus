@@ -143,12 +143,17 @@
   --radius-ctrl: 8px;
   --radius-chip: 6px;
   --radius-pill: 999px;
+  --ime-inset: 0px;
 }
 
 * {
   box-sizing: border-box;
   margin: 0;
   padding: 0;
+}
+
+html {
+  overscroll-behavior-y: none;
 }
 
 body {
@@ -158,6 +163,7 @@ body {
   color: var(--text-primary);
   height: 100dvh;
   overflow: hidden;
+  overscroll-behavior-y: none;
   font-size: 13.5px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
@@ -237,6 +243,7 @@ button,
   height: 100dvh;
   width: 100%;
   position: relative;
+  overscroll-behavior-y: none;
 }
 
 .desktop-frame.sidebar-collapsed {
@@ -1242,7 +1249,9 @@ body.is-dragging-tree {
   overflow-y: auto;
   padding-inline: clamp(14px, 2.4vw, 34px);
   padding-block: clamp(14px, 2vw, 28px);
-  padding-block-end: calc(clamp(14px, 2vw, 28px) + env(safe-area-inset-bottom, 0px) + 16px);
+  padding-block-end: calc(
+    clamp(14px, 2vw, 28px) + max(env(safe-area-inset-bottom, 0px), var(--ime-inset, 0px)) + 16px
+  );
   scroll-padding-block: 16px;
 }
 
@@ -3313,7 +3322,7 @@ dialog:modal {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-card);
   width: min(500px, 92vw);
-  max-height: 86dvh;
+  max-height: calc(86dvh - var(--ime-inset, 0px));
   box-shadow: var(--shadow-popover);
   padding: 0;
 }
@@ -3347,6 +3356,7 @@ dialog::backdrop {
 
 .modal-body {
   padding: 16px 18px;
+  padding-bottom: calc(16px + max(env(safe-area-inset-bottom, 0px), var(--ime-inset, 0px)));
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -3410,7 +3420,7 @@ dialog::backdrop {
 
 .toast {
   position: fixed;
-  bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(18px + max(env(safe-area-inset-bottom, 0px), var(--ime-inset, 0px)));
   right: 22px;
   z-index: 300;
   max-width: min(460px, calc(100vw - 36px));
@@ -3666,7 +3676,7 @@ dialog.modal-overflow-visible .modal-footer {
   }
   .workspace-scroll {
     padding: 12px;
-    padding-bottom: calc(22px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: calc(22px + max(env(safe-area-inset-bottom, 0px), var(--ime-inset, 0px)));
   }
   .dossier-form-card {
     padding: 14px;
@@ -3674,7 +3684,7 @@ dialog.modal-overflow-visible .modal-footer {
   }
   .dossier-actions {
     position: sticky;
-    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    bottom: calc(8px + max(env(safe-area-inset-bottom, 0px), var(--ime-inset, 0px)));
     z-index: 4;
     background: var(--bg-elevated);
     border: 1px solid var(--border-hairline);
@@ -4116,7 +4126,7 @@ dialog.modal-overflow-visible .modal-footer {
 
   dialog:modal {
     width: min(500px, calc(100vw - 16px));
-    max-height: 90dvh;
+    max-height: calc(90dvh - var(--ime-inset, 0px));
   }
 
   .modal-footer {
@@ -4134,7 +4144,7 @@ dialog.modal-overflow-visible .modal-footer {
 @media (max-width: 560px), (max-height: 620px) {
   dialog.modal-overflow-visible {
     overflow-y: auto;
-    max-height: 90dvh;
+    max-height: calc(90dvh - var(--ime-inset, 0px));
   }
 }
 
@@ -5826,7 +5836,7 @@ dialog.modal-overflow-visible .modal-footer {
 @media (max-width: 560px) {
   .masivo-edit-dialog {
     width: calc(100vw - 16px);
-    max-height: 92dvh;
+    max-height: calc(92dvh - var(--ime-inset, 0px));
   }
 
   .masivo-modal-origin .masivo-orig-text {
@@ -5906,6 +5916,83 @@ dialog.modal-overflow-visible .modal-footer {
   .ia-pill-remove-btn {
     width: 26px;
     height: 26px;
+  }
+}
+
+/* ============================================================================
+   BIENVENIDA PRIMER USO (PLANILLA ÚNICA / SIN ARCHIVOS)
+   ============================================================================ */
+.onboarding-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--radius-ctrl);
+  border: 1px solid var(--ia-border);
+  border-left: 3px solid var(--accent-primary);
+  background: var(--ia-bg);
+  box-shadow: none;
+  min-width: 0;
+}
+
+.onboarding-banner-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-width: 0;
+}
+
+.onboarding-banner-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-chip);
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+  border: 1px solid var(--ia-border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.onboarding-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.onboarding-banner-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.3;
+}
+
+.onboarding-banner-text {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.onboarding-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+@container workspace (width < 660px) {
+  .onboarding-banner {
+    padding: 12px 13px;
+  }
+
+  .onboarding-banner-actions > .btn {
+    flex: 1 1 100%;
+    justify-content: center;
+    min-height: 40px;
   }
 }
 

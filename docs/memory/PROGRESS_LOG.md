@@ -1,6 +1,26 @@
 # Bitácora de Progreso — Lokus (`docs/memory/`)
 
-> Registro cronológico inverso de cambios verificados. Por ahora cubre exclusivamente el sistema de autoaprendizaje de IA y la infraestructura de memoria del repositorio.
+> Registro cronológico inverso de cambios verificados (`v5.5.0`, cubriendo autoaprendizaje IA, UI/Android, seguridad, CI/release y pruebas).
+
+---
+
+## `2026-12-06` — Cierre de Producción y Distribución `v5.5.0` (Hitos M1–M5)
+- **Versión:** `5.5.0` mantenida de forma consistente en `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `CHANGELOG.md`, `AGENTS.md`, `docs/memory/PROJECT_CONTEXT.md` y `docs/DISTRIBUCION_Y_RELEASE.md`.
+- **IA y Autoaprendizaje (M1 + M2 paridad Masivo):**
+  - `src-tauri/src/ai.rs`: captura temprana de `raw_llm_snap` antes del arbitraje; guardias en backfill de `tipo_habitual`/`juzgado_habitual` (`texto_contiene_indicio_juzgado_especifico`); `mantener_cto` causal (`normalizar_juzgado_catalogo_con_cto`); `\bSE FIJO\b` contextual; y sujeción del fallback de `motivo` a `!drift_motivo && heur_activa("override_local_motivo")`.
+  - `src-tauri/src/patrones_abreviacion.rs`: propagación de `retractadas_por_patron` y `retracciones_sin_activo` hacia `consistencia`, bloqueando herencia `"*"` y respaldo de grafo Excel cuando el defensor retractó el patrón.
+  - `src-tauri/src/aprendizaje.rs`, `estadistica_ia.rs`, `ingesta.rs`: aislamiento de deriva en `page_hinkley_por_defensor`, `tombstones_reglas` compuestos `clave_regla_tombstone(id, ambito)`, propagación de `item_bloqueado_por_reset`, retorno `"auto"` en heurísticas, `memoria_base_embebida()` en diagnóstico/gestión, rechazo de auto-alias identidad, topes `MAX_ALIAS_MEMORIA` (`180`) y `60` tombstones inactivos con fusión idempotente, decaimiento unificado `* 0.72` en preferencias, telemetría empírica Brier/ECE (`CalibracionDiagnostico` / `calibracion_telemetria`), saneamiento en `ingesta.rs` (`.max(0.0)` y deduplicación `.lokus` en `tabla_alias_raw`), y `registrar_confirmacion_duplicado[_en]` sin inflar `aciertos` ni `CalibradorOnline`.
+  - `src-tauri/src/masivo.rs` y `src-tauri/src/lib.rs`: `confirmar_duplicado_caso_en` conectado a `registrar_confirmacion_duplicado[_en]` y helper compartido `disparar_induccion_y_consolidacion_en_segundo_plano` para envíos, ediciones y reevaluación masiva.
+- **Seguridad, Instancia Única y Empaquetado (M2):**
+  - Nuevo `src-tauri/src/instancia_unica.rs` (`#[cfg(not(mobile))]`, `std` puro vía `127.0.0.1` + `config/.lokus.instance.lock` ignorado en `.gitignore`), integrado en `lib.rs` `.setup()` para enfocar la instancia activa y salir limpiamente sin pánico si ya hay una ventana abierta.
+  - `src-tauri/tauri.conf.json`, `capabilities/default.json` y `Cargo.toml`: CSP estricta en producción (`devCsp: null` para HMR local), metadatos `bundle` (`android.minSdkVersion: 24`, NSIS bilingüe, Linux `.deb`/`.appimage`), `"platforms"` explícitas en capabilities y `[profile.release]` optimizado (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `opt-level = "s"`).
+- **UI/UX Escritorio y Android (M3):**
+  - `index.html` + `public/theme-init.js`: inicialización de tema sin script inline compatible con `script-src 'self'`.
+  - `src/App.svelte`, `src/app.css`, `AudienciaForm.svelte`, `Modals.svelte`, `ProcesosMasivosView.svelte`, `ConfigIaModal.svelte`, `RegistrosTable.svelte`: `--ime-inset` reactivo vía `visualViewport` + `focusin` `scrollIntoView` + `overscroll-behavior-y: none`; guía `.onboarding-banner` cuando `archivoActual === null && sinPlanillas`; atajo `Ctrl+K` hacia `#registros-busqueda-input`; confirmación por cambios sin guardar en `modoEdicion`; restauración de foco en `Modals.svelte`; `<h1>` en las 4 vistas; telemetría `calibracion_telemetria` en `ConfigIaModal.svelte`; `DESIGN.md` actualizado (`audit_ui.py` sin hallazgos nuevos sobre las 18 excepciones base).
+- **Puente Android, CI/CD y Documentación (M4 + M5):**
+  - `scripts/configure-android.mjs`: endurecimiento de `WebSettings`, bandera `isInBackground` anti-doble disparo y bandera de verificación `--check`.
+  - `.github/workflows/ci.yml`, `release-windows-linux.yml` (`ubuntu-22.04` en AppImage/DEB/RPM + `SHA256SUMS-linux.txt` / `SHA256SUMS-windows.txt`), `release-android.yml` (`SHA256SUMS-android.txt`) y [`../DISTRIBUCION_Y_RELEASE.md`](../DISTRIBUCION_Y_RELEASE.md).
+  - Pruebas y cierre de memoria: pruebas unitarias M1/M2 en Rust, pruebas de integración (`src-tauri/tests/flujo_produccion.rs`) y E2E Playwright (`tests/ui.spec.mjs`), más actualización de `AGENTS.md`, `docs/memory/INDEX.md`, `ui/README.md`, `ai-learning/ARCHITECTURE.md` y `ai-learning/AUDIT_AND_ROADMAP.md`.
 
 ---
 

@@ -21,8 +21,8 @@ use crate::ai::{
     segmentar_texto_masivo_con_llm, AiAudienciaOutput, ContextoExtraccionDefensor,
 };
 use crate::aprendizaje::{
-    registrar_descarte_falta_info, registrar_resultado_con_rl_en, registrar_resultado_ia_rl,
-    ruta_memoria, PrediccionLocalResumen,
+    registrar_confirmacion_duplicado, registrar_confirmacion_duplicado_en,
+    registrar_descarte_falta_info, registrar_resultado_ia_rl, ruta_memoria, PrediccionLocalResumen,
 };
 use crate::excel::{
     actualizar_audiencia_por_huella, calcular_huella_audiencia, eliminar_registro_por_huella,
@@ -1642,15 +1642,11 @@ fn confirmar_duplicado_caso_en(
         return Err("Este caso ya fue resuelto y no puede descartarse como duplicado.".to_string());
     }
 
-    let (texto, pred_opt, raw_llm, reglas_iny, heur_apl, pred_loc, def_opt) = {
+    let (texto, pred_opt, def_opt) = {
         let c = &lote.casos[idx];
         (
             c.texto_original.clone(),
             c.prediccion.clone(),
-            c.raw_llm.clone(),
-            c.reglas_inyectadas.clone(),
-            c.heuristicas_aplicadas.clone(),
-            c.prediccion_local.clone(),
             if lote.defensor.trim().is_empty() {
                 None
             } else {
@@ -1665,38 +1661,22 @@ fn confirmar_duplicado_caso_en(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    // Refuerza la extracción correcta y guarda cualquier criterio escrito por el usuario en
-    // memoria_ia.json sin escribir fila duplicada en Excel ni marcar el caso como falta_info.
-    if let Some(pred) = pred_opt.as_ref() {
-        if !texto.trim().is_empty() {
-            if let Some(ruta_mem) = ruta_memoria_override {
-                let _ = registrar_resultado_con_rl_en(
-                    ruta_mem,
-                    &texto,
-                    pred,
-                    pred,
-                    "test",
-                    "test-model",
-                    &reglas_iny,
-                    def_opt.as_deref(),
-                    pred_loc.as_ref(),
-                    raw_llm.as_ref(),
-                    &heur_apl,
-                    com_limpio.as_deref(),
-                );
-            } else {
-                let _ = registrar_resultado_ia_rl(
-                    &texto,
-                    pred,
-                    pred,
-                    &reglas_iny,
-                    def_opt.as_deref(),
-                    pred_loc.as_ref(),
-                    raw_llm.as_ref(),
-                    &heur_apl,
-                    com_limpio.as_deref(),
-                );
-            }
+    // Guarda cualquier criterio escrito por el usuario en memoria_ia.json sin inflar aciertos,
+    // métricas ni calibrador, sin escribir fila duplicada en Excel y sin marcar falta_info.
+    if pred_opt.is_some() && !texto.trim().is_empty() {
+        if let Some(ruta_mem) = ruta_memoria_override {
+            let _ = registrar_confirmacion_duplicado_en(
+                ruta_mem,
+                &texto,
+                def_opt.as_deref(),
+                com_limpio.as_deref(),
+            );
+        } else {
+            let _ = registrar_confirmacion_duplicado(
+                &texto,
+                def_opt.as_deref(),
+                com_limpio.as_deref(),
+            );
         }
     }
 
@@ -2576,17 +2556,21 @@ mod tests {
         assert_eq!(lote_actualizado.ediciones_desde_ultima_reevaluacion, 1);
 
         let mem = crate::aprendizaje::cargar_memoria_en(&ruta_mem);
-        assert_eq!(mem.aciertos, 1);
+        assert_eq!(mem.aciertos, 0);
         assert!(mem.correcciones.is_empty());
-        assert_eq!(mem.ejemplos_aciertos.len(), 1);
+        assert!(mem.ejemplos_aciertos.is_empty());
         assert!(
             mem.hechos_semanticos
                 .iter()
                 .any(|h| h.contenido.contains("Siempre viene duplicada en las actas del despacho")),
             "El comentario al confirmar duplicado debe guardarse en memoria_ia.json"
         );
-        assert!(
-            mem.calibrador_confianza.muestras_suficiencia <= 1,
+        assert_eq!(
+            mem.calibrador_confianza.muestras_confianza, 0,
+            "Confirmar duplicado no debe registrar muestras en el calibrador de confianza"
+        );
+        assert_eq!(
+            mem.calibrador_confianza.muestras_suficiencia, 0,
             "Confirmar duplicado no debe registrar un rechazo extra de falta_info"
         );
 

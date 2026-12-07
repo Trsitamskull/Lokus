@@ -2,6 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capability for the main window",
+  "platforms": ["linux", "windows", "macOS", "android"],
   "windows": ["main"],
   "permissions": [
     "core:default"

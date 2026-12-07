@@ -448,6 +448,168 @@ pub(crate) fn texto_contiene_indicio_juzgado(texto: &str) -> bool {
     false
 }
 
+fn municipios_juzgados_base() -> &'static BTreeSet<String> {
+    static MUNIS: OnceLock<BTreeSet<String>> = OnceLock::new();
+    MUNIS.get_or_init(|| {
+        const EXCLUIR: &[&str] = &[
+            "garantias",
+            "conocimiento",
+            "seguridad",
+            "penas",
+            "medidas",
+            "funcion",
+            "funciones",
+            "circuito",
+            "municipal",
+            "adolescentes",
+            "control",
+            "ejecucion",
+            "especializado",
+            "especializada",
+            "promiscuo",
+            "promiscua",
+            "penal",
+            "juzgado",
+            "de",
+            "del",
+            "la",
+            "las",
+            "los",
+            "el",
+            "en",
+            "san",
+            "santa",
+        ];
+        let mut set = BTreeSet::new();
+        for j in juzgados_base() {
+            let norm = normalizar_texto_sin_tildes(j);
+            if let Some(ult) = norm.split_whitespace().last() {
+                if ult.len() >= 4 && !EXCLUIR.contains(&ult) && !ult.chars().any(|c| c.is_ascii_digit()) {
+                    set.insert(ult.to_string());
+                }
+            }
+        }
+        set
+    })
+}
+
+/// Versión estricta de `texto_contiene_indicio_juzgado`: evita que una mención genérica aislada
+/// de `"juzgado"` sin calificadores judiciales, números, siglas ni municipio dispare rellenos.
+pub(crate) fn texto_contiene_indicio_juzgado_especifico(texto: &str) -> bool {
+    if !texto_contiene_indicio_juzgado(texto) {
+        return false;
+    }
+    if !crate::models::extraer_siglas_cortas_juzgado(texto).is_empty() {
+        return true;
+    }
+    let norm = normalizar_texto_sin_tildes(texto);
+    let tokens: Vec<&str> = norm
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let munis = municipios_juzgados_base();
+    let es_ordinal_o_num_despacho = |tok: &str| -> bool {
+        let clean = tok.trim_end_matches(['º', 'ª', '°']);
+        if !clean.is_empty() && clean.chars().all(|c| c.is_ascii_digit()) {
+            return clean.parse::<u32>().is_ok_and(|n| (1..=100).contains(&n));
+        }
+        matches!(
+            tok,
+            "primero"
+                | "primera"
+                | "segundo"
+                | "segunda"
+                | "tercero"
+                | "tercera"
+                | "cuarto"
+                | "cuarta"
+                | "quinto"
+                | "quinta"
+                | "sexto"
+                | "sexta"
+                | "septimo"
+                | "septima"
+                | "octavo"
+                | "octava"
+                | "noveno"
+                | "novena"
+                | "decimo"
+                | "decima"
+                | "undecimo"
+                | "duodecimo"
+                | "1ro"
+                | "1ra"
+                | "2do"
+                | "2da"
+                | "3ro"
+                | "3ra"
+                | "4to"
+                | "4ta"
+                | "5to"
+                | "5ta"
+                | "6to"
+                | "7mo"
+                | "8vo"
+                | "9no"
+                | "10mo"
+        )
+    };
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if matches!(
+            tok,
+            "jdo"
+                | "jzg"
+                | "tribunal"
+                | "corte"
+                | "promiscuo"
+                | "promiscua"
+                | "circuito"
+                | "municipal"
+                | "especializado"
+                | "especializada"
+                | "cto"
+                | "mpal"
+                | "pcto"
+                | "jpm"
+                | "jpc"
+                | "jpma"
+                | "jpca"
+                | "jpmv"
+                | "jpcv"
+                | "jpms"
+                | "jpmsa"
+                | "jpes"
+                | "epms"
+                | "penal"
+                | "ejecucion"
+                | "adolescentes"
+        ) {
+            return true;
+        }
+        if tok.starts_with('j')
+            && (3..=8).contains(&tok.len())
+            && tok.as_bytes()[1].is_ascii_digit()
+        {
+            return true;
+        }
+        if matches!(tok, "juzgado" | "juzgados") {
+            if let Some(&sig) = tokens.get(idx + 1) {
+                if es_ordinal_o_num_despacho(sig) || munis.contains(sig) {
+                    return true;
+                }
+                if matches!(sig, "de" | "en" | "del") {
+                    if let Some(&sig2) = tokens.get(idx + 2) {
+                        if munis.contains(sig2) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn predecir_knn_bm25(texto: &str, corpus: &[RegistroHistorico], k: usize) -> PrediccionKnn {
     predecir_knn_bm25_para_defensor(texto, corpus, k, None)
 }
@@ -587,6 +749,9 @@ fn actualizar_alias_para_defensor(
         return;
     }
 
+    let es_identidad = crate::patrones_abreviacion::es_identidad_alias(&entrada_norm, &canonico)
+        || normalizar_texto_sin_tildes(&entrada_norm) == normalizar_texto_sin_tildes(&canonico);
+
     let def_norm = defensor_clave
         .map(normalizar_clave_defensor)
         .unwrap_or_default();
@@ -629,6 +794,11 @@ fn actualizar_alias_para_defensor(
                 otro.ultima_actualizacion = ahora.to_string();
             }
         }
+    }
+
+    // No guardar auto-alias identidad en tabla_alias (después de penalizar competidores si los había)
+    if es_identidad {
+        return;
     }
 
     // Prioridad de búsqueda para evitar duplicados, fugas negativas y falsas promociones:
@@ -763,8 +933,19 @@ fn actualizar_preferencias_en_bloque(
     let pred_obs = prediccion.observaciones.to_lowercase();
     let fin_obs = final_usuario.observaciones.to_lowercase();
 
-    if pred_obs.contains("causas secundarias:") {
-        if fin_obs.contains("causas secundarias:") {
+    let pred_causas = pred_obs.contains("causas secundarias:");
+    let fin_causas = fin_obs.contains("causas secundarias:");
+    if pred_causas || fin_causas {
+        if pred_causas != fin_causas {
+            if fin_causas {
+                pref.incluir_causas_secundarias_beta =
+                    (pref.incluir_causas_secundarias_beta * 0.72).max(0.5);
+            } else {
+                pref.incluir_causas_secundarias_alpha =
+                    (pref.incluir_causas_secundarias_alpha * 0.72).max(0.5);
+            }
+        }
+        if fin_causas {
             pref.incluir_causas_secundarias_alpha += peso;
         } else {
             pref.incluir_causas_secundarias_beta += peso;
@@ -774,28 +955,25 @@ fn actualizar_preferencias_en_bloque(
             &mut pref.incluir_causas_secundarias_beta,
             MAX_ESS_PREF,
         );
-    } else if fin_obs.contains("causas secundarias:") {
-        pref.incluir_causas_secundarias_alpha += peso;
-        normalizar_ess_par(
-            &mut pref.incluir_causas_secundarias_alpha,
-            &mut pref.incluir_causas_secundarias_beta,
-            MAX_ESS_PREF,
-        );
     }
 
-    if pred_obs.contains("reprogramada para:") {
-        if fin_obs.contains("reprogramada para:") {
+    let pred_reprog = pred_obs.contains("reprogramada para:");
+    let fin_reprog = fin_obs.contains("reprogramada para:");
+    if pred_reprog || fin_reprog {
+        if pred_reprog != fin_reprog {
+            if fin_reprog {
+                pref.incluir_reprogramacion_beta =
+                    (pref.incluir_reprogramacion_beta * 0.72).max(0.5);
+            } else {
+                pref.incluir_reprogramacion_alpha =
+                    (pref.incluir_reprogramacion_alpha * 0.72).max(0.5);
+            }
+        }
+        if fin_reprog {
             pref.incluir_reprogramacion_alpha += peso;
         } else {
             pref.incluir_reprogramacion_beta += peso;
         }
-        normalizar_ess_par(
-            &mut pref.incluir_reprogramacion_alpha,
-            &mut pref.incluir_reprogramacion_beta,
-            MAX_ESS_PREF,
-        );
-    } else if fin_obs.contains("reprogramada para:") {
-        pref.incluir_reprogramacion_alpha += peso;
         normalizar_ess_par(
             &mut pref.incluir_reprogramacion_alpha,
             &mut pref.incluir_reprogramacion_beta,
@@ -1886,15 +2064,24 @@ impl MotorEstadisticoLocal {
             }
         }
 
-        let drift_realizada = local
-            .page_hinkley_campos
-            .get("realizada")
-            .or_else(|| base.page_hinkley_campos.get("realizada"))
+        let def_clave = defensor.map(normalizar_clave_defensor).unwrap_or_default();
+        let ph_local = if def_clave.is_empty() {
+            Some(&local.page_hinkley_campos)
+        } else {
+            local.page_hinkley_por_defensor.get(&def_clave)
+        };
+        let ph_base = if def_clave.is_empty() {
+            Some(&base.page_hinkley_campos)
+        } else {
+            base.page_hinkley_por_defensor.get(&def_clave)
+        };
+        let drift_realizada = ph_local
+            .and_then(|m| m.get("realizada"))
+            .or_else(|| ph_base.and_then(|m| m.get("realizada")))
             .is_some_and(|p| p.drift_detectado);
-        let drift_motivo = local
-            .page_hinkley_campos
-            .get("motivo")
-            .or_else(|| base.page_hinkley_campos.get("motivo"))
+        let drift_motivo = ph_local
+            .and_then(|m| m.get("motivo"))
+            .or_else(|| ph_base.and_then(|m| m.get("motivo")))
             .is_some_and(|p| p.drift_detectado);
 
         PrediccionLocalResumen {
@@ -2169,6 +2356,9 @@ pub struct EvaluacionConfianzaYSuficiencia {
 
 #[inline]
 fn sigmoide_calibrador(z: f64) -> f64 {
+    if !z.is_finite() {
+        return 0.5;
+    }
     1.0 / (1.0 + (-z.clamp(-20.0, 20.0)).exp())
 }
 
@@ -2448,9 +2638,13 @@ fn combinar_pesos_calibrador<const N: usize>(
             let n_def_aud = n_def as f64 / divisor_muestra;
             lam_d = n_def_aud / (n_def_aud + 6.0);
             for i in 0..N {
-                w[i] += lam_d * w_def[i];
+                if w_def[i].is_finite() {
+                    w[i] += lam_d * w_def[i];
+                }
             }
-            sesgo += lam_d * s_def;
+            if s_def.is_finite() {
+                sesgo += lam_d * s_def;
+            }
         }
     }
 
@@ -2463,9 +2657,13 @@ fn combinar_pesos_calibrador<const N: usize>(
         let n_glob_aud = n_glob as f64 / divisor_muestra;
         let lam_g = (n_glob_aud / (n_glob_aud + 10.0)) * (1.0 - lam_d);
         for i in 0..N {
-            w[i] += lam_g * w_glob[i];
+            if w_glob[i].is_finite() {
+                w[i] += lam_g * w_glob[i];
+            }
         }
-        sesgo += lam_g * s_glob;
+        if s_glob.is_finite() {
+            sesgo += lam_g * s_glob;
+        }
     }
 
     (w, sesgo)
@@ -2591,10 +2789,17 @@ pub fn evaluar_confianza_y_suficiencia(
         hist_calidad.max(cal_n_aud * acc_ratio * 0.65)
     };
     let factor_esceptico = ((ev_efectiva + 4.0) / (ev_efectiva + 12.0)).clamp(0.30, 1.0);
+    let ph_map = if def_clave.is_empty() {
+        Some(&local.page_hinkley_campos)
+    } else {
+        local.page_hinkley_por_defensor.get(&def_clave)
+    };
     let drift_critico = pred_local.is_some_and(|p| p.drift_realizada || p.drift_motivo)
-        || ["radicado", "juzgado", "realizada", "motivo"]
-            .iter()
-            .any(|c| local.page_hinkley_campos.get(*c).is_some_and(|ph| ph.drift_detectado));
+        || ph_map.is_some_and(|m| {
+            ["radicado", "juzgado", "realizada", "motivo"]
+                .iter()
+                .any(|c| m.get(*c).is_some_and(|ph| ph.drift_detectado))
+        });
     let mut confianza_global = if confianza_cruda >= 0.52 {
         0.52 + (confianza_cruda - 0.52) * factor_esceptico
     } else {
@@ -2657,20 +2862,44 @@ fn sgd_l2_delta<const N: usize>(
     feats: &[f64; N],
     target: f64,
     lr: f64,
-) {
+) -> f64 {
     if delta_w.len() != N {
         *delta_w = vec![0.0; N];
+    } else {
+        for w in delta_w.iter_mut() {
+            if !w.is_finite() {
+                *w = 0.0;
+            }
+        }
+    }
+    if !delta_b.is_finite() {
+        *delta_b = 0.0;
     }
     let mut z = sesgo_prior + *delta_b;
     for i in 0..N {
+        if !feats[i].is_finite() {
+            return f64::NAN;
+        }
         z += (priors[i] + delta_w[i]) * feats[i];
+    }
+    if !z.is_finite() || !target.is_finite() || !lr.is_finite() {
+        return f64::NAN;
     }
     let pred = sigmoide_calibrador(z);
     let err = target - pred;
-    *delta_b = (*delta_b * 0.995 + lr * err).clamp(-3.0, 3.0);
-    for i in 0..N {
-        delta_w[i] = (delta_w[i] * 0.992 + lr * err * feats[i]).clamp(-3.5, 3.5);
+    if pred.is_finite() && err.is_finite() {
+        let next_b = (*delta_b * 0.995 + lr * err).clamp(-3.0, 3.0);
+        if next_b.is_finite() {
+            *delta_b = next_b;
+        }
+        for i in 0..N {
+            let next_w = (delta_w[i] * 0.992 + lr * err * feats[i]).clamp(-3.5, 3.5);
+            if next_w.is_finite() {
+                delta_w[i] = next_w;
+            }
+        }
     }
+    pred
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2742,9 +2971,22 @@ pub fn actualizar_calibrador_en_memoria(
     let target_suf = if es_subible { 1.0 } else { 0.0 };
 
     let aplicar_a = |cal: &mut CalibradorOnline, lr_c: f64, lr_s: f64| {
+        if !cal.sum_brier_conf.is_finite() {
+            cal.sum_brier_conf = 0.0;
+        }
+        if !cal.sum_brier_suf.is_finite() {
+            cal.sum_brier_suf = 0.0;
+        }
+        for b in 0..5 {
+            if !cal.bins_pred_sum[b].is_finite() || !cal.bins_obs_sum[b].is_finite() {
+                cal.bins_pred_sum[b] = 0.0;
+                cal.bins_obs_sum[b] = 0.0;
+                cal.bins_count[b] = 0;
+            }
+        }
         if !feats_conf_lista.is_empty() {
             for (fc, tgt, factor_lr) in &feats_conf_lista {
-                sgd_l2_delta(
+                let pred_c = sgd_l2_delta(
                     &mut cal.pesos_confianza,
                     &mut cal.sesgo_confianza,
                     &PRIOR_PESOS_CONFIANZA,
@@ -2753,10 +2995,26 @@ pub fn actualizar_calibrador_en_memoria(
                     *tgt,
                     lr_c * *factor_lr,
                 );
-                cal.muestras_confianza = cal.muestras_confianza.saturating_add(1);
+                let brier = (pred_c - *tgt).powi(2);
+                if pred_c.is_finite() && tgt.is_finite() && brier.is_finite() {
+                    let bin = ((pred_c.clamp(0.0, 1.0) * 5.0).floor() as usize).clamp(0, 4);
+                    let next_pred_sum = cal.bins_pred_sum[bin] + pred_c;
+                    let next_obs_sum = cal.bins_obs_sum[bin] + *tgt;
+                    let next_brier_sum = cal.sum_brier_conf + brier;
+                    if next_pred_sum.is_finite()
+                        && next_obs_sum.is_finite()
+                        && next_brier_sum.is_finite()
+                    {
+                        cal.bins_pred_sum[bin] = next_pred_sum;
+                        cal.bins_obs_sum[bin] = next_obs_sum;
+                        cal.bins_count[bin] = cal.bins_count[bin].saturating_add(1);
+                        cal.sum_brier_conf = next_brier_sum;
+                        cal.muestras_confianza = cal.muestras_confianza.saturating_add(1);
+                    }
+                }
             }
         }
-        sgd_l2_delta(
+        let pred_s = sgd_l2_delta(
             &mut cal.pesos_suficiencia,
             &mut cal.sesgo_suficiencia,
             &PRIOR_PESOS_SUFICIENCIA,
@@ -2765,7 +3023,15 @@ pub fn actualizar_calibrador_en_memoria(
             target_suf,
             lr_s,
         );
-        cal.muestras_suficiencia = cal.muestras_suficiencia.saturating_add(1);
+        let brier_s = (pred_s - target_suf).powi(2);
+        if pred_s.is_finite() && target_suf.is_finite() && brier_s.is_finite() {
+            let next_brier_suf = cal.sum_brier_suf + brier_s;
+            if next_brier_suf.is_finite() {
+                cal.sum_brier_suf = next_brier_suf;
+                cal.eval_n = cal.eval_n.saturating_add(1);
+                cal.muestras_suficiencia = cal.muestras_suficiencia.saturating_add(1);
+            }
+        }
         cal.ultima_actualizacion = ahora.to_string();
     };
 
@@ -3160,8 +3426,8 @@ mod tests {
             );
         }
         assert_eq!(
-            resolver_alias_exacto_validado(&mem_lim, "juzgado", "Juzgado 3 Circuito Penal", 0.35).as_deref(),
-            Some("Juzgado 3 Circuito Penal")
+            resolver_alias_exacto_validado(&mem_lim, "juzgado", "Juzgado 3 Circuito Penal", 0.35),
+            None
         );
 
         let cands = seleccionar_candidatos_prompt(
@@ -4160,13 +4426,16 @@ mod tests {
             &PreferenciasEstilo::default(),
             Some(def),
         );
-        mem.page_hinkley_campos.insert(
-            "juzgado".into(),
-            crate::aprendizaje::EstadoPageHinkley {
-                drift_detectado: true,
-                ..Default::default()
-            },
-        );
+        mem.page_hinkley_por_defensor
+            .entry(def_clave)
+            .or_default()
+            .insert(
+                "juzgado".into(),
+                crate::aprendizaje::EstadoPageHinkley {
+                    drift_detectado: true,
+                    ..Default::default()
+                },
+            );
         let eval_con_drift = evaluar_confianza_y_suficiencia(
             &base,
             &mem,
@@ -4182,5 +4451,162 @@ mod tests {
             eval_con_drift.confianza_global,
             eval_sin_drift.confianza_global
         );
+    }
+
+    #[test]
+    fn test_m1_identidad_alias_fast_decay_indicio_especifico_y_calibrador_brier() {
+        // 1) Bloqueo de alias identidad (entrada == canonico)
+        let mut mem = MemoriaAprendizaje::default();
+        actualizar_alias_para_defensor(
+            &mut mem,
+            "juzgado",
+            "Juzgado 1 Penal Municipal",
+            "Juzgado 1 Penal Municipal",
+            true,
+            "2026-12-01T10:00:00Z",
+            Some("Dra. Ana Prueba"),
+        );
+        assert!(
+            mem.tabla_alias.is_empty(),
+            "Alias identidad no debe guardarse en tabla_alias"
+        );
+
+        // 2) Fast-decay unificado (* 0.72) en actualizar_preferencias_en_bloque
+        let mut pref = PreferenciasEstilo {
+            incluir_reprogramacion_alpha: 6.0,
+            incluir_reprogramacion_beta: 1.0,
+            incluir_causas_secundarias_alpha: 6.0,
+            incluir_causas_secundarias_beta: 1.0,
+            ..Default::default()
+        };
+        let pred_obs = AudienciaInput {
+            observaciones: "Reprogramada para: 20/12/2026; Causas secundarias: INPEC".into(),
+            ..Default::default()
+        };
+        let fin_obs = AudienciaInput {
+            observaciones: "Aplazada por Fiscalía".into(),
+            ..Default::default()
+        };
+        actualizar_preferencias_en_bloque(&mut pref, "Aplazada", &pred_obs, &fin_obs, 1.0);
+        // 6.0 * 0.72 = 4.32, beta = 2.0 -> ambos decaen respecto a 6.0 / (6.0 + 2.0) = 0.75
+        assert!(
+            pref.incluir_reprogramacion_alpha < 5.0,
+            "Fast-decay debe aplicarse en reprogramada para: alpha={}",
+            pref.incluir_reprogramacion_alpha
+        );
+        assert!(
+            pref.incluir_causas_secundarias_alpha < 5.0,
+            "Fast-decay debe aplicarse en causas secundarias: alpha={}",
+            pref.incluir_causas_secundarias_alpha
+        );
+
+        // 3) Indicio específico distingue mención genérica "juzgado" vs calificador/número
+        assert!(texto_contiene_indicio_juzgado("Me conecté al juzgado"));
+        assert!(!texto_contiene_indicio_juzgado_especifico(
+            "Me conecté al juzgado"
+        ));
+        assert!(texto_contiene_indicio_juzgado_especifico(
+            "Me conecté al juzgado 2"
+        ));
+        assert!(texto_contiene_indicio_juzgado_especifico(
+            "Audiencia ante el juzgado de Valledupar"
+        ));
+
+        // 4) Acumulación de Brier/ECE pre-actualización en CalibradorOnline
+        let mut mem_cal = MemoriaAprendizaje::default();
+        let aud = AudienciaInput {
+            radicado: "200016001075202600001 JUAN PEREZ".into(),
+            tipo: "Audiencia concentrada".into(),
+            fecha: "10/12/2026".into(),
+            hora: "09:00".into(),
+            juzgado: "Juzgado 1 Penal Municipal".into(),
+            realizada: "SI".into(),
+            motivo: String::new(),
+            observaciones: String::new(),
+        };
+        actualizar_calibrador_en_memoria(
+            &mut mem_cal,
+            "Audiencia concentrada 200016001075202600001 JUAN PEREZ en Juzgado 1 Penal Municipal 09:00",
+            &aud,
+            &aud,
+            &[],
+            None,
+            "ana prueba",
+            "2026-12-01T10:00:00Z",
+            true,
+        );
+        let cal_def = &mem_cal.calibradores_por_defensor["ana prueba"];
+        assert_eq!(cal_def.eval_n, 1);
+        assert_eq!(cal_def.bins_count.iter().sum::<u64>(), 8);
+        assert!(cal_def.sum_brier_conf >= 0.0 && cal_def.sum_brier_conf <= 8.0);
+        assert!(cal_def.sum_brier_suf >= 0.0 && cal_def.sum_brier_suf <= 1.0);
+    }
+
+    #[test]
+    fn test_gate2_calibrador_online_guarda_no_finitos() {
+        // 1) sgd_l2_delta rechaza features no finitos sin contaminar pesos y sanea pesos previos NaN
+        let mut dw = vec![f64::NAN; N_FEATS_SUFICIENCIA];
+        let mut db = f64::INFINITY;
+        let mut bad_feats = [0.0; N_FEATS_SUFICIENCIA];
+        bad_feats[0] = f64::NAN;
+        let pred_bad = sgd_l2_delta(
+            &mut dw,
+            &mut db,
+            &PRIOR_PESOS_SUFICIENCIA,
+            PRIOR_SESGO_SUFICIENCIA,
+            &bad_feats,
+            1.0,
+            0.2,
+        );
+        assert!(!pred_bad.is_finite());
+        assert!(db.is_finite());
+        assert!(dw.iter().all(|v| v.is_finite()));
+
+        // 2) actualizar_calibrador_en_memoria sanea y protege Brier/ECE contra NaN/Infinity
+        let mut mem = MemoriaAprendizaje::default();
+        mem.calibrador_confianza = CalibradorOnline {
+            pesos_confianza: vec![f64::NAN; N_FEATS_CONFIANZA],
+            sesgo_confianza: f64::NAN,
+            pesos_suficiencia: vec![f64::INFINITY; N_FEATS_SUFICIENCIA],
+            sesgo_suficiencia: f64::NEG_INFINITY,
+            sum_brier_conf: f64::NAN,
+            sum_brier_suf: f64::INFINITY,
+            bins_pred_sum: [f64::NAN, 0.0, f64::INFINITY, 0.0, 0.0],
+            bins_obs_sum: [0.0, f64::NEG_INFINITY, 0.0, 0.0, 0.0],
+            bins_count: [1, 1, 1, 0, 0],
+            ..Default::default()
+        };
+        let aud = AudienciaInput {
+            radicado: "200016001075202600001 JUAN PEREZ".into(),
+            tipo: "Audiencia concentrada".into(),
+            fecha: "10/12/2026".into(),
+            hora: "09:00".into(),
+            juzgado: "Juzgado 1 Penal Municipal".into(),
+            realizada: "SI".into(),
+            motivo: String::new(),
+            observaciones: String::new(),
+        };
+        actualizar_calibrador_en_memoria(
+            &mut mem,
+            "Audiencia concentrada 200016001075202600001 JUAN PEREZ en Juzgado 1 Penal Municipal 09:00",
+            &aud,
+            &aud,
+            &[],
+            None,
+            "ana prueba",
+            "2026-12-06T12:00:00Z",
+            true,
+        );
+        let cal = &mem.calibrador_confianza;
+        assert!(cal.sum_brier_conf.is_finite());
+        assert!(cal.sum_brier_suf.is_finite());
+        assert!(cal.sesgo_confianza.is_finite());
+        assert!(cal.sesgo_suficiencia.is_finite());
+        assert!(cal.pesos_confianza.iter().all(|v| v.is_finite()));
+        assert!(cal.pesos_suficiencia.iter().all(|v| v.is_finite()));
+        assert!(cal.bins_pred_sum.iter().all(|v| v.is_finite()));
+        assert!(cal.bins_obs_sum.iter().all(|v| v.is_finite()));
+        let json = serde_json::to_string(cal).unwrap();
+        assert!(!json.contains("null"), "CalibradorOnline no debe serializar null: {}", json);
     }
 }

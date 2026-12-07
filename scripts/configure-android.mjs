@@ -56,6 +56,7 @@ import android.provider.MediaStore
 import android.util.Base64
 import android.view.View
 import android.webkit.JavascriptInterface
+import android.webkit.WebSettings
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
@@ -74,6 +75,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MainActivity : TauriActivity() {
   private var activeWebView: WebView? = null
   private var isLightTheme: Boolean = false
+  private var isInBackground: Boolean = false
   private var pendingGoogleAuthPayload: String? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -126,6 +128,12 @@ class MainActivity : TauriActivity() {
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     activeWebView = webView
+    webView.settings.apply {
+      allowFileAccess = false
+      allowContentAccess = false
+      mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+      setGeolocationEnabled(false)
+    }
     webView.setBackgroundColor(themeBackgroundColor(isLightTheme))
     webView.addJavascriptInterface(LokusAndroidBridge(), "LokusAndroid")
     val pending = pendingGoogleAuthPayload
@@ -147,16 +155,23 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
+    isInBackground = false
     notifyJsLifecycle("__lokusOnAppResume")
   }
 
   override fun onPause() {
-    notifyJsLifecycle("__lokusOnAppBackground")
+    if (!isInBackground) {
+      isInBackground = true
+      notifyJsLifecycle("__lokusOnAppBackground")
+    }
     super.onPause()
   }
 
   override fun onStop() {
-    notifyJsLifecycle("__lokusOnAppBackground")
+    if (!isInBackground) {
+      isInBackground = true
+      notifyJsLifecycle("__lokusOnAppBackground")
+    }
     super.onStop()
   }
 
@@ -476,11 +491,8 @@ function readCompileSdk() {
   return match ? match[1] : "35";
 }
 
-function patchAndroidManifest() {
-  if (!fs.existsSync(MANIFEST_PATH)) {
-    throw new Error(`No se encontró ${MANIFEST_PATH}`);
-  }
-  let xml = fs.readFileSync(MANIFEST_PATH, "utf8");
+function applyManifestPatch(rawXml) {
+  let xml = rawXml;
   if (!xml.includes("android:windowSoftInputMode=")) {
     xml = xml.replace(
       /(<activity\b[^>]*android:name="\.MainActivity")/,
@@ -497,6 +509,11 @@ function patchAndroidManifest() {
     xml = xml.replace(
       /(<activity\b[^>]*android:name="\.MainActivity")/,
       '$1\n            android:launchMode="singleTask"'
+    );
+  } else {
+    xml = xml.replace(
+      /android:launchMode="[^"]*"/,
+      'android:launchMode="singleTask"'
     );
   }
 
@@ -523,11 +540,19 @@ function patchAndroidManifest() {
     xml = xml.replace("</activity>", `${oauthIntentBlock}        </activity>`);
   }
 
+  return xml;
+}
+
+function patchAndroidManifest() {
+  if (!fs.existsSync(MANIFEST_PATH)) {
+    throw new Error(`No se encontró ${MANIFEST_PATH}`);
+  }
+  const xml = applyManifestPatch(fs.readFileSync(MANIFEST_PATH, "utf8"));
   fs.writeFileSync(MANIFEST_PATH, xml, "utf8");
 }
 
-function patchBuildGradleSigning() {
-  let gradle = fs.readFileSync(APP_GRADLE_PATH, "utf8");
+function applyBuildGradleSigningPatch(rawGradle) {
+  let gradle = rawGradle;
 
   // Eliminar bloques previos si existieran para garantizar idempotencia
   gradle = gradle.replace(
@@ -535,7 +560,7 @@ function patchBuildGradleSigning() {
     ""
   );
   gradle = gradle.replace(
-    /[ \t]*\/\/ LOKUS_SIGNING_ASSIGN_START[\s\S]*?\/\/ LOKUS_SIGNING_ASSIGN_END\r?\n?/g,
+    /\r?\n[ \t]*\/\/ LOKUS_SIGNING_ASSIGN_START[\s\S]*?\/\/ LOKUS_SIGNING_ASSIGN_END/g,
     ""
   );
 
@@ -575,7 +600,104 @@ function patchBuildGradleSigning() {
     `        getByName("release") {${signingAssignBlock}`
   );
 
+  return gradle;
+}
+
+function patchBuildGradleSigning() {
+  const gradle = applyBuildGradleSigningPatch(fs.readFileSync(APP_GRADLE_PATH, "utf8"));
   fs.writeFileSync(APP_GRADLE_PATH, gradle, "utf8");
+}
+
+function checkAndroidConfig() {
+  const errors = [];
+  const assertContains = (haystack, needle, label) => {
+    if (!haystack.includes(needle)) {
+      errors.push(`Falta ${label}: ${needle}`);
+    }
+  };
+
+  // 1. Verificar plantilla MainActivity.kt (seguridad WebView, ciclo de vida e insets)
+  assertContains(MAIN_ACTIVITY_KT, "import android.webkit.WebSettings", "import WebSettings");
+  assertContains(MAIN_ACTIVITY_KT, "allowFileAccess = false", "WebView allowFileAccess");
+  assertContains(MAIN_ACTIVITY_KT, "allowContentAccess = false", "WebView allowContentAccess");
+  assertContains(
+    MAIN_ACTIVITY_KT,
+    "mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW",
+    "WebView mixedContentMode"
+  );
+  assertContains(MAIN_ACTIVITY_KT, "setGeolocationEnabled(false)", "WebView geolocation disabled");
+  assertContains(MAIN_ACTIVITY_KT, "private var isInBackground: Boolean = false", "bandera isInBackground");
+  assertContains(MAIN_ACTIVITY_KT, "isInBackground = false", "reinicio isInBackground en onResume");
+  assertContains(MAIN_ACTIVITY_KT, "if (!isInBackground)", "guarda anti-duplicado de background");
+  assertContains(MAIN_ACTIVITY_KT, "WindowInsetsCompat.Type.ime()", "soporte IME en insets");
+  assertContains(MAIN_ACTIVITY_KT, "WindowInsetsCompat.CONSUMED", "consumo limpio de insets");
+  assertContains(MAIN_ACTIVITY_KT, "LokusAndroidBridge", "puente JS nativo");
+  assertContains(PROGUARD_LOKUS, "LokusAndroidBridge", "regla ProGuard");
+  assertContains(FILE_PATHS_CONTENT, 'path="exports/"', "ruta FileProvider exports");
+
+  // 2. Verificar idempotencia de parches sobre AndroidManifest.xml y build.gradle.kts
+  const sampleManifest = `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+        </activity>
+    </application>
+</manifest>
+`;
+  const manifestOnce = applyManifestPatch(sampleManifest);
+  const manifestTwice = applyManifestPatch(manifestOnce);
+  if (manifestOnce !== manifestTwice) {
+    errors.push("applyManifestPatch no es idempotente.");
+  }
+  assertContains(manifestTwice, 'android:windowSoftInputMode="adjustResize"', "windowSoftInputMode");
+  assertContains(manifestTwice, 'android:launchMode="singleTask"', "launchMode");
+  assertContains(manifestTwice, `android:scheme="${PACKAGE_NAME}"`, "esquema OAuth Android");
+
+  const sampleGradle = `android {
+    compileSdk = 35
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = true
+        }
+    }
+}
+`;
+  const gradleOnce = applyBuildGradleSigningPatch(sampleGradle);
+  const gradleTwice = applyBuildGradleSigningPatch(gradleOnce);
+  if (gradleOnce !== gradleTwice) {
+    errors.push("applyBuildGradleSigningPatch no es idempotente.");
+  }
+  assertContains(gradleTwice, "LOKUS_SIGNING_CONFIG_START", "bloque signingConfig");
+  assertContains(gradleTwice, "LOKUS_SIGNING_ASSIGN_START", "asignación signingConfig release");
+
+  // 3. Si src-tauri/gen/android existe localmente, validar idempotencia sin modificar archivos
+  const hasLocalAndroid = fs.existsSync(APP_GRADLE_PATH) && fs.existsSync(MANIFEST_PATH);
+  if (hasLocalAndroid) {
+    const localManifestOnce = applyManifestPatch(fs.readFileSync(MANIFEST_PATH, "utf8"));
+    const localManifestTwice = applyManifestPatch(localManifestOnce);
+    if (localManifestOnce !== localManifestTwice) {
+      errors.push("El AndroidManifest.xml local falla idempotencia al re-parchear.");
+    }
+    const localGradleOnce = applyBuildGradleSigningPatch(fs.readFileSync(APP_GRADLE_PATH, "utf8"));
+    const localGradleTwice = applyBuildGradleSigningPatch(localGradleOnce);
+    if (localGradleOnce !== localGradleTwice) {
+      errors.push("El app/build.gradle.kts local falla idempotencia al re-parchear.");
+    }
+  }
+
+  if (errors.length > 0) {
+    for (const err of errors) {
+      console.error(`[configure-android --check] ERROR: ${err}`);
+    }
+    process.exit(1);
+  }
+
+  const localNote = hasLocalAndroid
+    ? "proyecto local gen/android presente e idempotente"
+    : "sin gen/android local (plantillas y parches validados)";
+  console.log(`[configure-android --check] OK (${localNote}).`);
 }
 
 function configureAndroid() {
@@ -599,7 +721,9 @@ function configureAndroid() {
 }
 
 const args = process.argv.slice(2);
-if (args.includes("--print-compile-sdk")) {
+if (args.includes("--check")) {
+  checkAndroidConfig();
+} else if (args.includes("--print-compile-sdk")) {
   process.stdout.write(readCompileSdk());
 } else {
   configureAndroid();

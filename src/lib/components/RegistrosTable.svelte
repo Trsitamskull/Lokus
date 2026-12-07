@@ -47,8 +47,10 @@
         <Search size={14} />
       </span>
       <input
+        id="registros-busqueda-input"
         type="search"
         class="input search-input"
+        aria-label="Buscar registros"
         bind:value={filtroBusqueda}
         autocorrect="off"
         spellcheck="false"
