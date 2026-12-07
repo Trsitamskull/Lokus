@@ -1,6 +1,12 @@
 # Bitácora de Progreso — Lokus (`docs/memory/`)
 
-> Registro cronológico inverso de cambios verificados (`v5.5.0`, cubriendo autoaprendizaje IA, UI/Android, seguridad, CI/release y pruebas).
+> Registro cronológico inverso de cambios verificados (`v6.0.0`, cubriendo autoaprendizaje IA, UI/Android, seguridad, CI/release y pruebas).
+
+---
+
+## `2026-12-06` — Lanzamiento Oficial `v6.0.0`
+- **Publicación oficial:** Versión sincronizada `5.5.0` → `6.0.0` en `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `CHANGELOG.md`, `AGENTS.md`, `docs/memory/PROJECT_CONTEXT.md` y `docs/DISTRIBUCION_Y_RELEASE.md`.
+- **Verificación y release:** Ejecución completa de verificación local (`npm run build`, `audit_ui.py`, `npm run test:ui`, `check_suite.mjs`, `configure-android.mjs --check`, `cargo test --offline`) antes de etiquetar `v6.0.0` y publicar en `rust-tauri` y `main`.
 
 ---
 

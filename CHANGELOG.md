@@ -1,5 +1,23 @@
 # Historial de Versiones (Lokus)
 
+## [6.0.0] - 2026-12-06
+
+### Primera versión oficial de producción (Escritorio Linux/Windows y Android ARM64)
+- Lanzamiento oficial de **Lokus — Gestor de Audiencias Judiciales** con endurecimiento de seguridad, calibración verificable de IA, mejoras de productividad/UI y flujo CI/CD completo con sumas SHA-256 por plataforma.
+
+### Mejoras en entrenamiento y autoaprendizaje de IA
+- **Medición causal fiel y compuertas anti-alucinación:** Captura temprana de la respuesta cruda del modelo antes del arbitraje por priors/alias, candados estrictos al sugerir hábitos de tipo/juzgado, conexión causal de `mantener_cto` y normalización contextual de `SE FIJO`.
+- **Aislamiento estricto por defensor:** Detector de deriva (`Page-Hinkley`), reglas base clonadas (`base-*`), retracción de abreviaciones y reglas retiradas (`tombstones`) aislados por ámbito para evitar contaminación entre defensores.
+- **Confirmación de duplicados y sincronización limpia:** El botón **«Sí, duplicado»** en Masivos registra preferencias sin inflar aciertos ni distorsionar la calibración; además se integró inducción/consolidación en segundo plano para Masivos, fusión idempotente entre dispositivos y telemetría empírica **Brier Score / ECE**.
+
+### Mejoras en interfaz y experiencia de uso
+- **Productividad y accesibilidad:** Banner de bienvenida en primer uso sin planillas, atajo global `Ctrl+K` para buscar rápido en *Registros*, aviso de confirmación antes de descartar cambios sin guardar, restauración de foco al cerrar diálogos (`<dialog>`) y panel de calibración Brier/ECE en *Inteligencia Artificial y Aprendizaje*.
+- **Experiencia móvil en Android:** Adaptación reactiva al teclado virtual (`--ime-inset`), centrado automático del campo enfocado y prevención de rebote vertical (`overscroll-behavior-y: none`).
+
+### Seguridad, estabilidad y distribución multiplataforma
+- **Instancia única en escritorio y endurecimiento de seguridad:** Candado nativo en escritorio para evitar abrir dos ventanas simultáneas y proteger archivos locales, política CSP estricta sin scripts inline (`public/theme-init.js`) y endurecimiento de `WebView` en Android.
+- **Empaquetado, pruebas y checksums:** Perfil `release` optimizado, nuevo flujo de Integración Continua (`ci.yml`), compuerta bloqueante de pruebas antes de cada compilación oficial, generación de `SHA256SUMS-linux.txt`, `SHA256SUMS-windows.txt` y `SHA256SUMS-android.txt`, y guía en `docs/DISTRIBUCION_Y_RELEASE.md`.
+
 ## [5.5.0] - 2026-12-01
 
 ### Nuevas funciones
