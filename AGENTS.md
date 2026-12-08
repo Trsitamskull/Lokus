@@ -23,13 +23,14 @@ Este documento constituye la memoria persistente, la especificación operativa y
 
 | Categoría | Especificación del proyecto |
 | :--- | :--- |
-| **Nombre de la aplicación** | **Lokus — Gestor de Audiencias Judiciales** (`v6.0.0` en rama `rust-tauri` / `v2.0` en rama `legacy-python`) |
+| **Nombre de la aplicación** | **Lokus — Gestor de Audiencias Judiciales** (`v6.1.0` en rama `rust-tauri` / `v2.0` en rama `legacy-python`) |
 | **Pila tecnológica activa (`rust-tauri`)** | **Backend:** Rust 2021 + Tauri v2 (`umya-spreadsheet`, `reqwest` con `rustls-tls`, `tokio`, `serde`, `chrono`, `regex`, `pdf-extract`, `zip`, `quick-xml`, `base64`, `flate2`)<br>**Frontend:** Svelte 5 (Runes: `$state`, `$derived`, `$effect`, `$props`, `$bindable`) + Vite 6 + CSS Variables nativas (puerto dev `5173`) |
 | **Pila tecnológica legado (`legacy-python`)** | Python 3 + `flet==1.1.2` (`flet-desktop==1.1.2`, `flet-cli==1.1.2`) + `openpyxl==3.1.2` + `openai==1.98.0` |
 | **Proveedores de IA soportados** | **OpenAI** (`gpt-5-mini`, `gpt-4o-mini`, `gpt-4o`) y **Google Gemini** (`gemini-2.5-flash`, `gemini-2.0-flash`) para autocompletado de formulario a partir de texto libre |
 | **Comando de instalación** | `npm install` (frontend) y resolución automática de crates con `cargo` en `src-tauri/` |
 | **Comando de inicio / desarrollo** | `npm run tauri dev` (en rama `rust-tauri`) / `./.lokusvenv/bin/python3 main.py` (en rama `legacy-python`) |
 | **Comando de pruebas** | `npm run build && cargo test --manifest-path src-tauri/Cargo.toml --offline`, `npm run test:ui`, `node tests/e2e_ingesta/check_suite.mjs`, `node scripts/configure-android.mjs --check` |
+| **Higiene de disco obligatoria** | Medir `df -h . && du -sh src-tauri/target* 2>/dev/null` al iniciar y al cerrar cada sesión de builds/tests; iterar con `cargo check --manifest-path src-tauri/Cargo.toml --offline`; ejecutar `npm run clean:rust` si `target/debug` > `6–8 GB` o antes de entregar; limpiar `test-results/`, `playwright-report/` y `/tmp/lokus_*` |
 | **Gestión de configuración y secretos** | `config/settings.json` (rama Rust) y `config/config.py` (rama Python). **Ambos ignorados en `.gitignore`; prohibido subir claves a Git** |
 
 ### 2.2 Estructura de directorios y responsabilidades
@@ -163,8 +164,10 @@ Cuando el desarrollador deje comentarios `// TODO (AI): ...` o marque una funci�
 3. ¿Pasan todas las pruebas (`npm run build && cargo test --manifest-path src-tauri/Cargo.toml --offline`, `audit_ui.py`, `npm run test:ui`, `node tests/e2e_ingesta/check_suite.mjs` y `node scripts/configure-android.mjs --check`) sin advertencias críticas?
 4. ¿Están libres de API Keys todos los archivos rastreados por Git?
 5. ¿Se consultó y actualizó [`docs/memory/`](docs/memory/INDEX.md) (incluida una entrada en `PROGRESS_LOG.md` y el estado de dominio correspondiente) tras el cambio?
-6. **Higiene de disco en `src-tauri/target`:**
-   - Usar `cargo check` en lugar de `cargo build` cuando solo se valide compilación/tipos.
-   - No cambiar `CARGO_TARGET_DIR` ni `RUSTFLAGS` ad hoc entre ejecuciones (genera cachés duplicadas en `target/debug/build/`).
-   - No correr `cargo test` tras cada micro-edición trivial; agrupar cambios coherentes y validar al cierre de cada bloque.
-   - Si `src-tauri/target/debug` supera `~8-10 GB` o tras cambiar versión/dependencias en `Cargo.toml`, ejecutar `npm run clean:rust` (`cargo clean -p lokus-audiencias --profile dev`, que limpia solo `debug` del crate propio sin borrar dependencias, builds `release` ni el target de Android).
+6. **Higiene obligatoria de disco y artefactos (`src-tauri/target` y temporales):**
+   - **Al iniciar y al cerrar** cualquier sesión con builds o pruebas: inspeccionar `df -h . && du -sh src-tauri/target* 2>/dev/null`.
+   - Usar `cargo check --manifest-path src-tauri/Cargo.toml --offline` en lugar de `cargo build` durante iteración para validar sintaxis/tipos.
+   - No cambiar `CARGO_TARGET_DIR`, `RUSTFLAGS` ni crear perfiles paralelos ad hoc entre ejecuciones (evita duplicar cachés en `target/debug/build/`).
+   - No correr `cargo test` tras cada micro-edición trivial; agrupar cambios por bloque coherente y validar al cierre de cada hito.
+   - Si `src-tauri/target/debug` supera `6–8 GB` (o tras cambiar versión/dependencias en `Cargo.toml`, o antes de cerrar la entrega si creció), ejecutar `npm run clean:rust` (`cargo clean -p lokus-audiencias --profile dev`, que limpia solo `debug` del crate propio sin borrar dependencias, builds `release` ni el target `aarch64-linux-android`).
+   - Eliminar artefactos transitorios de prueba (`test-results/`, `playwright-report/`, `/tmp/lokus_*` y `dist/` temporal si aplica) antes de concluir la tarea.

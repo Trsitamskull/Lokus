@@ -642,29 +642,178 @@ pub(crate) fn texto_indica_no_instalacion(texto_norm: &str) -> bool {
     false
 }
 
-/// Extrae secuencias numéricas de >= 6 dígitos (ignorando guiones/puntos/barras internos como 11001-60-00000-2025-00001-00).
+/// Compara dos cadenas numéricas de radicado tolerando equivalencia CUI de 21 vs 23 dígitos terminados en `"00"`.
+pub fn equiv_cui(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    (a.len() == 23 && a.ends_with("00") && b.len() == 21 && &a[..21] == b)
+        || (b.len() == 23 && b.ends_with("00") && a.len() == 21 && &b[..21] == a)
+}
+
+/// Extrae secuencias numéricas de >= 6 dígitos (ignorando guiones/puntos/barras internos y espacios alrededor de separadores,
+/// así como CUIs de 18..=23 dígitos separados por espacios como `"20001 60 0107520205087100"`).
 pub fn extraer_numeros_radicado(texto: &str) -> Vec<String> {
     let mut numeros = Vec::new();
     let mut actual = String::new();
+    let chars: Vec<char> = texto.chars().collect();
+    let mut i = 0usize;
 
-    for ch in texto.chars() {
+    while i < chars.len() {
+        let ch = chars[i];
         if ch.is_ascii_digit() {
             actual.push(ch);
+            i += 1;
         } else if matches!(ch, '-' | '.' | '/') && !actual.is_empty() {
-            // Mantener dígitos unidos cuando están separados por guion/punto/barra
-            continue;
+            // Saltar espacios opcionales tras el separador si continúa otro dígito
+            let mut j = i + 1;
+            while j < chars.len() && matches!(chars[j], ' ' | '\t') {
+                j += 1;
+            }
+            if j < chars.len() && chars[j].is_ascii_digit() {
+                i = j;
+                continue;
+            }
+            if actual.len() >= 6 && !numeros.contains(&actual) {
+                numeros.push(actual.clone());
+            }
+            actual.clear();
+            i += 1;
+        } else if matches!(ch, ' ' | '\t') && !actual.is_empty() {
+            // Tolerar espacios antes de un separador interno ("20001 - 60 - 01075")
+            let mut j = i + 1;
+            while j < chars.len() && matches!(chars[j], ' ' | '\t') {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], '-' | '.' | '/') {
+                let mut k = j + 1;
+                while k < chars.len() && matches!(chars[k], ' ' | '\t') {
+                    k += 1;
+                }
+                if k < chars.len() && chars[k].is_ascii_digit() {
+                    i = k;
+                    continue;
+                }
+            }
+            if actual.len() >= 6 && !numeros.contains(&actual) {
+                numeros.push(actual.clone());
+            }
+            actual.clear();
+            i += 1;
         } else {
             if actual.len() >= 6 && !numeros.contains(&actual) {
                 numeros.push(actual.clone());
             }
             actual.clear();
+            i += 1;
         }
     }
     if actual.len() >= 6 && !numeros.contains(&actual) {
         numeros.push(actual);
     }
 
+    let cuis_spans = extraer_cuis_compuestos_con_spans(texto);
+    if !cuis_spans.is_empty() {
+        let mut cuis_compuestos: Vec<String> = Vec::new();
+        for (_, _, cui) in cuis_spans {
+            if !cuis_compuestos.contains(&cui) {
+                cuis_compuestos.push(cui.clone());
+            }
+            if !numeros.contains(&cui) {
+                numeros.push(cui);
+            }
+        }
+        numeros.retain(|n| n.len() >= 18 || !cuis_compuestos.iter().any(|c| c.contains(n.as_str())));
+    }
+
     numeros
+}
+
+fn tiene_estructura_cui_colombiano(joined: &str, seg_lens: &[usize]) -> bool {
+    if !(18..=23).contains(&joined.len()) || !joined.is_ascii() {
+        return false;
+    }
+    if seg_lens.len() >= 4 && seg_lens.iter().all(|&l| l == 5) {
+        return false;
+    }
+    let b = joined.as_bytes();
+    let max_off = b.len().saturating_sub(5).min(14);
+    (10..=max_off).any(|off| {
+        std::str::from_utf8(&b[off..off + 4])
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_some_and(|anio| (1990..=2050).contains(&anio))
+    })
+}
+
+/// Detecta spans `(start_byte, end_byte, cui_digits)` de CUIs compuestos separados por espacios/guiones/puntos
+/// (ej. `"20001 60 01075-2020-50871-00"`, `"2000160 01075 2020 50871 00"`), evitando fusiones fantasma.
+pub(crate) fn extraer_cuis_compuestos_con_spans(texto: &str) -> Vec<(usize, usize, String)> {
+    let bytes = texto.as_bytes();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            runs.push((start, i));
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut r = 0usize;
+    while r < runs.len() {
+        let (s0, e0) = runs[r];
+        let len0 = e0 - s0;
+        // CUI continuo (18..=23 dígitos)
+        if (18..=23).contains(&len0) {
+            out.push((s0, e0, texto[s0..e0].to_string()));
+            r += 1;
+            continue;
+        }
+        // Inicio compuesto (5..=7 dígitos): no comenzar en medio de otro token alfanumérico
+        let prev_ok = s0 == 0 || !bytes[s0 - 1].is_ascii_alphanumeric();
+        if !prev_ok || !(5..=7).contains(&len0) {
+            r += 1;
+            continue;
+        }
+        let mut acc = String::from(&texto[s0..e0]);
+        let mut seg_lens = vec![len0];
+        let mut best: Option<(usize, usize, String)> = None;
+        let mut k = r + 1;
+        while k < runs.len() && seg_lens.len() < 7 {
+            let prev_end = runs[k - 1].1;
+            let (sk, ek) = runs[k];
+            let gap = &bytes[prev_end..sk];
+            if gap.is_empty() || !gap.iter().all(|b| matches!(b, b' ' | b'\t' | b'-' | b'.')) {
+                break;
+            }
+            let lk = ek - sk;
+            if !(2..=16).contains(&lk) || acc.len() + lk > 23 {
+                break;
+            }
+            acc.push_str(&texto[sk..ek]);
+            seg_lens.push(lk);
+            if tiene_estructura_cui_colombiano(&acc, &seg_lens) {
+                best = Some((k, ek, acc.clone()));
+            }
+            k += 1;
+        }
+        if let Some((last_idx, end_byte, cui)) = best {
+            out.push((s0, end_byte, cui));
+            r = last_idx + 1;
+        } else {
+            r += 1;
+        }
+    }
+    out
 }
 
 /// Parsea fechas de audiencias en formatos habituales de Lokus/Excel (`DD/MM/YYYY`, `YYYY-MM-DD`, `DD-MM-YYYY`, `YYYY/MM/DD`).
@@ -843,9 +992,11 @@ pub fn son_radicados_equivalentes(a: &str, b: &str) -> bool {
     let nums_a = extraer_numeros_radicado(a);
     let nums_b = extraer_numeros_radicado(b);
 
-    // Si ambos tienen número de radicado (>= 6 dígitos), el número es la clave principal
+    // Si ambos tienen número de radicado (>= 6 dígitos), el número es la clave principal (tolerando CUI 21 vs 23 "00")
     if !nums_a.is_empty() && !nums_b.is_empty() {
-        return nums_a.iter().any(|na| nums_b.contains(na));
+        return nums_a
+            .iter()
+            .any(|na| nums_b.iter().any(|nb| equiv_cui(na, nb)));
     }
 
     // Quitar números largos antes de comparar nombres para tolerar un registro con número y otro solo con nombre
@@ -1311,5 +1462,43 @@ mod tests {
             extraer_nombre_procesado_de_radicado("Sin radicado - Carlos Gómez"),
             "Carlos Gómez"
         );
+    }
+
+    #[test]
+    fn test_radicado_espacios_y_equiv_cui_21_vs_23() {
+        assert!(equiv_cui("20001600107520205087100", "200016001075202050871"));
+        assert!(equiv_cui("200016001075202050871", "20001600107520205087100"));
+        assert!(!equiv_cui("20001600107520205087101", "200016001075202050871"));
+
+        let nums_guiones_esp =
+            extraer_numeros_radicado("Proceso 20001 - 60 - 01075 - 2020 - 50871 - 00 de prueba");
+        assert!(nums_guiones_esp.contains(&"20001600107520205087100".to_string()));
+
+        let nums_espacios = extraer_numeros_radicado("CUI 20001 60 0107520205087100 audiencia");
+        assert!(nums_espacios.contains(&"20001600107520205087100".to_string()));
+
+        // No debe fusionar un dígito suelto ("sala 2") con un CUI completo adyacente
+        let nums_sala = extraer_numeros_radicado("sala 2 200016001075202500001");
+        assert_eq!(nums_sala, vec!["200016001075202500001".to_string()]);
+
+        assert!(son_radicados_equivalentes(
+            "JUAN PEREZ - 20001 - 60 - 01075 - 2020 - 50871 - 00",
+            "JUAN PEREZ - 200016001075202050871"
+        ));
+
+        // Defectos Gate 2: no fusionar grupos fantasma de teléfonos/cuentas, sí tolerar mezcla espacio+guion y prefijo de 7 dígitos
+        assert!(extraer_numeros_radicado("Teléfonos 30012 34567 31098 76543").is_empty());
+        assert_eq!(
+            extraer_numeros_radicado("CUI 20001 60 01075-2020-50871-00"),
+            vec!["20001600107520205087100".to_string()]
+        );
+        assert_eq!(
+            extraer_numeros_radicado("CUI 2000160 01075 2020 50871 00"),
+            vec!["20001600107520205087100".to_string()]
+        );
+        assert!(son_radicados_equivalentes(
+            "20001 60 01075-2020-50871-00",
+            "2000160 01075 2020 50871 00"
+        ));
     }
 }

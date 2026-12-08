@@ -13,6 +13,8 @@
     FileText,
     RefreshCw,
     CheckCheck,
+    ChevronDown,
+    Info,
   } from "@lucide/svelte";
   import MasivoEditModal from "./MasivoEditModal.svelte";
 
@@ -55,6 +57,9 @@
   let modoEdicionModal = $state("enviar");
   let dupModalInicial = $state(null);
   let enviandoId = $state("");
+  let enviandoBatch = $state(false);
+  let menuEnviarAbierto = $state(false);
+  let menuEnviarWrapEl = $state(null);
   let fileInputEl = $state(null);
 
   $effect(() => {
@@ -91,9 +96,10 @@
         !lower.endsWith(".pdf") &&
         !lower.endsWith(".docx") &&
         !lower.endsWith(".txt") &&
+        !lower.endsWith(".md") &&
         !lower.endsWith(".csv")
       ) {
-        errores.push(`${nombre}: formato no soportado (usa .pdf, .docx, .txt o .csv).`);
+        errores.push(`${nombre}: formato no soportado (usa .pdf, .docx, .txt, .md o .csv).`);
         continue;
       }
       try {
@@ -139,7 +145,7 @@
       return;
     }
     if (!textoPegado.trim() && archivosAdjuntos.length === 0) {
-      errorEntrada = "Pega texto de audiencias o adjunta uno o más archivos .pdf, .docx, .txt o .csv.";
+      errorEntrada = "Pega texto de audiencias o adjunta uno o más archivos .pdf, .docx, .txt, .md o .csv.";
       return;
     }
     await onPrepararYProcesar?.({
@@ -173,15 +179,26 @@
     (lote?.casos ?? []).filter((c) => c.estado === "enviado")
   );
 
-  let casosSeguros = $derived(
+  let casosElegiblesLote = $derived(
     casosPorRevisar.filter(
       (c) =>
         c.estado === "por_revisar" &&
-        (c.confianza_porcentaje ?? 0) >= 90 &&
         !c.posible_duplicado &&
         Boolean(c.prediccion?.radicado?.trim())
     )
   );
+
+  let casosSeguros100 = $derived(
+    casosElegiblesLote.filter(
+      (c) => (c.confianza_porcentaje ?? 0) === 100 && c.verificado_100 !== false
+    )
+  );
+
+  let casosSeguros95 = $derived(
+    casosElegiblesLote.filter((c) => (c.confianza_porcentaje ?? 0) >= 95)
+  );
+
+  let bloqueoEnvio = $derived(enviandoBatch || Boolean(enviandoId));
 
   let mostrarBannerReevaluacion = $derived(
     !procesando &&
@@ -189,10 +206,48 @@
       casosPorRevisar.length + casosFaltaInfo.length > 0
   );
 
-  function claseConfianza(pct) {
-    if (pct >= 85) return "is-high";
-    if (pct >= 60) return "is-mid";
-    return "is-low";
+  $effect(() => {
+    if (subTab !== "por_revisar" || procesando || casosSeguros95.length === 0) {
+      menuEnviarAbierto = false;
+    }
+  });
+
+  $effect(() => {
+    if (!menuEnviarAbierto || typeof window === "undefined") return;
+    const onPointerDown = (e) => {
+      if (menuEnviarWrapEl && !menuEnviarWrapEl.contains(e.target)) {
+        menuEnviarAbierto = false;
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        menuEnviarAbierto = false;
+        e.stopPropagation();
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  });
+
+  function infoConfianza(pct) {
+    const n = Number(pct ?? 0);
+    if (n >= 100) {
+      return { cls: "is-perfect", label: "100% · Todo verificado" };
+    }
+    if (n >= 95) {
+      return { cls: "is-high", label: `${n}% · Seguro (riesgo mínimo)` };
+    }
+    if (n >= 90) {
+      return { cls: "is-review", label: `${n}% · Seguro (revisar)` };
+    }
+    if (n >= 80) {
+      return { cls: "is-mid", label: `${n}% · Poco seguro (revisar)` };
+    }
+    return { cls: "is-low", label: `${n}% · Baja seguridad` };
   }
 
   function toggleComentario(casoId) {
@@ -203,7 +258,7 @@
   }
 
   async function manejarEnviarDirecto(c) {
-    if (!c?.prediccion || enviandoId) return;
+    if (!c?.prediccion || bloqueoEnvio) return;
     if (c.posible_duplicado) {
       dupModalInicial = c.posible_duplicado;
       modoEdicionModal = "enviar";
@@ -240,17 +295,26 @@
     }
   }
 
-  async function manejarEnviarSeguros() {
-    const res = await onEnviarSeguros?.(casosSeguros);
-    if (res?.stoppedCaso) {
-      dupModalInicial = res.duplicado || res.stoppedCaso.posible_duplicado || null;
-      modoEdicionModal = "enviar";
-      casoEnEdicion = res.stoppedCaso;
+  async function manejarEnviarSeguros(lista = casosSeguros95) {
+    if (!Array.isArray(lista) || lista.length === 0 || procesando || bloqueoEnvio) {
+      return;
+    }
+    menuEnviarAbierto = false;
+    enviandoBatch = true;
+    try {
+      const res = await onEnviarSeguros?.(lista);
+      if (res?.stoppedCaso) {
+        dupModalInicial = res.duplicado || res.stoppedCaso.posible_duplicado || null;
+        modoEdicionModal = "enviar";
+        casoEnEdicion = res.stoppedCaso;
+      }
+    } finally {
+      enviandoBatch = false;
     }
   }
 
   async function manejarRechazar(c) {
-    if (!c || enviandoId) return;
+    if (!c || bloqueoEnvio) return;
     enviandoId = c.id;
     try {
       const com = String(comentariosTexto[c.id] || c.comentario_usuario || "").trim();
@@ -264,7 +328,7 @@
   }
 
   async function manejarConfirmarDuplicado(c, comentarioOverride = null) {
-    if (!c || enviandoId) return;
+    if (!c || bloqueoEnvio) return;
     enviandoId = c.id;
     try {
       const rawCom =
@@ -286,7 +350,7 @@
   }
 
   async function manejarGuardarModal({ caso, datosFinales, comentarioUsuario, permitirDuplicado }) {
-    if (!caso || enviandoId) return;
+    if (!caso || bloqueoEnvio) return;
     enviandoId = caso.id;
     try {
       if (modoEdicionModal === "editar_enviado") {
@@ -312,7 +376,7 @@
   }
 
   async function manejarDeshacer(c) {
-    if (!c || enviandoId) return;
+    if (!c || bloqueoEnvio) return;
     enviandoId = c.id;
     try {
       await onDeshacerEnvio?.(c);
@@ -328,7 +392,7 @@
       <div>
         <h1 class="masivo-title">Procesos Masivos</h1>
         <p class="masivo-subtitle">
-          Sube uno o varios PDF, Word (.docx), .txt/.csv o pega múltiples casos; revisa de mayor a menor confianza y envía con un clic.
+          Sube uno o varios PDF, Word (.docx), .txt, .md o .csv, o pega múltiples casos; revisa de mayor a menor confianza y envía con un clic.
         </p>
       </div>
       <div class="masivo-dest-group">
@@ -390,9 +454,9 @@
           bind:this={fileInputEl}
           type="file"
           multiple
-          accept=".pdf,.docx,.txt,.csv,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/csv,text/comma-separated-values"
+          accept=".pdf,.docx,.txt,.md,.csv,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown,text/csv,text/comma-separated-values"
           class="sr-only-input"
-          aria-label="Adjuntar archivos de audiencias (.pdf, .docx, .txt o .csv)"
+          aria-label="Adjuntar archivos de audiencias (.pdf, .docx, .txt, .md o .csv)"
           onchange={manejarInputFile}
         />
         <button
@@ -402,7 +466,7 @@
           onclick={() => fileInputEl?.click()}
         >
           <Upload size={14} />
-          <span>Adjuntar PDF / Word / TXT / CSV</span>
+          <span>Adjuntar PDF / Word / TXT / MD / CSV</span>
         </button>
 
         {#each archivosAdjuntos as adj (adj.nombre)}
@@ -539,15 +603,59 @@
         </button>
       </div>
 
-      {#if subTab === "por_revisar" && casosSeguros.length > 0 && !procesando}
-        <button
-          type="button"
-          class="btn btn-subtle"
-          onclick={manejarEnviarSeguros}
-        >
-          <CheckCheck size={14} />
-          <span>Enviar seguros (≥90%) ({casosSeguros.length})</span>
-        </button>
+      {#if subTab === "por_revisar" && !procesando && (casosSeguros95.length > 0 || enviandoBatch)}
+        <div class="masivo-batch-send-wrap" bind:this={menuEnviarWrapEl}>
+          <button
+            type="button"
+            class="btn btn-solid masivo-batch-send-trigger"
+            aria-haspopup="menu"
+            aria-expanded={menuEnviarAbierto}
+            disabled={procesando || bloqueoEnvio}
+            onclick={() => (menuEnviarAbierto = !menuEnviarAbierto)}
+          >
+            <CheckCheck size={14} />
+            <span>{enviandoBatch ? "Enviando..." : "Enviar"}</span>
+            <span class="masivo-batch-count">{casosSeguros95.length}</span>
+            <ChevronDown size={14} />
+          </button>
+
+          {#if menuEnviarAbierto}
+            <div class="masivo-batch-send-menu" role="menu" aria-label="Opciones de envío masivo">
+              <button
+                type="button"
+                role="menuitem"
+                class="masivo-batch-menu-item"
+                disabled={casosSeguros100.length === 0 || bloqueoEnvio}
+                onclick={() => {
+                  menuEnviarAbierto = false;
+                  manejarEnviarSeguros(casosSeguros100);
+                }}
+              >
+                <span class="masivo-batch-menu-row">
+                  <span class="masivo-batch-menu-title">Solo 100% seguros</span>
+                  <span class="masivo-batch-menu-count">({casosSeguros100.length})</span>
+                </span>
+                <span class="masivo-batch-menu-sub">Todo verificado sin dudas</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="masivo-batch-menu-item"
+                disabled={casosSeguros95.length === 0 || bloqueoEnvio}
+                onclick={() => {
+                  menuEnviarAbierto = false;
+                  manejarEnviarSeguros(casosSeguros95);
+                }}
+              >
+                <span class="masivo-batch-menu-row">
+                  <span class="masivo-batch-menu-title">100% y ≥ 95% seguros</span>
+                  <span class="masivo-batch-menu-count">({casosSeguros95.length})</span>
+                </span>
+                <span class="masivo-batch-menu-sub">Incluye casos con riesgo mínimo</span>
+              </button>
+            </div>
+          {/if}
+        </div>
       {/if}
     </div>
 
@@ -560,6 +668,7 @@
         {:else}
           {#each casosPorRevisar as c (c.id)}
             {@const p = c.prediccion}
+            {@const conf = infoConfianza(c.confianza_porcentaje)}
             <article class="card masivo-case-card" data-caso-id={c.id}>
               <div class="masivo-case-head">
                 <div class="masivo-case-badges">
@@ -567,8 +676,8 @@
                   {#if c.estado === "error"}
                     <span class="masivo-conf-pill is-low">Error IA</span>
                   {:else}
-                    <span class="masivo-conf-pill {claseConfianza(c.confianza_porcentaje)}">
-                      {c.confianza_porcentaje}% seguridad
+                    <span class="masivo-conf-pill {conf.cls}">
+                      {conf.label}
                     </span>
                   {/if}
                   {#if c.posible_duplicado}
@@ -583,6 +692,13 @@
                   {/if}
                 </div>
               </div>
+
+              {#if c.estado !== "error" && c.razones_incertidumbre?.length > 0 && (c.confianza_porcentaje ?? 0) < 100}
+                <p class="masivo-uncertainty-note">
+                  <Info size={12} />
+                  <span>{c.razones_incertidumbre.join(" · ")}</span>
+                </p>
+              {/if}
 
               <div class="masivo-orig-box">
                 <span class="masivo-orig-label">Texto original</span>
@@ -657,7 +773,7 @@
                 <button
                   type="button"
                   class="btn btn-subtle"
-                  disabled={enviandoId === c.id}
+                  disabled={bloqueoEnvio}
                   onclick={() => {
                     dupModalInicial = null;
                     modoEdicionModal = "enviar";
@@ -670,7 +786,7 @@
                 <button
                   type="button"
                   class="btn btn-subtle masivo-reject-btn"
-                  disabled={enviandoId === c.id}
+                  disabled={bloqueoEnvio}
                   onclick={() => manejarRechazar(c)}
                 >
                   <X size={13} />
@@ -680,7 +796,7 @@
                   <button
                     type="button"
                     class="btn btn-subtle masivo-dup-btn"
-                    disabled={enviandoId === c.id}
+                    disabled={bloqueoEnvio}
                     onclick={() => manejarConfirmarDuplicado(c)}
                   >
                     <CheckCheck size={13} />
@@ -690,7 +806,7 @@
                 <button
                   type="button"
                   class="btn btn-solid"
-                  disabled={!p || enviandoId === c.id}
+                  disabled={!p || bloqueoEnvio}
                   onclick={() => manejarEnviarDirecto(c)}
                 >
                   <Check size={13} />
@@ -708,15 +824,23 @@
         {:else}
           {#each casosFaltaInfo as c (c.id)}
             {@const p = c.prediccion}
+            {@const conf = infoConfianza(c.confianza_porcentaje)}
             <article class="card masivo-case-card is-missing" data-caso-id={c.id}>
               <div class="masivo-case-head">
                 <div class="masivo-case-badges">
                   <span class="masivo-case-num">Caso #{c.indice + 1}</span>
-                  <span class="masivo-conf-pill is-low">
-                    {c.confianza_porcentaje}% seguridad · Información incompleta
+                  <span class="masivo-conf-pill {conf.cls}">
+                    {conf.label} · Información incompleta
                   </span>
                 </div>
               </div>
+
+              {#if c.razones_incertidumbre?.length > 0 && (c.confianza_porcentaje ?? 0) < 100}
+                <p class="masivo-uncertainty-note">
+                  <Info size={12} />
+                  <span>{c.razones_incertidumbre.join(" · ")}</span>
+                </p>
+              {/if}
 
               <div class="masivo-orig-box">
                 <span class="masivo-orig-label">Texto original</span>
@@ -781,7 +905,7 @@
                 <button
                   type="button"
                   class="btn btn-subtle"
-                  disabled={enviandoId === c.id}
+                  disabled={bloqueoEnvio}
                   onclick={() => {
                     dupModalInicial = null;
                     modoEdicionModal = "enviar";
@@ -794,7 +918,7 @@
                 <button
                   type="button"
                   class="btn btn-danger"
-                  disabled={enviandoId === c.id}
+                  disabled={bloqueoEnvio}
                   onclick={() => manejarRechazar(c)}
                 >
                   <X size={13} />
@@ -804,7 +928,7 @@
                   <button
                     type="button"
                     class="btn btn-solid"
-                    disabled={enviandoId === c.id}
+                    disabled={bloqueoEnvio}
                     title="Guardar así y enseñar a la IA que este caso sí es válido sin el dato faltante"
                     onclick={() => manejarEnviarDirecto(c)}
                   >
@@ -858,7 +982,7 @@
                 <button
                   type="button"
                   class="btn btn-subtle"
-                  disabled={enviandoId === c.id}
+                  disabled={bloqueoEnvio}
                   onclick={() => {
                     dupModalInicial = null;
                     modoEdicionModal = "editar_enviado";
@@ -871,7 +995,7 @@
                 <button
                   type="button"
                   class="btn btn-subtle masivo-reject-btn"
-                  disabled={enviandoId === c.id}
+                  disabled={bloqueoEnvio}
                   onclick={() => manejarDeshacer(c)}
                 >
                   <RotateCcw size={13} />
@@ -892,7 +1016,7 @@
   duplicadoInicial={dupModalInicial}
   {juzgadosGuardados}
   {tiposGuardados}
-  guardando={Boolean(enviandoId)}
+  guardando={bloqueoEnvio}
   onGuardar={manejarGuardarModal}
   onConfirmarDuplicado={(casoModal, com) => manejarConfirmarDuplicado(casoModal, com)}
   onCerrar={() => {

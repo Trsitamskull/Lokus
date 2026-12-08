@@ -1,5 +1,18 @@
 # Historial de Versiones (Lokus)
 
+## [6.1.0] - 2026-12-08
+
+### Nuevas funciones
+- **Niveles reales de confianza en Procesos Masivos (`100%`, `95–99%`, `90–94%`, `80–89%`, `<80%`) con dos ejes independientes:** *Falta información* se aprende por defensor sin penalizar campos opcionales vacíos que no venían en la nota, mientras el porcentaje mide exclusivamente qué tan fiable es lo que la IA sí escribió (11 compuertas estrictas para `100%` sin redondeos falsos ni duplicados).
+- **Botón desplegable «Enviar» por nivel de seguridad y carga de `.md`:** Permite enviar en un clic **Solo 100% seguros** o **100% y ≥ 95% seguros** (excluyendo duplicados y respetando el tope de 100 filas), además de admitir archivos `.md` directamente en Procesos Masivos.
+
+### Corrección de errores y sincronización en la nube
+- **Sincronización con Google Drive sin archivos Excel duplicados:** Adopción automática de un único ID compartido entre PC y celular, comparación semántica por contenido real (sin falsos conflictos al reconectar o re-guardar), fusión inteligente fila a fila ante ediciones concurrentes en audiencias distintas, autolimpieza de duplicados previos en el manifiesto, propagación bidireccional de renombres/movimientos y registro de eliminaciones para que planillas y carpetas borradas no reaparezcan.
+- **Endurecimiento de extracción tras pruebas de estrés reales:** Exclusión de códigos internos `<w:instrText>` en `.docx`, soporte mixto narrativa+tablas, división por separadores horizontales (`---`), reconocimiento de CUIs con espacios y equivalencia 21/23 dígitos, limpieza de prefijos WhatsApp y bloqueo de `100%` ante `motivo` inconsistente con `SI`.
+
+### Mantenimiento
+- Regla permanente de medición y limpieza de artefactos de compilación (`npm run clean:rust`) integrada en `AGENTS.md` y `docs/memory/`.
+
 ## [6.0.0] - 2026-12-06
 
 ### Primera versión oficial de producción (Escritorio Linux/Windows y Android ARM64)

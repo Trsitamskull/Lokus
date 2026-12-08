@@ -2221,7 +2221,7 @@
     }
   }
 
-  async function sincronizarTrasEnvioMasivo(res) {
+  async function sincronizarTrasEnvioMasivo(res, { refrescar = true } = {}) {
     if (!res) return;
     loteMasivo = res.lote;
     if (res.capacidad) {
@@ -2229,10 +2229,14 @@
     }
     if (res.totales && archivoActual && res.lote?.archivo_destino === archivoActual) {
       totales = res.totales;
-      await recargarArchivoActual();
+      if (refrescar) {
+        await recargarArchivoActual();
+      }
     }
-    await cargarResumenAprendizaje();
-    programarAutoSyncDrive();
+    if (refrescar) {
+      await cargarResumenAprendizaje();
+      programarAutoSyncDrive();
+    }
   }
 
   async function prepararYProcesarMasivo({
@@ -2271,6 +2275,7 @@
     datosFinales,
     comentarioUsuario = null,
     permitirDuplicado = false,
+    refrescar = true,
   }) {
     const res = await invoke("cmd_enviar_caso_masivo", {
       casoId: caso.id,
@@ -2278,48 +2283,97 @@
       comentarioUsuario: comentarioUsuario || null,
       permitirDuplicado: Boolean(permitirDuplicado),
     });
-    await sincronizarTrasEnvioMasivo(res);
-    mostrarToast(`Caso #${caso.indice + 1} guardado en Excel`, "success", 2400);
+    await sincronizarTrasEnvioMasivo(res, { refrescar });
+    if (refrescar) {
+      mostrarToast(`Caso #${caso.indice + 1} guardado en Excel`, "success", 2400);
+    }
     return res;
   }
 
   async function enviarSegurosMasivo(listaSeguros = []) {
     if (!Array.isArray(listaSeguros) || listaSeguros.length === 0) return { enviados: 0 };
+    if (capacidadPlanilla === null && loteMasivo?.archivo_destino) {
+      await cargarCapacidadPlanilla(loteMasivo.archivo_destino);
+    }
+    if (capacidadPlanilla && capacidadPlanilla.disponibles === 0) {
+      mostrarToast(
+        "La planilla alcanzó el límite máximo de 100 registros. Selecciona o crea otra planilla.",
+        "error",
+        4200
+      );
+      return { enviados: 0, stoppedCaso: null, duplicado: null };
+    }
+
     let enviados = 0;
-    for (const c of listaSeguros) {
-      try {
-        await enviarCasoMasivo({
-          caso: c,
-          datosFinales: c.prediccion,
-          comentarioUsuario: null,
-          permitirDuplicado: false,
-        });
-        enviados += 1;
-      } catch (e) {
-        const msg = String(e || "");
-        if (msg.startsWith("POSIBLE_DUPLICADO:")) {
-          let dup = null;
-          try {
-            dup = JSON.parse(msg.slice("POSIBLE_DUPLICADO:".length));
-          } catch (_) {}
-          if (enviados > 0) {
-            mostrarToast(`${enviados} casos seguros enviados a Excel`, "success", 2400);
+    let detenidoPorLimite = false;
+    let detenidoPorError = false;
+    try {
+      for (const c of listaSeguros) {
+        if (capacidadPlanilla && capacidadPlanilla.disponibles === 0) {
+          detenidoPorLimite = true;
+          break;
+        }
+        try {
+          await enviarCasoMasivo({
+            caso: c,
+            datosFinales: c.prediccion,
+            comentarioUsuario: null,
+            permitirDuplicado: false,
+            refrescar: false,
+          });
+          enviados += 1;
+        } catch (e) {
+          const msg = String(e || "");
+          if (msg.startsWith("POSIBLE_DUPLICADO:")) {
+            let dup = null;
+            try {
+              dup = JSON.parse(msg.slice("POSIBLE_DUPLICADO:".length));
+            } catch (_) {}
+            mostrarToast(
+              enviados > 0
+                ? `${enviados} casos enviados. Caso #${c.indice + 1} requiere revisión por posible duplicado (${dup?.radicado || "revisa la planilla"}).`
+                : `Caso #${c.indice + 1} requiere revisión: posible audiencia duplicada (${dup?.radicado || "revisa la planilla"}).`,
+              "info",
+              4200
+            );
+            return { enviados, stoppedCaso: c, duplicado: dup };
           }
+          if (msg.toLowerCase().includes("límite máximo de 100") || msg.includes("100 audiencias")) {
+            detenidoPorLimite = true;
+            break;
+          }
+          detenidoPorError = true;
           mostrarToast(
-            `Caso #${c.indice + 1} requiere revisión: posible audiencia duplicada (${dup?.radicado || "revisa la planilla"}).`,
-            "info",
+            enviados > 0
+              ? `${enviados} casos enviados. Se detuvo en caso #${c.indice + 1}: ${e}`
+              : `Se detuvo en caso #${c.indice + 1}: ${e}`,
+            "error",
             4000
           );
-          return { enviados, stoppedCaso: c, duplicado: dup };
+          break;
         }
-        mostrarToast(`Se detuvo en caso #${c.indice + 1}: ${e}`, "error", 3800);
-        break;
+      }
+      if (detenidoPorLimite) {
+        mostrarToast(
+          enviados > 0
+            ? `${enviados} casos enviados. La planilla alcanzó el límite máximo de 100 registros.`
+            : "La planilla alcanzó el límite máximo de 100 registros.",
+          "info",
+          4200
+        );
+      } else if (enviados > 0 && !detenidoPorError) {
+        mostrarToast(`${enviados} casos seguros enviados a Excel`, "success", 2800);
+      }
+      return { enviados, stoppedCaso: null, duplicado: null };
+    } finally {
+      if (enviados > 0) {
+        if (archivoActual && loteMasivo?.archivo_destino === archivoActual) {
+          await recargarArchivoActual();
+        }
+        await cargarResumenAprendizaje();
+        programarAutoSyncDrive();
       }
     }
-    if (enviados > 0) {
-      mostrarToast(`${enviados} casos seguros enviados a Excel`, "success", 2800);
-    }
-    return { enviados, stoppedCaso: null, duplicado: null };
   }
 
   async function rechazarCasoMasivo({ caso, comentarioUsuario = null }) {

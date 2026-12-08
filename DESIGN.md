@@ -66,7 +66,7 @@ Todos los colores en componentes `.svelte` y reglas de `src/app.css` deben refer
   - `--radius-chip`: `6px` (`.mini-icon-btn`, `.folder-context-item`, `.causal-filter-chip`, `.active-doc-defensor-btn`)
   - `--radius-pill`: `999px` (`.tab-count`, `.share-badge`, `.tag-si`, `.tag-no`, `.quota-bar`)
 - **Elevation vs. Border Rule**:
-  - **Superficies planas / ancladas**: usar `border: 1px solid var(--border-hairline)` y `box-shadow: none` (ej. `.sidebar-file-row`, `.sidebar-folder-row`, `.active-doc-bar`, `.onboarding-banner`, `.extract-panel`, `.ia-clarify-panel`, `.ia-diag-details`, `.ia-diag-rule-item`).
+  - **Superficies planas / ancladas**: usar `border: 1px solid var(--border-hairline)` (o `--border-strong` en menús anclados) y `box-shadow: none` (ej. `.sidebar-file-row`, `.sidebar-folder-row`, `.active-doc-bar`, `.onboarding-banner`, `.extract-panel`, `.ia-clarify-panel`, `.ia-diag-details`, `.ia-diag-rule-item`, `.masivo-batch-send-menu`).
   - **Superficies elevadas / flotantes**: usan `--shadow-card` (tarjetas de contenido) o `--shadow-popover` (modales `<dialog>`, popovers de calendario/select, `.folder-context-menu`, `.tree-drag-ghost`, `.toast`).
 
 ---
@@ -93,6 +93,22 @@ Todos los colores en componentes `.svelte` y reglas de `src/app.css` deben refer
   1. `Conexión y ajustes`: agrupa en secciones planas (`.ia-config-section`) la franja de estado inline (`.ia-status-banner`), selector OpenAI/Gemini, modelos, clave API y las dos casillas en lenguaje claro (`Organizar memoria automáticamente` y `Usar resúmenes aprendidos al autocompletar`, usando `.delete-archive-check`).
   2. `Aprendizaje y memoria`: encabezado con acción local `Recargar datos`, 4 KPIs (`.ia-kpi-strip` con `tabular-nums`), tarjeta `Resumir y ordenar memoria` (`.ia-consolidate-card` diferenciando `Consolidar perfil del defensor` y `Consolidar reglas generales`), tabla `Precisión por campo` con 6 estados semánticos reales según volumen/precisión (`Sin datos` `.is-neutral`, `Aprendiendo` `.is-info`, `En revisión` `.is-err`, `Baja` `.is-err`, `Mejorable` `.is-warn`, `Confiable` `.is-ok`), barras de `Criterios aprendidos` (`.ia-prefs-list`), perfiles resumidos, reglas/abreviaciones en memoria y acordeón colapsable `<details class="ia-tech-details">` para contadores técnicos avanzados (`Eficiencia de caché`, `Calibración de confianza` con Brier/ECE desde `calibracion_telemetria`, `Presión global`, `Resp. a preguntas`, etc.). Adapta rejillas mediante `@container ai-modal (width < 540px)`.
 - **Cuenta de Google y sincronización (`modalActivo === "cuenta"` + `.account-trigger-btn`)**: botón de acceso rápido en `.header-right` con icono de persona (`User`) y etiqueta `Entrar` cuando no hay sesión, o avatar circular (`.account-avatar` / `.account-avatar-initials`), primer nombre e indicador verde `--status-si` cuando está conectado (bajo `@container workspace (width < 520px)` muestra solo el icono/avatar `44px × 44px`). El modal `"cuenta"` presenta la tarjeta plana `.account-welcome-card` para entrar con Google (`Continuar con Google`) o el perfil conectado `.account-profile-card` con nombre completo, correo, interruptor `Sincronización automática`, `Sincronizar ahora` y `Cerrar sesión`; la configuración manual de Client ID solo aparece en builds sin Client ID embebido.
+
+### Procesos Masivos: Envío Desplegable por Niveles y 5 Bandas de Confianza (`ProcesosMasivosView.svelte`)
+- **Botón desplegable `Enviar` (`.masivo-batch-send-wrap` en `.masivo-subtabs-bar`)**:
+  - Disparador `.masivo-batch-send-trigger` (`btn btn-solid`, `aria-haspopup="menu"`, `aria-expanded`) con icono `<CheckCheck size={14} />`, texto `"Enviar"`, contador `.masivo-batch-count` (`casosSeguros95.length`) y `<ChevronDown size={14} />`.
+  - Menú anclado plano `.masivo-batch-send-menu` (`role="menu"`, `border: 1px solid var(--border-strong); box-shadow: none;` sobre `--bg-elevated`, sin combinar borde y sombra) con dos `role="menuitem"` (`.masivo-batch-menu-item`):
+    1. **Solo 100% seguros** (`confianza_porcentaje === 100`, subtítulo *"Todo verificado sin dudas"*).
+    2. **100% y ≥ 95% seguros** (`confianza_porcentaje >= 95`, subtítulo *"Incluye casos con riesgo mínimo"*).
+  - Se cierra automáticamente al seleccionar, hacer clic fuera, pulsar `Escape`, cambiar `subTab` o al entrar en `procesando`; bajo `@container workspace (width < 660px)` cambia a `position: static; width: 100%; margin-top: 6px;` con botones `min-height: 40px` y opciones `min-height: 44px` para cero desbordamiento móvil.
+  - Durante `enviandoBatch || Boolean(enviandoId)`, bloquea el disparador y los botones de acción de las tarjetas.
+- **5 Bandas de Confianza (`.masivo-conf-pill`) y motivos de incertidumbre**:
+  - `100` -> `.is-perfect` (`100% · Todo verificado`, `--status-si` sólido con texto `--accent-primary-fg`).
+  - `95..99` -> `.is-high` (`{pct}% · Seguro (riesgo mínimo)`, `--status-si-bg` / `--status-si`).
+  - `90..94` -> `.is-review` (`{pct}% · Seguro (revisar)`, `--ia-bg` / `--ia-text` / `--ia-border`).
+  - `80..89` -> `.is-mid` (`{pct}% · Poco seguro (revisar)`, `--accent-warm-soft` / `--accent-warm`).
+  - `< 80` -> `.is-low` (`{pct}% · Baja seguridad`, `--status-no-bg` / `--status-no`).
+  - Cuando `razones_incertidumbre?.length > 0 && confianza_porcentaje < 100`, `.masivo-uncertainty-note` muestra un resumen discreto con `<Info size={12} />` (sin emojis).
 
 ### Cuadro Adaptativo de Aclaración IA (`.ia-clarify-panel` en `AudienciaForm.svelte`)
 - Superficie plana dentro de `.extract-panel` sobre tokens cálidos (`--accent-warm-soft`, `--accent-warm-border`, `border-left: 3px solid var(--accent-warm)`, `box-shadow: none`), cabecera con icono Lucide `HelpCircle` (`@lucide/svelte`), pregunta contextual y botón `Omitir`.

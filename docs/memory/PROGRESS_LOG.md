@@ -1,6 +1,37 @@
 # Bitácora de Progreso — Lokus (`docs/memory/`)
 
-> Registro cronológico inverso de cambios verificados (`v6.0.0`, cubriendo autoaprendizaje IA, UI/Android, seguridad, CI/release y pruebas).
+> Registro cronológico inverso de cambios verificados (`v6.1.0`, cubriendo autoaprendizaje IA, sincronización Drive sin duplicados, UI/Android, seguridad, CI/release y pruebas).
+
+---
+
+## `2026-12-08` — Publicación Release `v6.1.0`
+- **Versión:** `6.0.0` → `6.1.0` en `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `CHANGELOG.md`, `AGENTS.md`, `docs/memory/PROJECT_CONTEXT.md` y `docs/DISTRIBUCION_Y_RELEASE.md`, incluyendo las mejoras de sincronización Drive sin duplicados y la calibración de confianza en 5 niveles + botón desplegable `Enviar`.
+
+---
+
+## `2026-12-08` — Calibración de Confianza de 5 Niveles, Envío Masivo por Niveles, Higiene de Disco y Pruebas de Estrés (`estadistica_ia.rs`, `ai.rs`, `masivo.rs`, `aprendizaje.rs`, `models.rs`, `src/`)
+- **Separación de dos ejes en el motor de confianza y suficiencia:**
+  - **Eje 1 (Suficiencia / `Falta info`, `prob_subible` + `banda_triaje`):** aprendido por defensor vía `CalibradorOnline` y `perfil_completitud_defensor` (`Enviar así` vs `Confirmar falta de info`).
+  - **Eje 2 (Fidelidad de extracción, `confianza_porcentaje` + `banda_confianza`):** 5 bandas operativas (`verificado_100` `100%`, `seguro_95` `95–99%`, `revisar_90` `90–94%`, `poco_seguro_80` `80–89%`, `baja_seguridad` `<80%`) evaluando únicamente los campos presentes u omitidos cuando sí existían indicios en el texto fuente (sin penalizar campos opcionales legítimamente ausentes de la fuente ni `motivo` vacío cuando `realizada == "SI"`).
+- **Calibración, aislamiento y correcciones de backend (`171` pruebas Rust aprobadas, `0` warnings, `5` fallos reales descubiertos y corregidos):**
+  - `src-tauri/src/estadistica_ia.rs` y `ai.rs`: nueva estructura `VerificacionExtraccion` + `evaluar_confianza_y_suficiencia_con_verif`, compuertas estrictas de `verificado_100` (11 condiciones de historial `>= 15` y precisión `>= 0.90`, ausencia de deriva/borrador/autoverificación/desacuerdos, validación CUI/fecha/hora/catálogos/alias y `>= 0.85` en campos nucleares), techos deterministas por nivel (`<= 0.72` / `0.74` / `0.84` / `0.86` / `0.89` / `0.94` / `0.98` / `0.99`), curva `factor_esceptico` con arranque en frío estricto (`< 0.75` con `0` muestras, `< 0.72` tras `1` corrección) y convergencia a `1.0` desde `ev_efectiva >= 15.0` con `acc_ratio >= 0.90`, `razones_incertidumbre` y alineación entrenamiento/inferencia con `memoria_base_embebida()`.
+  - `src-tauri/src/masivo.rs`, `aprendizaje.rs`, `ai.rs`: puntos de entrada aislados `*_en` (`preparar_lote_masivo_en`, `ejecutar_workers_aislado_en`, `enviar_caso_masivo_en`, `rechazar_caso_masivo_en`, `confirmar_duplicado_caso_masivo_en`, `editar_recien_enviado_masivo_en`, `deshacer_envio_masivo_en`, `evaluar_y_preparar_consolidacion_ia_en`, `obtener_cluster_listo_para_inducir_en`, `aplicar_analisis_cluster_en`, `aplicar_consolidacion_ia_en`), `ContextoExtraccionDefensor.ruta_memoria_telemetria` (`preparar_contexto_extraccion_con_estado`) y variantes `*_con_settings` sin mutar `config/` ni `~/Documentos/Lokus`. Invariante absoluta en `masivo.rs`: `conf_pct == 100 <=> verificado_100 == true && banda_confianza == "verificado_100" && posible_duplicado.is_none()`.
+  - **5 fallos reales corregidos en el pipeline tras pruebas de estrés:** exclusión de códigos `<w:instrText>` en `.docx`, segmentación mixta de tablas + párrafos narrativos en `.docx`, coincidencia de CUI con grupos separados por espacios (`RE_CUI_ESPACIOS` y `equiv_cui` de `21` vs `23` dígitos en `models.rs`), división explícita por líneas horizontales (`---`, `===`, `***`, `___`) en texto libre, y separación estricta entre Eje 1 y Eje 2 con exención de opcionales ausentes en fuente.
+  - **Prueba de estrés en vivo aislada (`/tmp`):** 3 iteraciones completas con API real sobre 12 archivos reales (`345` registros totales), ejecutando extracción en frío, retroalimentación, reevaluación, inducción de clústeres, consolidación y casos adversarios con `0` errores y limpieza automática de temporales.
+- **Interfaz Frontend (`src/lib/components/ProcesosMasivosView.svelte`, `src/App.svelte`, `src/app.css`):**
+  - Botón desplegable `.masivo-batch-send-wrap` / `.masivo-batch-send-menu` con dos opciones (`Solo 100% seguros` y `100% y ≥ 95% seguros`), cierre automático (selección, clic fuera, `Escape`, cambio de subpestaña o `procesando`), bloqueo de botones durante `enviandoBatch || enviandoId`, y adaptación móvil `position: static` bajo `@container workspace (width < 660px)` (`audit_ui.py` mantenido en `18` hallazgos base, `0` nuevos).
+  - Helper `infoConfianza(pct)` con los 5 niveles, línea discreta `.masivo-uncertainty-note`, paridad de adjunto `.md` (`text/markdown`), y optimización de `enviarCasoMasivo(..., { refrescar })` + `enviarSegurosMasivo` (difiriendo recarga de planilla/aprendizaje/Drive a `finally` y protegiendo el tope de 100 filas).
+- **Higiene permanente de disco y memoria (`AGENTS.md`, `docs/memory/PROJECT_CONTEXT.md`, `DESIGN.md`, `docs/memory/ui/README.md`, `docs/memory/ai-learning/ARCHITECTURE.md`):**
+  - Regla obligatoria de medir `df -h . && du -sh src-tauri/target*` al abrir y cerrar sesión, iterar con `cargo check`, evitar variar `CARGO_TARGET_DIR`/`RUSTFLAGS`, limpiar con `npm run clean:rust` si `target/debug` > `6–8 GB` y eliminar `test-results/`, `playwright-report/` y `/tmp/lokus_*`.
+
+---
+
+## `2026-12-07` — Sincronización de Planillas Excel y Carpetas sin Duplicados (`excel.rs`, `sync_drive.rs`, `paquete.rs`)
+- **Problema resuelto:** Al vincular dispositivos con la misma planilla o editar/mover/eliminar archivos en Google Drive (`drive.appdata`), se generaban duplicados (`*_nube_conflicto.xlsx` innecesarios), reaparecían planillas/carpetas borradas o se duplicaban rutas tras saneamientos ZIP.
+- **Cambios clave:**
+  - `src-tauri/src/excel.rs` y `paquete.rs`: `planillas_eliminadas` y `carpetas_eliminadas` en `.lokus_estadisticas.json` (`RegistroEstadisticasLocal`), limpieza de ancestros al crear/importar/mover, `huella_semantica_planilla`, `leer_planilla_desde_bytes`, `escribir_planilla_fusionada_en` y `reubicar_archivo_a_ruta_relativa_en`.
+  - `src-tauri/src/sync_drive.rs`: adopción automática de ID remoto por ruta normalizada para huérfanos locales, igualdad semántica por contenido (`content_hash`), autolimpieza de entradas duplicadas en el manifiesto y archivos repetidos en Drive, fusión inteligente fila a fila (`fusionar_planillas_sin_conflicto`) antes de recurrir a `*_nube_conflicto.xlsx`, propagación bidireccional de renombres/movimientos (`rutas_ult_sync`) y propagación segura de borrados (`planillas_eliminadas` / `carpetas_eliminadas`).
+- **Cobertura añadida:** `test_sync_edicion_concurrente_filas_distintas_fusiona_sin_duplicar_excel`, `test_sync_conflicto_real_misma_fila_respalda_sin_perdida`, `test_sync_misma_ruta_distintos_ids_adopta_id_sin_duplicar`, `test_sync_reconectar_drive_sin_hashes_no_duplica_por_zip_saneado`, `test_sync_renombrar_y_mover_planilla_se_propaga_sin_duplicar`, `test_sync_eliminar_planilla_y_carpeta_se_propaga_y_edicion_gana`, `test_sync_autolimpieza_duplicados_existentes_en_manifiesto`.
 
 ---
 

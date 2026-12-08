@@ -1,4 +1,4 @@
-# Guía de Distribución, Empaquetado y Release (`v6.0.0`)
+# Guía de Distribución, Empaquetado y Release (`v6.1.0`)
 
 Documento operativo para compilar, verificar, firmar y distribuir **Lokus — Gestor de Audiencias Judiciales** en escritorio (**Linux**, **Windows**) y **Android ARM64**, manteniendo la sincronización de versión, los controles de calidad de CI y la integridad mediante sumas de verificación SHA-256 por plataforma.
 
@@ -6,12 +6,12 @@ Documento operativo para compilar, verificar, firmar y distribuir **Lokus — Ge
 
 ## 1. Política de Versión Única y Pre-requisitos
 
-Antes de etiquetar un release (`v6.0.0`), verifica que la versión esté sincronizada exactamente en todos los archivos canónicos:
+Antes de etiquetar un release (`v6.1.0`), verifica que la versión esté sincronizada exactamente en todos los archivos canónicos:
 
-- `package.json` (`"version": "6.0.0"`)
-- `src-tauri/Cargo.toml` (`version = "6.0.0"`)
-- `src-tauri/tauri.conf.json` (`"version": "6.0.0"`)
-- `CHANGELOG.md` (sección `## [6.0.0] - ...`, leída automáticamente por `scripts/extract-release-notes.mjs`)
+- `package.json` (`"version": "6.1.0"`)
+- `src-tauri/Cargo.toml` (`version = "6.1.0"`)
+- `src-tauri/tauri.conf.json` (`"version": "6.1.0"`)
+- `CHANGELOG.md` (sección `## [6.1.0] - ...`, leída automáticamente por `scripts/extract-release-notes.mjs`)
 - `AGENTS.md` y `docs/memory/PROJECT_CONTEXT.md`
 
 ---
@@ -126,8 +126,8 @@ keytool -genkeypair -v \
 
 ```bash
 # Asegúrate de estar en el commit final verificado y con CHANGELOG.md actualizado
-git tag -a v6.0.0 -m "Lokus v6.0.0"
-git push origin v6.0.0
+git tag -a v6.1.0 -m "Lokus v6.1.0"
+git push origin v6.1.0
 ```
 
 Ambos workflows de release ejecutarán primero el gate `verify`, compilarán los binarios/instaladores y adjuntarán artefactos junto con `SHA256SUMS-linux.txt`, `SHA256SUMS-windows.txt` y `SHA256SUMS-android.txt`.

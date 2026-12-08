@@ -18,16 +18,20 @@ use tokio::sync::Semaphore;
 
 use crate::ai::{
     extraer_datos_audiencia_con_contexto, preparar_contexto_extraccion_defensor,
-    segmentar_texto_masivo_con_llm, AiAudienciaOutput, ContextoExtraccionDefensor,
+    segmentar_texto_masivo_con_llm_con_settings, AiAudienciaOutput, ContextoExtraccionDefensor,
 };
 use crate::aprendizaje::{
     registrar_confirmacion_duplicado, registrar_confirmacion_duplicado_en,
-    registrar_descarte_falta_info, registrar_resultado_ia_rl, ruta_memoria, PrediccionLocalResumen,
+    registrar_descarte_falta_info, registrar_descarte_falta_info_en,
+    registrar_resultado_con_rl_en, registrar_resultado_ia_rl, ruta_memoria, PrediccionLocalResumen,
 };
+use crate::config::{estado_desde_settings, AppSettings};
 use crate::excel::{
-    actualizar_audiencia_por_huella, calcular_huella_audiencia, eliminar_registro_por_huella,
-    guardar_nueva_audiencia, leer_archivo_completo, obtener_capacidad_planilla,
-    CapacidadPlanilla,
+    actualizar_audiencia_por_huella, actualizar_audiencia_por_huella_en_con_anterior,
+    calcular_huella_audiencia, eliminar_registro_por_huella,
+    eliminar_registro_por_huella_en_con_anterior, escribir_planilla_fusionada_en,
+    guardar_nueva_audiencia, leer_archivo_completo, leer_archivo_en, obtener_capacidad_planilla,
+    obtener_capacidad_planilla_en, ruta_archivo, CapacidadPlanilla,
 };
 use crate::models::{
     buscar_posible_duplicado, normalizar_texto_sin_tildes, validar_audiencia, AudienciaInput,
@@ -66,6 +70,9 @@ pub struct CasoMasivo {
     pub archivo_destino: String,
     pub error_msg: Option<String>,
     pub procesado_en: String,
+    pub verificado_100: bool,
+    pub banda_confianza: String,
+    pub razones_incertidumbre: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -222,7 +229,7 @@ pub fn extraer_texto_desde_docx_bytes(bytes: &[u8]) -> Result<String, String> {
                             parrafo_idx_en_celda += 1;
                         }
                     }
-                    b"t" | b"instrText" => en_texto = true,
+                    b"t" => en_texto = true,
                     b"br" | b"cr" => {
                         if en_celda {
                             if !salida.ends_with([' ', '|']) {
@@ -263,7 +270,7 @@ pub fn extraer_texto_desde_docx_bytes(bytes: &[u8]) -> Result<String, String> {
             Ok(Event::End(e)) => {
                 let local = e.local_name();
                 match local.as_ref() {
-                    b"t" | b"instrText" => en_texto = false,
+                    b"t" => en_texto = false,
                     b"tc" if tabla_depth > 0 => {
                         en_celda = false;
                     }
@@ -436,7 +443,18 @@ fn es_fila_separadora_pipes(celdas: &[String]) -> bool {
 }
 
 fn es_encabezado_tabla_judicial(celdas: &[String]) -> bool {
+    if celdas.is_empty()
+        || celdas.iter().any(|c| c.chars().count() > 45)
+        || celdas
+            .iter()
+            .any(|c| c.chars().filter(|ch| ch.is_ascii_digit()).count() >= 4)
+    {
+        return false;
+    }
     let joined = normalizar_texto_sin_tildes(&celdas.join(" | ")).to_lowercase();
+    if joined.chars().count() > 180 {
+        return false;
+    }
     let pistas = [
         "audiencia",
         "fecha",
@@ -454,15 +472,16 @@ fn es_encabezado_tabla_judicial(celdas: &[String]) -> bool {
     matches >= 2
 }
 
-fn segmentar_tabla_pipes(texto: &str) -> Vec<String> {
+fn es_linea_tabla_pipes(linea: &str) -> bool {
+    let l = linea.trim();
+    l.contains('|') && l.chars().filter(|&c| c == '|').count() >= 2
+}
+
+fn segmentar_tabla_pipes_bloque(texto: &str, permitir_unico_con_encabezado: bool) -> Vec<String> {
     let mut filas: Vec<Vec<String>> = Vec::new();
     for linea in texto.lines() {
         let l = linea.trim();
-        if !l.contains('|') {
-            continue;
-        }
-        let pipes = l.chars().filter(|&c| c == '|').count();
-        if pipes < 2 {
+        if !es_linea_tabla_pipes(l) {
             continue;
         }
         let trimmed = l.trim_start_matches('|').trim_end_matches('|');
@@ -479,7 +498,7 @@ fn segmentar_tabla_pipes(texto: &str) -> Vec<String> {
         return Vec::new();
     }
 
-    let (encabezados, inicio) = if es_encabezado_tabla_judicial(&filas[0]) {
+    let (mut encabezados, inicio) = if es_encabezado_tabla_judicial(&filas[0]) {
         (Some(filas[0].clone()), 1usize)
     } else {
         (None, 0usize)
@@ -487,6 +506,10 @@ fn segmentar_tabla_pipes(texto: &str) -> Vec<String> {
 
     let mut casos = Vec::new();
     for row in &filas[inicio..] {
+        if es_encabezado_tabla_judicial(row) {
+            encabezados = Some(row.clone());
+            continue;
+        }
         let mut partes = Vec::new();
         for (col_idx, val) in row.iter().enumerate() {
             if val.is_empty() {
@@ -505,8 +528,86 @@ fn segmentar_tabla_pipes(texto: &str) -> Vec<String> {
             casos.push(unido);
         }
     }
-    if casos.len() >= 2 {
+    if casos.len() >= 2 || (permitir_unico_con_encabezado && encabezados.is_some() && !casos.is_empty()) {
         casos
+    } else {
+        Vec::new()
+    }
+}
+
+fn segmentar_tabla_pipes(texto: &str) -> Vec<String> {
+    segmentar_tabla_pipes_bloque(texto, false)
+}
+
+fn segmentar_mixto_tablas_y_narrativa(texto: &str) -> Vec<String> {
+    let mut bloques: Vec<(bool, Vec<&str>)> = Vec::new();
+    for linea in texto.lines() {
+        let es_pipe = es_linea_tabla_pipes(linea);
+        if es_pipe {
+            if let Some((true, ref mut ls)) = bloques.last_mut() {
+                ls.push(linea);
+            } else {
+                bloques.push((true, vec![linea]));
+            }
+        } else if linea.trim().is_empty() {
+            // Mantener líneas vacías dentro del bloque narrativo (separadores de párrafos),
+            // pero no romper una tabla si hay una línea en blanco accidental en medio? No, en Markdown
+            // una línea vacía separa tablas consecutivas con encabezados distintos.
+            if let Some((false, ref mut ls)) = bloques.last_mut() {
+                ls.push(linea);
+            } else {
+                bloques.push((false, vec![linea]));
+            }
+        } else if let Some((false, ref mut ls)) = bloques.last_mut() {
+            ls.push(linea);
+        } else {
+            bloques.push((false, vec![linea]));
+        }
+    }
+
+    if !bloques.iter().any(|(es_t, _)| *es_t) {
+        return Vec::new();
+    }
+
+    let mut hubo_tabla_valida = false;
+    let mut salida = Vec::new();
+    for (es_tabla, lineas) in bloques {
+        let trozo = lineas.join("\n");
+        let trimmed = trozo.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if es_tabla {
+            let casos_tbl = segmentar_tabla_pipes_bloque(trimmed, true);
+            if !casos_tbl.is_empty() {
+                hubo_tabla_valida = true;
+                salida.extend(casos_tbl);
+            }
+        } else {
+            let lineas_limpias: Vec<&str> = trimmed
+                .lines()
+                .filter(|l| !es_encabezado_documento_puro(l))
+                .collect();
+            let limpio = lineas_limpias.join("\n");
+            let limpio_t = limpio.trim();
+            if limpio_t.chars().count() < 18 {
+                continue;
+            }
+            let segs = segmentar_sin_tablas(limpio_t);
+            for s in segs {
+                let st = s.trim();
+                if st.chars().count() >= 18
+                    && !es_encabezado_documento_puro(st)
+                    && (parece_parrafo_caso_judicial(st) || st.chars().count() >= 28)
+                {
+                    salida.push(st.to_string());
+                }
+            }
+        }
+    }
+
+    if hubo_tabla_valida {
+        salida
     } else {
         Vec::new()
     }
@@ -765,11 +866,74 @@ pub fn segmentar_casos_determinista(texto: &str) -> Vec<String> {
         return vec![trimmed.to_string()];
     }
 
-    // 0) Tablas Markdown / tablas Word extraídas con pipes (`| col1 | col2 | ... |`)
+    // 0a) Bloques separados explícitamente por líneas divisorias (`---`, `===`, `***`)
+    let por_separador = dividir_por_regla_horizontal(trimmed);
+    if !por_separador.is_empty() {
+        let mut salida = Vec::new();
+        for sub in por_separador {
+            let sub_segs = segmentar_casos_determinista(&sub);
+            if sub_segs.is_empty() {
+                salida.push(sub);
+            } else {
+                salida.extend(sub_segs);
+            }
+        }
+        return salida;
+    }
+
+    // 0) Documentos mixtos (párrafos narrativos + una o más tablas Markdown/Word con pipes)
+    let por_mixto = segmentar_mixto_tablas_y_narrativa(trimmed);
+    if !por_mixto.is_empty() {
+        return por_mixto;
+    }
+
+    // Respaldo tabular clásico si las filas con pipes estaban intercaladas con líneas sin pipes
     let por_tabla = segmentar_tabla_pipes(trimmed);
     if !por_tabla.is_empty() {
         return por_tabla;
     }
+
+    segmentar_sin_tablas(trimmed)
+}
+
+fn dividir_por_regla_horizontal(texto: &str) -> Vec<String> {
+    let mut bloques = Vec::new();
+    let mut actual = Vec::new();
+    let mut tuvo_separador = false;
+    for linea in texto.lines() {
+        let t = linea.trim();
+        let es_sep = !t.is_empty()
+            && !t.contains('|')
+            && (3..=24).contains(&t.len())
+            && (t.chars().all(|c| c == '-')
+                || t.chars().all(|c| c == '=')
+                || t.chars().all(|c| c == '*'));
+        if es_sep {
+            tuvo_separador = true;
+            let bloque = actual.join("\n").trim().to_string();
+            if !bloque.is_empty() {
+                bloques.push(bloque);
+            }
+            actual.clear();
+        } else {
+            actual.push(linea);
+        }
+    }
+    let ultimo = actual.join("\n").trim().to_string();
+    if !ultimo.is_empty() {
+        bloques.push(ultimo);
+    }
+    if tuvo_separador
+        && bloques.len() >= 2
+        && bloques.iter().all(|b| b.chars().count() >= 18)
+    {
+        bloques
+    } else {
+        Vec::new()
+    }
+}
+
+fn segmentar_sin_tablas(trimmed: &str) -> Vec<String> {
 
     // 1) Mensajes reenviados de WhatsApp `[HH:MM AM/PM, DD/MM/YYYY] Remitente: ...`
     let por_wa = segmentar_whatsapp(trimmed);
@@ -972,13 +1136,22 @@ fn dividir_texto_por_anclas(texto: &str, anclas: &[String]) -> Vec<String> {
     salida
 }
 
-pub async fn segmentar_casos_hibrido(texto: &str) -> Vec<String> {
+pub async fn segmentar_casos_hibrido_con_settings(
+    texto: &str,
+    settings: Option<&AppSettings>,
+) -> Vec<String> {
     let normalizado = texto.replace("\r\n", "\n").replace('\r', "\n");
     let trimmed = normalizado.trim();
     if !trimmed.is_empty() && es_acta_judicial_unica(trimmed) {
         return vec![trimmed.to_string()];
     }
     let etapa_a = segmentar_casos_determinista(texto);
+    let tiene_llm_config = settings.is_some_and(|s| {
+        !s.openai_api_key.trim().is_empty() || !s.gemini_api_key.trim().is_empty()
+    });
+    if !tiene_llm_config {
+        return etapa_a;
+    }
     let requiere_llm = (etapa_a.len() == 1 && texto.chars().count() >= 320)
         || etapa_a.iter().any(|b| b.chars().count() >= 900);
     if !requiere_llm {
@@ -988,7 +1161,8 @@ pub async fn segmentar_casos_hibrido(texto: &str) -> Vec<String> {
     let mut salida = Vec::new();
     for bloque in &etapa_a {
         if bloque.chars().count() >= 320 {
-            if let Ok(anclas) = segmentar_texto_masivo_con_llm(bloque).await {
+            if let Ok(anclas) = segmentar_texto_masivo_con_llm_con_settings(bloque, settings).await
+            {
                 let sub = dividir_texto_por_anclas(bloque, &anclas);
                 if sub.len() >= 2 {
                     salida.extend(sub);
@@ -1003,6 +1177,11 @@ pub async fn segmentar_casos_hibrido(texto: &str) -> Vec<String> {
     } else {
         salida
     }
+}
+
+pub async fn segmentar_casos_hibrido(texto: &str) -> Vec<String> {
+    let settings = crate::config::cargar_settings();
+    segmentar_casos_hibrido_con_settings(texto, Some(&settings)).await
 }
 
 fn construir_audiencia_desde_salida(out: &AiAudienciaOutput) -> AudienciaInput {
@@ -1046,14 +1225,19 @@ fn es_error_reintentable(err: &str) -> bool {
         || l.contains("502")
         || l.contains("503")
         || l.contains("504")
+        || l.contains("529")
         || l.contains("tiempo de espera")
         || l.contains("timeout")
         || l.contains("rate")
         || l.contains("límite")
+        || l.contains("overloaded")
+        || l.contains("temporarily")
+        || l.contains("connection")
+        || l.contains("reset")
 }
 
 async fn extraer_con_backoff(texto: &str, ctx: &ContextoExtraccionDefensor) -> Result<AiAudienciaOutput, String> {
-    let delays_ms = [1000_u64, 2500_u64];
+    let delays_ms = [1000_u64, 2500_u64, 5000_u64];
     let mut intento = 0usize;
     loop {
         match extraer_datos_audiencia_con_contexto(texto, ctx).await {
@@ -1067,19 +1251,50 @@ async fn extraer_con_backoff(texto: &str, ctx: &ContextoExtraccionDefensor) -> R
     }
 }
 
+fn banda_desde_porcentaje(pct: u8, verificado_100: bool) -> String {
+    if verificado_100 && pct == 100 {
+        return "verificado_100".to_string();
+    }
+    match pct {
+        95..=99 => "seguro_95",
+        90..=94 => "revisar_90",
+        80..=89 => "poco_seguro_80",
+        _ => "baja_seguridad",
+    }
+    .to_string()
+}
+
 fn aplicar_resultado_ia_a_caso(
     caso: &mut CasoMasivo,
     out: AiAudienciaOutput,
     existentes: &[RegistroAudiencia],
 ) {
     let datos = construir_audiencia_desde_salida(&out);
-    let conf_pct = (out.confianza_global.clamp(0.0, 1.0) * 100.0).round() as u8;
     let falta_info = matches!(
         out.banda_triaje.trim(),
         "falta_info_segura" | "posible_falta_info" | "falta_info"
     ) || out.prob_subible < 0.45
         || (out.prob_subible < 0.65 && !out.pregunta_falta_info.trim().is_empty());
     let duplicado = buscar_posible_duplicado(existentes, &datos, None);
+
+    let mut razones = out.razones_incertidumbre;
+    let (conf_pct, verificado_100_final, banda_final) =
+        if out.verificado_100 && out.confianza_global >= 0.9999 && duplicado.is_none() {
+            (100u8, true, "verificado_100".to_string())
+        } else {
+            let capped = if duplicado.is_some() {
+                let msg_dup = "Posible duplicado detectado en la planilla o en el lote.";
+                if !razones.iter().any(|r| r == msg_dup) {
+                    razones.push(msg_dup.to_string());
+                }
+                out.confianza_global.min(0.94)
+            } else {
+                out.confianza_global.min(0.99)
+            };
+            let pct = (capped.clamp(0.05, 0.99) * 100.0 + 1e-9).floor() as u8;
+            let banda = banda_desde_porcentaje(pct, false);
+            (pct, false, banda)
+        };
 
     caso.prediccion = Some(datos.clone());
     caso.prediccion_original = Some(datos);
@@ -1089,6 +1304,9 @@ fn aplicar_resultado_ia_a_caso(
     caso.heuristicas_aplicadas = out.heuristicas_aplicadas;
     caso.prediccion_local = out.prediccion_local;
     caso.confianza_porcentaje = conf_pct;
+    caso.verificado_100 = verificado_100_final;
+    caso.banda_confianza = banda_final;
+    caso.razones_incertidumbre = razones;
     caso.confianza_por_campo = out.confianza_por_campo;
     caso.campos_dudosos = out.campos_baja_confianza;
     caso.prob_subible = out.prob_subible;
@@ -1126,6 +1344,27 @@ fn detectar_duplicados_internos_lote(lote: &mut LoteMasivo) {
         if lote.casos[idx].posible_duplicado.is_none() {
             if let Some(dup) = buscar_posible_duplicado(&previos, &pred, None) {
                 lote.casos[idx].posible_duplicado = Some(dup);
+            }
+        }
+        // Invariante absoluta: ningún caso con posible_duplicado puede permanecer en 100% o > 94%
+        if lote.casos[idx].posible_duplicado.is_some() {
+            let c = &mut lote.casos[idx];
+            if c.confianza_porcentaje > 94 {
+                c.confianza_porcentaje = 94;
+            }
+            c.verificado_100 = false;
+            c.banda_confianza = banda_desde_porcentaje(c.confianza_porcentaje, false);
+            let msg_dup = "Posible duplicado detectado en la planilla o en el lote.";
+            if !c.razones_incertidumbre.iter().any(|r| r == msg_dup) {
+                c.razones_incertidumbre.push(msg_dup.to_string());
+            }
+        } else if lote.casos[idx].prediccion.is_some() {
+            let c = &mut lote.casos[idx];
+            if c.confianza_porcentaje == 100 && !c.verificado_100 {
+                c.confianza_porcentaje = 99;
+            }
+            if c.banda_confianza.is_empty() {
+                c.banda_confianza = banda_desde_porcentaje(c.confianza_porcentaje, c.verificado_100);
             }
         }
         if !pred.radicado.trim().is_empty() && !pred.fecha.trim().is_empty() {
@@ -1193,19 +1432,62 @@ fn ordenar_y_contar_lote(lote: &mut LoteMasivo) -> (usize, usize, usize, usize) 
     (procesados, por_revisar, falta_info, errores)
 }
 
-pub async fn preparar_lote_masivo(
-    archivo_destino: String,
+fn guardar_nueva_audiencia_aislada_en(
+    ruta_planilla: &Path,
+    datos: &AudienciaInput,
+    permitir_duplicado: bool,
+) -> Result<TotalesExcel, String> {
+    let (existentes, _, defensor) = leer_archivo_en(ruta_planilla)?;
+    if !permitir_duplicado {
+        if let Some(dup) = buscar_posible_duplicado(&existentes, datos, None) {
+            let json = serde_json::to_string(&dup)
+                .map_err(|e| format!("Error serializando duplicado: {}", e))?;
+            return Err(format!("POSIBLE_DUPLICADO:{}", json));
+        }
+    }
+    let cap = obtener_capacidad_planilla_en(ruta_planilla)?;
+    if cap.disponibles == 0 {
+        return Err(
+            "La planilla alcanzó su límite máximo de 100 registros. Elige o crea otra planilla."
+                .to_string(),
+        );
+    }
+    let mut todos: Vec<AudienciaInput> = existentes
+        .into_iter()
+        .map(|r| AudienciaInput {
+            radicado: r.radicado,
+            tipo: r.tipo,
+            fecha: r.fecha,
+            hora: r.hora,
+            juzgado: r.juzgado,
+            realizada: r.realizada,
+            motivo: r.motivo,
+            observaciones: r.observaciones,
+        })
+        .collect();
+    todos.push(datos.clone());
+    escribir_planilla_fusionada_en(ruta_planilla, &defensor, &todos)?;
+    let (_, totales, _) = leer_archivo_en(ruta_planilla)?;
+    Ok(totales)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn preparar_lote_masivo_en(
+    ruta_lote: &Path,
+    ruta_planilla: &Path,
+    archivo_destino_etiqueta: String,
     texto_directo: Option<String>,
     archivo_nombre: Option<String>,
     archivo_b64: Option<String>,
     archivos: Option<Vec<ArchivoMasivoInput>>,
+    settings_llm: Option<&AppSettings>,
 ) -> Result<LoteMasivo, String> {
-    let archivo_limpio = archivo_destino.trim().to_string();
+    let archivo_limpio = archivo_destino_etiqueta.trim().to_string();
     if archivo_limpio.is_empty() {
         return Err("Selecciona la planilla de destino antes de analizar el lote.".to_string());
     }
-    let _cap = obtener_capacidad_planilla(&archivo_limpio)?;
-    let (_, _, defensor) = leer_archivo_completo(&archivo_limpio)?;
+    let _cap = obtener_capacidad_planilla_en(ruta_planilla)?;
+    let (_, _, defensor) = leer_archivo_en(ruta_planilla)?;
 
     let lista_archivos: Vec<ArchivoMasivoInput> = archivos
         .unwrap_or_default()
@@ -1226,10 +1508,11 @@ pub async fn preparar_lote_masivo(
                 extraer_texto_fuente(None, Some(&nombre_item), Some(&item.contenido_b64))
                     .map_err(|e| format!("{}: {}", nombre_item, e))?;
             nombres.push(nombre_ok);
-            todos_fragmentos.extend(segmentar_casos_hibrido(&texto_bruto).await);
+            todos_fragmentos
+                .extend(segmentar_casos_hibrido_con_settings(&texto_bruto, settings_llm).await);
         }
         if let Some(txt) = texto_directo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            todos_fragmentos.extend(segmentar_casos_hibrido(txt).await);
+            todos_fragmentos.extend(segmentar_casos_hibrido_con_settings(txt, settings_llm).await);
         }
         let etiqueta = if nombres.len() == 1 {
             nombres[0].clone()
@@ -1248,7 +1531,7 @@ pub async fn preparar_lote_masivo(
             archivo_nombre.as_deref(),
             archivo_b64.as_deref(),
         )?;
-        let fragmentos = segmentar_casos_hibrido(&texto_bruto).await;
+        let fragmentos = segmentar_casos_hibrido_con_settings(&texto_bruto, settings_llm).await;
         (fragmentos, fuente_nombre)
     };
     if fragmentos.is_empty() {
@@ -1282,35 +1565,72 @@ pub async fn preparar_lote_masivo(
     };
 
     let _guard = BLOQUEO_LOTE.lock().unwrap_or_else(|e| e.into_inner());
-    guardar_lote_en(&ruta_lote_activo(), &lote)?;
+    guardar_lote_en(ruta_lote, &lote)?;
     Ok(lote)
 }
 
-async fn ejecutar_workers_sobre_lote(
-    app: &tauri::AppHandle,
+pub async fn preparar_lote_masivo(
+    archivo_destino: String,
+    texto_directo: Option<String>,
+    archivo_nombre: Option<String>,
+    archivo_b64: Option<String>,
+    archivos: Option<Vec<ArchivoMasivoInput>>,
+) -> Result<LoteMasivo, String> {
+    let archivo_limpio = archivo_destino.trim().to_string();
+    if archivo_limpio.is_empty() {
+        return Err("Selecciona la planilla de destino antes de analizar el lote.".to_string());
+    }
+    let ruta_planilla = ruta_archivo(&archivo_limpio)?;
+    let settings_llm = crate::config::cargar_settings();
+    preparar_lote_masivo_en(
+        &ruta_lote_activo(),
+        &ruta_planilla,
+        archivo_limpio,
+        texto_directo,
+        archivo_nombre,
+        archivo_b64,
+        archivos,
+        Some(&settings_llm),
+    )
+    .await
+}
+
+async fn ejecutar_workers_interno(
+    app: Option<&tauri::AppHandle>,
+    ruta_lote: &Path,
+    ruta_planilla_override: Option<&Path>,
+    ctx_override: Option<Arc<ContextoExtraccionDefensor>>,
     reevaluar_pendientes: bool,
 ) -> Result<LoteMasivo, String> {
     let mut lote = {
         let _guard = BLOQUEO_LOTE.lock().unwrap_or_else(|e| e.into_inner());
-        cargar_lote_en(&ruta_lote_activo())
+        cargar_lote_en(ruta_lote)
             .ok_or_else(|| "No hay un lote masivo preparado para procesar.".to_string())?
     };
 
-    let (existentes, _, defensor_planilla) = leer_archivo_completo(&lote.archivo_destino)?;
+    let (existentes, _, defensor_planilla) = if let Some(ruta_pl) = ruta_planilla_override {
+        leer_archivo_en(ruta_pl)?
+    } else {
+        leer_archivo_completo(&lote.archivo_destino)?
+    };
     if !defensor_planilla.trim().is_empty() {
         lote.defensor = defensor_planilla;
     }
 
-    let def_owned = if lote.defensor.trim().is_empty() {
-        None
+    let ctx = if let Some(c) = ctx_override {
+        c
     } else {
-        Some(lote.defensor.clone())
+        let def_owned = if lote.defensor.trim().is_empty() {
+            None
+        } else {
+            Some(lote.defensor.clone())
+        };
+        tokio::task::spawn_blocking(move || {
+            Arc::new(preparar_contexto_extraccion_defensor(def_owned.as_deref()))
+        })
+        .await
+        .map_err(|e| format!("Error preparando contexto de extracción: {}", e))?
     };
-    let ctx = tokio::task::spawn_blocking(move || {
-        Arc::new(preparar_contexto_extraccion_defensor(def_owned.as_deref()))
-    })
-    .await
-    .map_err(|e| format!("Error preparando contexto de extracción: {}", e))?;
 
     let indices_objetivo: Vec<usize> = lote
         .casos
@@ -1329,29 +1649,32 @@ async fn ejecutar_workers_sobre_lote(
     if reevaluar_pendientes {
         lote.ediciones_desde_ultima_reevaluacion = 0;
         let _guard = BLOQUEO_LOTE.lock().unwrap_or_else(|e| e.into_inner());
-        guardar_lote_en(&ruta_lote_activo(), &lote)?;
+        guardar_lote_en(ruta_lote, &lote)?;
     }
 
     if indices_objetivo.is_empty() {
         ordenar_y_contar_lote(&mut lote);
-        let _ = app.emit(
-            "masivo://progreso",
-            ProgresoMasivoEvento {
-                lote_id: lote.id.clone(),
-                procesados: lote.procesados,
-                total: lote.total_casos,
-                por_revisar: lote.casos.iter().filter(|c| c.estado == "por_revisar").count(),
-                falta_info: lote.casos.iter().filter(|c| c.estado == "falta_info").count(),
-                errores: lote.casos.iter().filter(|c| c.estado == "error").count(),
-                terminado: true,
-            },
-        );
+        if let Some(app_h) = app {
+            let _ = app_h.emit(
+                "masivo://progreso",
+                ProgresoMasivoEvento {
+                    lote_id: lote.id.clone(),
+                    procesados: lote.procesados,
+                    total: lote.total_casos,
+                    por_revisar: lote.casos.iter().filter(|c| c.estado == "por_revisar").count(),
+                    falta_info: lote.casos.iter().filter(|c| c.estado == "falta_info").count(),
+                    errores: lote.casos.iter().filter(|c| c.estado == "error").count(),
+                    terminado: true,
+                },
+            );
+        }
         return Ok(lote);
     }
 
     let lote_shared = Arc::new(tokio::sync::Mutex::new(lote));
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENCIA_MASIVO));
     let existentes_arc = Arc::new(existentes);
+    let ruta_lote_arc = Arc::new(ruta_lote.to_path_buf());
     let mut handles = Vec::with_capacity(indices_objetivo.len());
 
     for idx in indices_objetivo {
@@ -1359,7 +1682,8 @@ async fn ejecutar_workers_sobre_lote(
         let ctx_c = ctx.clone();
         let lote_c = lote_shared.clone();
         let ex_c = existentes_arc.clone();
-        let app_c = app.clone();
+        let app_c = app.cloned();
+        let ruta_lote_c = ruta_lote_arc.clone();
 
         let texto_caso = {
             let guard = lote_c.lock().await;
@@ -1394,7 +1718,7 @@ async fn ejecutar_workers_sobre_lote(
                 g.procesados = proc_now;
                 {
                     let _disk = BLOQUEO_LOTE.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = guardar_lote_en(&ruta_lote_activo(), &g);
+                    let _ = guardar_lote_en(&ruta_lote_c, &g);
                 }
                 ProgresoMasivoEvento {
                     lote_id: g.id.clone(),
@@ -1406,7 +1730,9 @@ async fn ejecutar_workers_sobre_lote(
                     terminado: false,
                 }
             };
-            let _ = app_c.emit("masivo://progreso", evento);
+            if let Some(app_h) = app_c {
+                let _ = app_h.emit("masivo://progreso", evento);
+            }
         }));
     }
 
@@ -1418,33 +1744,48 @@ async fn ejecutar_workers_sobre_lote(
     let (procesados, por_revisar, falta_info, errores) = ordenar_y_contar_lote(&mut lote_final);
     {
         let _guard = BLOQUEO_LOTE.lock().unwrap_or_else(|e| e.into_inner());
-        guardar_lote_en(&ruta_lote_activo(), &lote_final)?;
+        guardar_lote_en(ruta_lote, &lote_final)?;
     }
-    let _ = app.emit(
-        "masivo://progreso",
-        ProgresoMasivoEvento {
-            lote_id: lote_final.id.clone(),
-            procesados,
-            total: lote_final.total_casos,
-            por_revisar,
-            falta_info,
-            errores,
-            terminado: true,
-        },
-    );
+    if let Some(app_h) = app {
+        let _ = app_h.emit(
+            "masivo://progreso",
+            ProgresoMasivoEvento {
+                lote_id: lote_final.id.clone(),
+                procesados,
+                total: lote_final.total_casos,
+                por_revisar,
+                falta_info,
+                errores,
+                terminado: true,
+            },
+        );
+    }
 
     Ok(lote_final)
 }
 
+pub async fn ejecutar_workers_aislado_en(
+    ruta_lote: &Path,
+    ruta_planilla: &Path,
+    ctx: Arc<ContextoExtraccionDefensor>,
+    reevaluar_pendientes: bool,
+) -> Result<LoteMasivo, String> {
+    ejecutar_workers_interno(None, ruta_lote, Some(ruta_planilla), Some(ctx), reevaluar_pendientes)
+        .await
+}
+
 pub async fn procesar_lote_masivo(app: tauri::AppHandle) -> Result<LoteMasivo, String> {
-    ejecutar_workers_sobre_lote(&app, false).await
+    ejecutar_workers_interno(Some(&app), &ruta_lote_activo(), None, None, false).await
 }
 
 pub async fn reevaluar_pendientes_masivo(app: tauri::AppHandle) -> Result<LoteMasivo, String> {
-    ejecutar_workers_sobre_lote(&app, true).await
+    ejecutar_workers_interno(Some(&app), &ruta_lote_activo(), None, None, true).await
 }
 
-pub fn enviar_caso_masivo(
+fn enviar_caso_masivo_interno(
+    ruta_lote: &Path,
+    ruta_planilla_override: Option<&Path>,
+    ruta_memoria_override: Option<&Path>,
     caso_id: &str,
     datos_finales: AudienciaInput,
     comentario_usuario: Option<String>,
@@ -1452,7 +1793,7 @@ pub fn enviar_caso_masivo(
 ) -> Result<ResultadoEnvioMasivo, String> {
     validar_audiencia(&datos_finales, true)?;
     let _guard = BLOQUEO_LOTE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut lote = cargar_lote_en(&ruta_lote_activo())
+    let mut lote = cargar_lote_en(ruta_lote)
         .ok_or_else(|| "No hay un lote masivo activo.".to_string())?;
     let idx = lote
         .casos
@@ -1468,7 +1809,11 @@ pub fn enviar_caso_masivo(
     } else {
         lote.archivo_destino.clone()
     };
-    let cap_antes = obtener_capacidad_planilla(&archivo_dest)?;
+    let cap_antes = if let Some(ruta_pl) = ruta_planilla_override {
+        obtener_capacidad_planilla_en(ruta_pl)?
+    } else {
+        obtener_capacidad_planilla(&archivo_dest)?
+    };
     if cap_antes.disponibles == 0 {
         return Err(
             "La planilla alcanzó su límite máximo de 100 registros. Elige o crea otra planilla."
@@ -1476,7 +1821,11 @@ pub fn enviar_caso_masivo(
         );
     }
 
-    let totales = guardar_nueva_audiencia(&archivo_dest, &datos_finales, permitir_duplicado)?;
+    let totales = if let Some(ruta_pl) = ruta_planilla_override {
+        guardar_nueva_audiencia_aislada_en(ruta_pl, &datos_finales, permitir_duplicado)?
+    } else {
+        guardar_nueva_audiencia(&archivo_dest, &datos_finales, permitir_duplicado)?
+    };
     let huella = calcular_huella_audiencia(&datos_finales);
 
     let (
@@ -1521,17 +1870,35 @@ pub fn enviar_caso_masivo(
     };
 
     if !ya_registrado {
-        let _ = registrar_resultado_ia_rl(
-            &texto_caso,
-            &pred_ia,
-            &datos_finales,
-            &reglas_iny,
-            defensor_opt.as_deref(),
-            pred_loc.as_ref(),
-            raw_llm.as_ref(),
-            &heur_apl,
-            comentario_usuario.as_deref(),
-        );
+        if let Some(ruta_mem) = ruta_memoria_override {
+            let estado = estado_desde_settings(&AppSettings::default());
+            let _ = registrar_resultado_con_rl_en(
+                ruta_mem,
+                &texto_caso,
+                &pred_ia,
+                &datos_finales,
+                &estado.provider,
+                &estado.model,
+                &reglas_iny,
+                defensor_opt.as_deref(),
+                pred_loc.as_ref(),
+                raw_llm.as_ref(),
+                &heur_apl,
+                comentario_usuario.as_deref(),
+            );
+        } else {
+            let _ = registrar_resultado_ia_rl(
+                &texto_caso,
+                &pred_ia,
+                &datos_finales,
+                &reglas_iny,
+                defensor_opt.as_deref(),
+                pred_loc.as_ref(),
+                raw_llm.as_ref(),
+                &heur_apl,
+                comentario_usuario.as_deref(),
+            );
+        }
     }
 
     if let Some(c) = lote.casos.get_mut(idx) {
@@ -1557,8 +1924,12 @@ pub fn enviar_caso_masivo(
     }
 
     ordenar_y_contar_lote(&mut lote);
-    guardar_lote_en(&ruta_lote_activo(), &lote)?;
-    let capacidad = obtener_capacidad_planilla(&archivo_dest)?;
+    guardar_lote_en(ruta_lote, &lote)?;
+    let capacidad = if let Some(ruta_pl) = ruta_planilla_override {
+        obtener_capacidad_planilla_en(ruta_pl)?
+    } else {
+        obtener_capacidad_planilla(&archivo_dest)?
+    };
     Ok(ResultadoEnvioMasivo {
         lote,
         totales,
@@ -1566,12 +1937,51 @@ pub fn enviar_caso_masivo(
     })
 }
 
-pub fn rechazar_caso_masivo(
+pub fn enviar_caso_masivo_en(
+    ruta_lote: &Path,
+    ruta_planilla: &Path,
+    ruta_memoria_path: &Path,
+    caso_id: &str,
+    datos_finales: AudienciaInput,
+    comentario_usuario: Option<String>,
+    permitir_duplicado: bool,
+) -> Result<ResultadoEnvioMasivo, String> {
+    enviar_caso_masivo_interno(
+        ruta_lote,
+        Some(ruta_planilla),
+        Some(ruta_memoria_path),
+        caso_id,
+        datos_finales,
+        comentario_usuario,
+        permitir_duplicado,
+    )
+}
+
+pub fn enviar_caso_masivo(
+    caso_id: &str,
+    datos_finales: AudienciaInput,
+    comentario_usuario: Option<String>,
+    permitir_duplicado: bool,
+) -> Result<ResultadoEnvioMasivo, String> {
+    enviar_caso_masivo_interno(
+        &ruta_lote_activo(),
+        None,
+        None,
+        caso_id,
+        datos_finales,
+        comentario_usuario,
+        permitir_duplicado,
+    )
+}
+
+fn rechazar_caso_masivo_interno(
+    ruta_lote: &Path,
+    ruta_memoria_override: Option<&Path>,
     caso_id: &str,
     comentario_usuario: Option<String>,
 ) -> Result<LoteMasivo, String> {
     let _guard = BLOQUEO_LOTE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut lote = cargar_lote_en(&ruta_lote_activo())
+    let mut lote = cargar_lote_en(ruta_lote)
         .ok_or_else(|| "No hay un lote masivo activo.".to_string())?;
     let idx = lote
         .casos
@@ -1598,13 +2008,24 @@ pub fn rechazar_caso_masivo(
             },
         )
     };
-    let _ = registrar_descarte_falta_info(
-        &texto,
-        &pred,
-        def_opt.as_deref(),
-        pred_loc.as_ref(),
-        comentario_usuario.as_deref(),
-    );
+    if let Some(ruta_mem) = ruta_memoria_override {
+        let _ = registrar_descarte_falta_info_en(
+            ruta_mem,
+            &texto,
+            &pred,
+            def_opt.as_deref(),
+            pred_loc.as_ref(),
+            comentario_usuario.as_deref(),
+        );
+    } else {
+        let _ = registrar_descarte_falta_info(
+            &texto,
+            &pred,
+            def_opt.as_deref(),
+            pred_loc.as_ref(),
+            comentario_usuario.as_deref(),
+        );
+    }
 
     if let Some(c) = lote.casos.get_mut(idx) {
         c.estado = "descartado".to_string();
@@ -1618,8 +2039,24 @@ pub fn rechazar_caso_masivo(
     lote.ediciones_desde_ultima_reevaluacion =
         lote.ediciones_desde_ultima_reevaluacion.saturating_add(1);
     ordenar_y_contar_lote(&mut lote);
-    guardar_lote_en(&ruta_lote_activo(), &lote)?;
+    guardar_lote_en(ruta_lote, &lote)?;
     Ok(lote)
+}
+
+pub fn rechazar_caso_masivo_en(
+    ruta_lote: &Path,
+    ruta_memoria_path: &Path,
+    caso_id: &str,
+    comentario_usuario: Option<String>,
+) -> Result<LoteMasivo, String> {
+    rechazar_caso_masivo_interno(ruta_lote, Some(ruta_memoria_path), caso_id, comentario_usuario)
+}
+
+pub fn rechazar_caso_masivo(
+    caso_id: &str,
+    comentario_usuario: Option<String>,
+) -> Result<LoteMasivo, String> {
+    rechazar_caso_masivo_interno(&ruta_lote_activo(), None, caso_id, comentario_usuario)
 }
 
 fn confirmar_duplicado_caso_en(
@@ -1696,6 +2133,16 @@ fn confirmar_duplicado_caso_en(
     Ok(lote)
 }
 
+pub fn confirmar_duplicado_caso_masivo_en(
+    ruta_lote: &Path,
+    ruta_memoria_path: &Path,
+    caso_id: &str,
+    comentario_usuario: Option<String>,
+) -> Result<LoteMasivo, String> {
+    let _guard = BLOQUEO_LOTE.lock().unwrap_or_else(|e| e.into_inner());
+    confirmar_duplicado_caso_en(ruta_lote, Some(ruta_memoria_path), caso_id, comentario_usuario)
+}
+
 pub fn confirmar_duplicado_caso_masivo(
     caso_id: &str,
     comentario_usuario: Option<String>,
@@ -1704,7 +2151,10 @@ pub fn confirmar_duplicado_caso_masivo(
     confirmar_duplicado_caso_en(&ruta_lote_activo(), None, caso_id, comentario_usuario)
 }
 
-pub fn editar_recien_enviado_masivo(
+fn editar_recien_enviado_masivo_interno(
+    ruta_lote: &Path,
+    ruta_planilla_override: Option<&Path>,
+    ruta_memoria_override: Option<&Path>,
     caso_id: &str,
     datos_finales: AudienciaInput,
     comentario_usuario: Option<String>,
@@ -1712,7 +2162,7 @@ pub fn editar_recien_enviado_masivo(
 ) -> Result<ResultadoEnvioMasivo, String> {
     validar_audiencia(&datos_finales, true)?;
     let _guard = BLOQUEO_LOTE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut lote = cargar_lote_en(&ruta_lote_activo())
+    let mut lote = cargar_lote_en(ruta_lote)
         .ok_or_else(|| "No hay un lote masivo activo.".to_string())?;
     let idx = lote
         .casos
@@ -1730,12 +2180,22 @@ pub fn editar_recien_enviado_masivo(
         lote.archivo_destino.clone()
     };
 
-    let (totales, nueva_huella) = actualizar_audiencia_por_huella(
-        &archivo_dest,
-        &huella_actual,
-        &datos_finales,
-        permitir_duplicado,
-    )?;
+    let (totales, nueva_huella) = if let Some(ruta_pl) = ruta_planilla_override {
+        let (t, _, _, nh) = actualizar_audiencia_por_huella_en_con_anterior(
+            ruta_pl,
+            &huella_actual,
+            &datos_finales,
+            permitir_duplicado,
+        )?;
+        (t, nh)
+    } else {
+        actualizar_audiencia_por_huella(
+            &archivo_dest,
+            &huella_actual,
+            &datos_finales,
+            permitir_duplicado,
+        )?
+    };
 
     let (texto_caso, pred_ant, _raw_llm, reglas_iny, _heur_apl, pred_loc, def_opt) = {
         let c = &lote.casos[idx];
@@ -1756,17 +2216,35 @@ pub fn editar_recien_enviado_masivo(
     if pred_ant != datos_finales || comentario_usuario.as_deref().is_some_and(|s| !s.trim().is_empty()) {
         // Post-envío: comparamos solo el delta del usuario respecto a lo ya enviado sin re-atribuir
         // culpa a las heurísticas post-LLM ni al LLM crudo del turno original.
-        let _ = registrar_resultado_ia_rl(
-            &texto_caso,
-            &pred_ant,
-            &datos_finales,
-            &reglas_iny,
-            def_opt.as_deref(),
-            pred_loc.as_ref(),
-            None,
-            &[],
-            comentario_usuario.as_deref(),
-        );
+        if let Some(ruta_mem) = ruta_memoria_override {
+            let estado = estado_desde_settings(&AppSettings::default());
+            let _ = registrar_resultado_con_rl_en(
+                ruta_mem,
+                &texto_caso,
+                &pred_ant,
+                &datos_finales,
+                &estado.provider,
+                &estado.model,
+                &reglas_iny,
+                def_opt.as_deref(),
+                pred_loc.as_ref(),
+                None,
+                &[],
+                comentario_usuario.as_deref(),
+            );
+        } else {
+            let _ = registrar_resultado_ia_rl(
+                &texto_caso,
+                &pred_ant,
+                &datos_finales,
+                &reglas_iny,
+                def_opt.as_deref(),
+                pred_loc.as_ref(),
+                None,
+                &[],
+                comentario_usuario.as_deref(),
+            );
+        }
         lote.ediciones_desde_ultima_reevaluacion =
             lote.ediciones_desde_ultima_reevaluacion.saturating_add(1);
     }
@@ -1783,8 +2261,12 @@ pub fn editar_recien_enviado_masivo(
     }
 
     ordenar_y_contar_lote(&mut lote);
-    guardar_lote_en(&ruta_lote_activo(), &lote)?;
-    let capacidad = obtener_capacidad_planilla(&archivo_dest)?;
+    guardar_lote_en(ruta_lote, &lote)?;
+    let capacidad = if let Some(ruta_pl) = ruta_planilla_override {
+        obtener_capacidad_planilla_en(ruta_pl)?
+    } else {
+        obtener_capacidad_planilla(&archivo_dest)?
+    };
     Ok(ResultadoEnvioMasivo {
         lote,
         totales,
@@ -1792,9 +2274,51 @@ pub fn editar_recien_enviado_masivo(
     })
 }
 
-pub fn deshacer_envio_masivo(caso_id: &str) -> Result<ResultadoEnvioMasivo, String> {
+#[allow(clippy::too_many_arguments)]
+pub fn editar_recien_enviado_masivo_en(
+    ruta_lote: &Path,
+    ruta_planilla: &Path,
+    ruta_memoria_path: &Path,
+    caso_id: &str,
+    datos_finales: AudienciaInput,
+    comentario_usuario: Option<String>,
+    permitir_duplicado: bool,
+) -> Result<ResultadoEnvioMasivo, String> {
+    editar_recien_enviado_masivo_interno(
+        ruta_lote,
+        Some(ruta_planilla),
+        Some(ruta_memoria_path),
+        caso_id,
+        datos_finales,
+        comentario_usuario,
+        permitir_duplicado,
+    )
+}
+
+pub fn editar_recien_enviado_masivo(
+    caso_id: &str,
+    datos_finales: AudienciaInput,
+    comentario_usuario: Option<String>,
+    permitir_duplicado: bool,
+) -> Result<ResultadoEnvioMasivo, String> {
+    editar_recien_enviado_masivo_interno(
+        &ruta_lote_activo(),
+        None,
+        None,
+        caso_id,
+        datos_finales,
+        comentario_usuario,
+        permitir_duplicado,
+    )
+}
+
+fn deshacer_envio_masivo_interno(
+    ruta_lote: &Path,
+    ruta_planilla_override: Option<&Path>,
+    caso_id: &str,
+) -> Result<ResultadoEnvioMasivo, String> {
     let _guard = BLOQUEO_LOTE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut lote = cargar_lote_en(&ruta_lote_activo())
+    let mut lote = cargar_lote_en(ruta_lote)
         .ok_or_else(|| "No hay un lote masivo activo.".to_string())?;
     let idx = lote
         .casos
@@ -1812,7 +2336,12 @@ pub fn deshacer_envio_masivo(caso_id: &str) -> Result<ResultadoEnvioMasivo, Stri
         lote.archivo_destino.clone()
     };
 
-    let totales = eliminar_registro_por_huella(&archivo_dest, &huella_actual)?;
+    let totales = if let Some(ruta_pl) = ruta_planilla_override {
+        let (t, _, _) = eliminar_registro_por_huella_en_con_anterior(ruta_pl, &huella_actual)?;
+        t
+    } else {
+        eliminar_registro_por_huella(&archivo_dest, &huella_actual)?
+    };
     if let Some(c) = lote.casos.get_mut(idx) {
         c.huella_excel = None;
         c.prediccion = c.prediccion_original.clone().or_else(|| c.prediccion.clone());
@@ -1824,13 +2353,29 @@ pub fn deshacer_envio_masivo(caso_id: &str) -> Result<ResultadoEnvioMasivo, Stri
     }
 
     ordenar_y_contar_lote(&mut lote);
-    guardar_lote_en(&ruta_lote_activo(), &lote)?;
-    let capacidad = obtener_capacidad_planilla(&archivo_dest)?;
+    guardar_lote_en(ruta_lote, &lote)?;
+    let capacidad = if let Some(ruta_pl) = ruta_planilla_override {
+        obtener_capacidad_planilla_en(ruta_pl)?
+    } else {
+        obtener_capacidad_planilla(&archivo_dest)?
+    };
     Ok(ResultadoEnvioMasivo {
         lote,
         totales,
         capacidad,
     })
+}
+
+pub fn deshacer_envio_masivo_en(
+    ruta_lote: &Path,
+    ruta_planilla: &Path,
+    caso_id: &str,
+) -> Result<ResultadoEnvioMasivo, String> {
+    deshacer_envio_masivo_interno(ruta_lote, Some(ruta_planilla), caso_id)
+}
+
+pub fn deshacer_envio_masivo(caso_id: &str) -> Result<ResultadoEnvioMasivo, String> {
+    deshacer_envio_masivo_interno(&ruta_lote_activo(), None, caso_id)
 }
 
 #[cfg(test)]
@@ -2691,5 +3236,863 @@ mod tests {
         assert_eq!(caso_aprendido.estado, "por_revisar");
         assert!(!caso_aprendido.posible_falta_info);
         assert!(caso_aprendido.pregunta_falta_info.is_empty());
+    }
+
+    #[test]
+    fn test_docx_ignora_instrtext_y_segmenta_mixto_narrativa_y_tablas() {
+        use std::io::Write;
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+      <w:r><w:instrText> HYPERLINK "https://ejemplo.local/campo-oculto" \o "999999999999999999999" </w:instrText></w:r>
+      <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+      <w:r><w:t>1. CUI 11001600001320240010100 Juzgado 5 Penal del Circuito, Preparatoria 15/05/2026 09:00 a. m. realizada</w:t></w:r>
+      <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:instrText> PAGE \* MERGEFORMAT </w:instrText></w:r>
+      <w:r><w:t></w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Fecha</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Hora</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Radicado</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Tipo de Audiencia</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Juzgado</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Realizada</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>16/05/2026</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>10:30</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>11001600001320240020200</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Acusacion</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Juzgado 3 Penal del Circuito</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>SI</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>17/05/2026</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>14:00</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>11001600001320240030300</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Juicio Oral</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Juzgado 8 Penal del Circuito</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>NO</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:p>
+      <w:r><w:t>2. CUI 11001600001320240040400 Juzgado 12 Penal Municipal, Imputacion 18/05/2026 16:15 no realizada por inasistencia del fiscal</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+
+        let mut buf = Vec::new();
+        {
+            let cursor = std::io::Cursor::new(&mut buf);
+            let mut zip = zip::ZipWriter::new(cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("word/document.xml", options).unwrap();
+            zip.write_all(doc_xml.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let texto = extraer_texto_desde_docx_bytes(&buf).expect("extract docx");
+        assert!(
+            !texto.contains("HYPERLINK")
+                && !texto.contains("campo-oculto")
+                && !texto.contains("MERGEFORMAT"),
+            "No debe filtrar codigo de campo w:instrText: {texto}"
+        );
+        let segmentos = segmentar_casos_determinista(&texto);
+        assert_eq!(
+            segmentos.len(),
+            4,
+            "Debe segmentar 2 parrafos narrativos + 2 filas de tabla sin perder casos: {segmentos:?}"
+        );
+        for cui in [
+            "11001600001320240010100",
+            "11001600001320240020200",
+            "11001600001320240030300",
+            "11001600001320240040400",
+        ] {
+            assert!(
+                segmentos.iter().any(|s| s.contains(cui)),
+                "Falta CUI {cui} en segmentos: {segmentos:?}"
+            );
+        }
+        // Verificar regla horizontal `---` en texto pegado
+        let sep_segs = segmentar_casos_determinista(
+            "Radicado 11001600001320240010100 audiencia realizada 15/05/2026\n---\nRadicado 11001600001320240020200 audiencia suspendida 16/05/2026",
+        );
+        assert_eq!(sep_segs.len(), 2);
+    }
+
+    fn crear_caso_masivo_test(id: &str, idx: usize, texto: &str) -> CasoMasivo {
+        CasoMasivo {
+            id: id.to_string(),
+            indice: idx,
+            texto_original: texto.to_string(),
+            estado: "pendiente".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_masivo_invariante_100_y_duplicado_capa_a() {
+        let mut caso_100 = crear_caso_masivo_test(
+            "c100",
+            0,
+            "CUI 11001600001320240010100 Preparatoria 15/05/2026 09:00 Juzgado 5 Penal del Circuito realizada",
+        );
+        let out_100 = AiAudienciaOutput {
+            fecha: "15/05/2026".to_string(),
+            hora: "09".to_string(),
+            minuto: "00".to_string(),
+            radicado: "11001600001320240010100".to_string(),
+            tipo_audiencia: "Preparatoria".to_string(),
+            juzgado: "Juzgado 5 Penal del Circuito".to_string(),
+            se_realizo: "SI".to_string(),
+            confianza_global: 1.0,
+            verificado_100: true,
+            banda_confianza: "verificado_100".to_string(),
+            ..Default::default()
+        };
+        aplicar_resultado_ia_a_caso(&mut caso_100, out_100, &[]);
+        assert_eq!(caso_100.confianza_porcentaje, 100);
+        assert!(caso_100.verificado_100);
+        assert_eq!(caso_100.banda_confianza, "verificado_100");
+
+        let mut caso_99_sin_verif = crear_caso_masivo_test(
+            "c99",
+            1,
+            "CUI 11001600001320240099900 Preparatoria 15/05/2026 09:00",
+        );
+        let out_99 = AiAudienciaOutput {
+            fecha: "15/05/2026".to_string(),
+            hora: "09".to_string(),
+            minuto: "00".to_string(),
+            radicado: "11001600001320240099900".to_string(),
+            tipo_audiencia: "Preparatoria".to_string(),
+            se_realizo: "SI".to_string(),
+            confianza_global: 0.996,
+            verificado_100: false,
+            banda_confianza: "seguro_95".to_string(),
+            ..Default::default()
+        };
+        aplicar_resultado_ia_a_caso(&mut caso_99_sin_verif, out_99, &[]);
+        assert_eq!(caso_99_sin_verif.confianza_porcentaje, 99);
+        assert!(!caso_99_sin_verif.verificado_100);
+        assert_eq!(caso_99_sin_verif.banda_confianza, "seguro_95");
+
+        let existente = vec![RegistroAudiencia {
+            fila_excel: 4,
+            numero: 1,
+            fecha: "15/05/2026".to_string(),
+            hora: "09:00".to_string(),
+            radicado: "110016000013202400101".to_string(), // 21 digitos equivalente al 23+00
+            tipo: "Preparatoria".to_string(),
+            juzgado: "Juzgado 5 Penal del Circuito".to_string(),
+            realizada: "SI".to_string(),
+            motivo: String::new(),
+            motivos_flags: [false; 8],
+            observaciones: String::new(),
+        }];
+        let mut caso_dup_ext = crear_caso_masivo_test(
+            "cdup_ext",
+            2,
+            "CUI 11001600001320240010100 Preparatoria 15/05/2026 09:00 Juzgado 5 Penal del Circuito realizada",
+        );
+        let out_dup_ext = AiAudienciaOutput {
+            fecha: "15/05/2026".to_string(),
+            hora: "09".to_string(),
+            minuto: "00".to_string(),
+            radicado: "11001 6000 013 2024 00101 00".to_string(),
+            tipo_audiencia: "Preparatoria".to_string(),
+            juzgado: "Juzgado 5 Penal del Circuito".to_string(),
+            se_realizo: "SI".to_string(),
+            confianza_global: 0.998,
+            verificado_100: true,
+            banda_confianza: "verificado_100".to_string(),
+            ..Default::default()
+        };
+        aplicar_resultado_ia_a_caso(&mut caso_dup_ext, out_dup_ext, &existente);
+        assert!(caso_dup_ext.posible_duplicado.is_some());
+        assert!(caso_dup_ext.confianza_porcentaje <= 94);
+        assert!(!caso_dup_ext.verificado_100);
+        assert_eq!(caso_dup_ext.banda_confianza, "revisar_90");
+
+        let mut lote_dup = LoteMasivo {
+            casos: vec![
+                caso_100.clone(),
+                crear_caso_masivo_test(
+                    "cdup_int",
+                    3,
+                    "CUI 11001600001320240010100 Preparatoria 15/05/2026 09:00",
+                ),
+            ],
+            ..Default::default()
+        };
+        let out_dup_int = AiAudienciaOutput {
+            fecha: "15/05/2026".to_string(),
+            hora: "09".to_string(),
+            minuto: "00".to_string(),
+            radicado: "11001600001320240010100".to_string(),
+            tipo_audiencia: "Preparatoria".to_string(),
+            se_realizo: "SI".to_string(),
+            confianza_global: 0.998,
+            verificado_100: true,
+            banda_confianza: "verificado_100".to_string(),
+            ..Default::default()
+        };
+        aplicar_resultado_ia_a_caso(&mut lote_dup.casos[1], out_dup_int, &[]);
+        detectar_duplicados_internos_lote(&mut lote_dup);
+        assert!(lote_dup.casos[1].posible_duplicado.is_some());
+        assert!(lote_dup.casos[1].confianza_porcentaje <= 94);
+        assert!(!lote_dup.casos[1].verificado_100);
+        assert_eq!(lote_dup.casos[1].banda_confianza, "revisar_90");
+    }
+
+    struct TempStressDir(PathBuf);
+    impl Drop for TempStressDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn meta_snapshot(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+        std::fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok().map(|t| (m.len(), t)))
+    }
+
+    fn categorizar_razon_anonima(r: &str) -> &'static str {
+        let lower = r.to_lowercase();
+        if lower.contains("arranque en fr")
+            || lower.contains("evidencia efectiva")
+            || lower.contains("historial aún insuficiente")
+            || lower.contains("historial aun insuficiente")
+        {
+            "cold_start"
+        } else if lower.contains("precisión histórica") || lower.contains("precision historica") {
+            "low_historical_acc"
+        } else if lower.contains("menor certeza en") {
+            "low_field_score"
+        } else if lower.contains("calibrador estad") || lower.contains("umbral") {
+            "calibrator_score"
+        } else if lower.contains("duplicado") {
+            "duplicate"
+        } else if lower.contains("omiti")
+            || lower.contains("quedó vac")
+            || lower.contains("quedo vac")
+            || lower.contains("no fueron extra")
+        {
+            "omission"
+        } else if lower.contains("dígitos no verificados") || lower.contains("digitos no verificados") {
+            "radicado_unverified_digits"
+        } else if lower.contains("borrador")
+            || lower.contains("muy corto")
+            || lower.contains("demasiado corto")
+            || lower.contains("radicado vac")
+            || lower.contains("falta radicado")
+        {
+            "draft_or_short"
+        } else if lower.contains("sigla") || lower.contains("juzgado") {
+            "juzgado_unverified"
+        } else if lower.contains("tipo") {
+            "tipo_unverified"
+        } else if lower.contains("autoverific") {
+            "self_verification"
+        } else if lower.contains("discrepancia") || lower.contains("desacuerdo") {
+            "conflict"
+        } else if lower.contains("radicado solo con nombre") || lower.contains("nombre en radicado") {
+            "radicado_name_only"
+        } else if lower.contains("falta motivo") || lower.contains("falta confirmar") {
+            "missing_realizada_motivo"
+        } else if lower.contains("observaciones") {
+            "obs_reprog_policy"
+        } else if lower.contains("formato") {
+            "invalid_date_time"
+        } else if lower.contains("drift") || lower.contains("deriva") {
+            "drift"
+        } else {
+            "other"
+        }
+    }
+
+    fn imprimir_resumen_agregado(etiqueta: &str, lote: &LoteMasivo, ms: u128) {
+        let mut bandas: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        let mut falta_info = 0usize;
+        let mut listo_revisar = 0usize;
+        let mut razones: std::collections::BTreeMap<&'static str, usize> = std::collections::BTreeMap::new();
+        let mut errores = 0usize;
+        let mut verif_100 = 0usize;
+        for c in &lote.casos {
+            if c.estado == "error" {
+                errores += 1;
+            }
+            if c.verificado_100 {
+                verif_100 += 1;
+            }
+            if c.posible_falta_info {
+                falta_info += 1;
+            } else {
+                listo_revisar += 1;
+            }
+            *bandas.entry(c.banda_confianza.clone()).or_insert(0) += 1;
+            for r in &c.razones_incertidumbre {
+                *razones.entry(categorizar_razon_anonima(r)).or_insert(0) += 1;
+            }
+        }
+        println!(
+            "[STRESS:{etiqueta}] casos={} errores={} verificado_100={} ms={} listo={} falta_info={} bandas={:?} razones={:?}",
+            lote.casos.len(),
+            errores,
+            verif_100,
+            ms,
+            listo_revisar,
+            falta_info,
+            bandas,
+            razones
+        );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+
+    #[ignore]
+    #[test]
+    fn test_stress_aislado_autoaprendizaje_3_iteraciones() {
+        let base_repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let cfg_settings = base_repo.join("config/settings.json");
+        let cfg_memoria = base_repo.join("config/ia_aprendizaje.json");
+        let tpl_path = base_repo.join("templates/plantilla_audiencias.xlsx");
+        let snap_settings = meta_snapshot(&cfg_settings);
+        let snap_memoria = meta_snapshot(&cfg_memoria);
+        let snap_tpl = meta_snapshot(&tpl_path);
+
+        let settings = crate::config::cargar_settings();
+        if settings.openai_api_key.trim().is_empty() && settings.gemini_api_key.trim().is_empty() {
+            panic!("No hay API key configurada para ejecutar stress test aislado.");
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lokus_stress_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_millis()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let _guard = TempStressDir(tmp_dir.clone());
+
+        let ruta_planilla = tmp_dir.join("planilla_stress.xlsx");
+        crate::excel::crear_copia_plantilla_en(&ruta_planilla, Some("Defensor Stress")).unwrap();
+
+        let ruta_memoria = tmp_dir.join("ia_aprendizaje_stress.json");
+        let mem_inicial = crate::aprendizaje::MemoriaAprendizaje::default();
+        crate::aprendizaje::guardar_memoria_en(&ruta_memoria, &mem_inicial).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. Verificar ingesta y segmentacion de todos los archivos reales sin imprimir PII
+        let carpeta_reales = base_repo.join("Archivos_reales_para_entrenamiento_masivo");
+        let mut archivos_reales = Vec::new();
+        for entry in std::fs::read_dir(&carpeta_reales).unwrap() {
+            let p = entry.unwrap().path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if matches!(ext.as_str(), "txt" | "docx" | "pdf") {
+                use base64::Engine;
+                let bytes = std::fs::read(&p).unwrap();
+                archivos_reales.push((
+                    p.file_name().unwrap().to_string_lossy().to_string(),
+                    ext,
+                    base64::engine::general_purpose::STANDARD.encode(bytes),
+                ));
+            }
+        }
+        archivos_reales.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Muestreo estratificado de formatos reales (WhatsApp txt + .docx narrativo + .docx tabla + .pdf + Archivo_con_audiencias_1.txt)
+        let mut textos_iter1: Vec<String> = Vec::new();
+        let mut textos_iter2: Vec<String> = Vec::new();
+        let mut total_segmentados_reales = 0usize;
+        for (nombre, ext, b64) in &archivos_reales {
+            let ruta_probe = tmp_dir.join("probe_seg.json");
+            let lote_probe = rt
+                .block_on(preparar_lote_masivo_en(
+                    &ruta_probe,
+                    &ruta_planilla,
+                    "probe".to_string(),
+                    None,
+                    None,
+                    None,
+                    Some(vec![ArchivoMasivoInput {
+                        nombre: nombre.clone(),
+                        contenido_b64: b64.clone(),
+                    }]),
+                    None,
+                ))
+                .expect("ingesta archivo real");
+            total_segmentados_reales += lote_probe.casos.len();
+            assert!(
+                !lote_probe.casos.is_empty(),
+                "Archivo real formato .{ext} no debe producir 0 segmentos"
+            );
+            let mut segs: Vec<String> = lote_probe
+                .casos
+                .into_iter()
+                .map(|c| c.texto_original)
+                .collect();
+            for s in segs.drain(..segs.len().min(3)) {
+                if textos_iter1.len() < 15 {
+                    textos_iter1.push(s);
+                }
+            }
+            for s in segs.drain(..segs.len().min(4)) {
+                if textos_iter2.len() < 20 {
+                    textos_iter2.push(s);
+                }
+            }
+        }
+        let archivo_extra = base_repo.join("Archivo_con_audiencias_1.txt");
+        if archivo_extra.exists() {
+            let txt_extra = std::fs::read_to_string(&archivo_extra).unwrap();
+            let segs_extra = segmentar_casos_determinista(&txt_extra);
+            total_segmentados_reales += segs_extra.len();
+            let mut it_extra = segs_extra.into_iter();
+            for s in it_extra.by_ref().take(4) {
+                if textos_iter1.len() < 18 {
+                    textos_iter1.push(s);
+                }
+            }
+            for s in it_extra.take(6) {
+                if textos_iter2.len() < 22 {
+                    textos_iter2.push(s);
+                }
+            }
+        }
+        println!(
+            "[STRESS:INGESTA] archivos_reales={} total_segmentos={} muestra_iter1={} muestra_iter2={}",
+            archivos_reales.len(),
+            total_segmentados_reales,
+            textos_iter1.len(),
+            textos_iter2.len()
+        );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+
+        let a_archivos_virtuales = |prefijo: &str, items: &[String]| -> Vec<ArchivoMasivoInput> {
+            use base64::Engine;
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, s)| ArchivoMasivoInput {
+                    nombre: format!("{prefijo}_{:02}.txt", i + 1),
+                    contenido_b64: base64::engine::general_purpose::STANDARD.encode(s.as_bytes()),
+                })
+                .collect()
+        };
+
+        // ITERACION 1: Cold start en vivo
+        let ruta_lote1 = tmp_dir.join("lote_iter1.json");
+        let lote1_prep = rt
+            .block_on(preparar_lote_masivo_en(
+                &ruta_lote1,
+                &ruta_planilla,
+                "planilla_stress.xlsx".to_string(),
+                None,
+                None,
+                None,
+                Some(a_archivos_virtuales("iter1", &textos_iter1)),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(lote1_prep.casos.len(), textos_iter1.len());
+
+        let mem1 = crate::aprendizaje::cargar_memoria_en(&ruta_memoria);
+        let ctx1 = Arc::new(crate::ai::preparar_contexto_extraccion_con_estado(
+            mem1,
+            settings.clone(),
+            crate::models::IndicePriorsExcel::default(),
+            Some("Defensor Stress"),
+            Some(ruta_memoria.clone()),
+            false,
+        ));
+        let t0 = std::time::Instant::now();
+        let lote1_res = rt
+            .block_on(ejecutar_workers_aislado_en(
+                &ruta_lote1,
+                &ruta_planilla,
+                ctx1,
+                false,
+            ))
+            .unwrap();
+        let dur1 = t0.elapsed().as_millis();
+        imprimir_resumen_agregado("ITER1_COLD_START", &lote1_res, dur1);
+
+        for c in &lote1_res.casos {
+            assert_ne!(c.estado, "error", "No debe fallar el worker en iter1");
+            assert!(
+                !c.verificado_100
+                    && c.confianza_porcentaje < 100
+                    && c.banda_confianza != "verificado_100",
+                "Cold start nunca debe reportar 100%"
+            );
+            assert_eq!(
+                c.confianza_porcentaje == 100,
+                c.verificado_100
+                    && c.banda_confianza == "verificado_100"
+                    && c.posible_duplicado.is_none()
+            );
+        }
+
+        // ITERACION 2: Feedback de usuario + edicion + undo + induccion + consolidacion + re-evaluacion
+        let mut enviados_ids = Vec::new();
+        let mut editados_para_cluster = 0usize;
+        let mut rechazados = 0usize;
+        let mut duplicados_confirmados = 0usize;
+
+        for (idx, c) in lote1_res.casos.iter().enumerate() {
+            if c.posible_duplicado.is_some() && duplicados_confirmados == 0 {
+                let _ = confirmar_duplicado_caso_masivo_en(
+                    &ruta_lote1,
+                    &ruta_memoria,
+                    &c.id,
+                    Some("Duplicado confirmado en stress".to_string()),
+                )
+                .unwrap();
+                duplicados_confirmados += 1;
+                continue;
+            }
+            let Some(pred) = c.prediccion.as_ref() else {
+                continue;
+            };
+            if idx == lote1_res.casos.len().saturating_sub(1) && rechazados == 0 {
+                let _ = rechazar_caso_masivo_en(
+                    &ruta_lote1,
+                    &ruta_memoria,
+                    &c.id,
+                    Some("Descartado en stress".to_string()),
+                )
+                .unwrap();
+                rechazados += 1;
+                continue;
+            }
+
+            let mut input = AudienciaInput {
+                fecha: pred.fecha.clone(),
+                hora: pred.hora.clone(),
+                radicado: pred.radicado.clone(),
+                tipo: pred.tipo.clone(),
+                juzgado: pred.juzgado.clone(),
+                realizada: pred.realizada.clone(),
+                motivo: pred.motivo.clone(),
+                observaciones: pred.observaciones.clone(),
+            };
+            // Si al caso realmente le faltan datos obligatorios (radicado, realizada, o motivo en NO),
+            // el defensor lo descarta por falta de info en lugar de generar falsas correcciones/drift.
+            let falta_obligatorio = input.radicado.trim().is_empty()
+                || !matches!(input.realizada.trim().to_uppercase().as_str(), "SI" | "NO")
+                || (input.realizada.eq_ignore_ascii_case("NO") && input.motivo.trim().is_empty());
+            if falta_obligatorio {
+                let _ = rechazar_caso_masivo_en(
+                    &ruta_lote1,
+                    &ruta_memoria,
+                    &c.id,
+                    Some("Falta info obligatoria en fuente".to_string()),
+                );
+                rechazados += 1;
+                continue;
+            }
+            let mut comentario = None;
+            if editados_para_cluster < 2 && input.realizada == "SI" && !input.observaciones.trim().is_empty() {
+                input.observaciones = String::new();
+                comentario = Some(
+                    "Cuando realizada es SI sin reprogramacion futura, observaciones va vacio"
+                        .to_string(),
+                );
+                editados_para_cluster += 1;
+            }
+            let res_envio = enviar_caso_masivo_en(
+                &ruta_lote1,
+                &ruta_planilla,
+                &ruta_memoria,
+                &c.id,
+                input,
+                comentario,
+                true,
+            )
+            .unwrap();
+            if res_envio
+                .lote
+                .casos
+                .iter()
+                .any(|x| x.id == c.id && x.estado == "enviado")
+            {
+                enviados_ids.push(c.id.clone());
+            }
+        }
+
+        // Probar editar_recien_enviado_masivo_en y deshacer_envio_masivo_en en el ultimo enviado
+        if let Some(ultimo_id) = enviados_ids.last().cloned() {
+            let lote_tmp: LoteMasivo =
+                serde_json::from_str(&std::fs::read_to_string(&ruta_lote1).unwrap()).unwrap();
+            if let Some(caso_u) = lote_tmp.casos.iter().find(|x| x.id == ultimo_id) {
+                if let Some(pred_u) = caso_u.prediccion.as_ref() {
+                    let mut edit_in = AudienciaInput {
+                        fecha: pred_u.fecha.clone(),
+                        hora: pred_u.hora.clone(),
+                        radicado: if pred_u.radicado.is_empty() {
+                            "11001600001320249988800".to_string()
+                        } else {
+                            pred_u.radicado.clone()
+                        },
+                        tipo: pred_u.tipo.clone(),
+                        juzgado: pred_u.juzgado.clone(),
+                        realizada: if pred_u.realizada.is_empty() {
+                            "SI".to_string()
+                        } else {
+                            pred_u.realizada.clone()
+                        },
+                        motivo: if pred_u.realizada.eq_ignore_ascii_case("NO")
+                            && pred_u.motivo.trim().is_empty()
+                        {
+                            crate::models::MOTIVOS_LABELS[0].to_string()
+                        } else {
+                            pred_u.motivo.clone()
+                        },
+                        observaciones: "Nota editada post envio".to_string(),
+                    };
+                    let _ = editar_recien_enviado_masivo_en(
+                        &ruta_lote1,
+                        &ruta_planilla,
+                        &ruta_memoria,
+                        &ultimo_id,
+                        edit_in.clone(),
+                        Some("Edicion post envio".to_string()),
+                        true,
+                    )
+                    .unwrap();
+                    let undone =
+                        deshacer_envio_masivo_en(&ruta_lote1, &ruta_planilla, &ultimo_id).unwrap();
+                    assert!(
+                        undone
+                            .lote
+                            .casos
+                            .iter()
+                            .any(|x| x.id == ultimo_id && x.estado != "enviado"),
+                        "Deshacer debe revertir envio"
+                    );
+                    edit_in.observaciones.clear();
+                    let reenviado = enviar_caso_masivo_en(
+                        &ruta_lote1,
+                        &ruta_planilla,
+                        &ruta_memoria,
+                        &ultimo_id,
+                        edit_in,
+                        None,
+                        true,
+                    )
+                    .unwrap();
+                    assert!(reenviado
+                        .lote
+                        .casos
+                        .iter()
+                        .any(|x| x.id == ultimo_id && x.estado == "enviado"));
+                }
+            }
+        }
+
+        // Induccion + consolidacion si aplica
+        let mut inducciones_aplicadas = 0usize;
+        while let Some((cluster_id, miembros)) =
+            crate::aprendizaje::obtener_cluster_listo_para_inducir_en(&ruta_memoria)
+        {
+            if let Ok(ind) = rt.block_on(crate::ai::analizar_cluster_correcciones_ia_con_settings(
+                &miembros,
+                &settings,
+            )) {
+                let corr_ids: Vec<String> = miembros.iter().map(|m| m.id.clone()).collect();
+                let _ = crate::aprendizaje::aplicar_analisis_cluster_en(
+                    &ruta_memoria,
+                    &cluster_id,
+                    &corr_ids,
+                    &ind,
+                );
+                inducciones_aplicadas += 1;
+            } else {
+                break;
+            }
+        }
+        let mut consolidacion_aplicada = false;
+        if let Some(lote_cons) = crate::aprendizaje::evaluar_y_preparar_consolidacion_ia_en(
+            &ruta_memoria,
+            Some("Defensor Stress"),
+        ) {
+            if let Ok((res_cons, modelo)) = rt.block_on(
+                crate::ai::consolidar_memoria_ia_con_settings(&lote_cons, &settings),
+            ) {
+                let _ = crate::aprendizaje::aplicar_consolidacion_ia_en(
+                    &ruta_memoria,
+                    &lote_cons,
+                    &res_cons,
+                    &modelo,
+                );
+                consolidacion_aplicada = true;
+            }
+        }
+
+        // Ejecutar Batch 2 (casos reales distintos + caso limpio sintetico de calibracion entrenada)
+        let ruta_lote2 = tmp_dir.join("lote_iter2.json");
+        let mut textos2 = textos_iter2;
+        textos2.push(
+            "Audiencia Preparatoria realizada sin novedad el 15/05/2026 a las 09:00 a. m. en el Juzgado 5 Penal del Circuito, radicado 11001600001320247710100."
+                .to_string(),
+        );
+        let _ = rt
+            .block_on(preparar_lote_masivo_en(
+                &ruta_lote2,
+                &ruta_planilla,
+                "planilla_stress.xlsx".to_string(),
+                None,
+                None,
+                None,
+                Some(a_archivos_virtuales("iter2", &textos2)),
+                None,
+            ))
+            .unwrap();
+
+        let mem2 = crate::aprendizaje::cargar_memoria_en(&ruta_memoria);
+        let ctx2 = Arc::new(crate::ai::preparar_contexto_extraccion_con_estado(
+            mem2,
+            settings.clone(),
+            crate::models::IndicePriorsExcel::default(),
+            Some("Defensor Stress"),
+            Some(ruta_memoria.clone()),
+            false,
+        ));
+        let t1 = std::time::Instant::now();
+        let lote2_res = rt
+            .block_on(ejecutar_workers_aislado_en(
+                &ruta_lote2,
+                &ruta_planilla,
+                ctx2,
+                true,
+            ))
+            .unwrap();
+        let dur2 = t1.elapsed().as_millis();
+        imprimir_resumen_agregado("ITER2_TRAINED_BATCH2", &lote2_res, dur2);
+
+        // Confirmar casos limpios de Batch 2 para superar >=15 aciertos efectivos y >=90% de precision
+        for c2 in &lote2_res.casos {
+            if c2.posible_duplicado.is_some() {
+                continue;
+            }
+            if let Some(pred2) = c2.prediccion.as_ref() {
+                let falta_oblig = pred2.radicado.trim().is_empty()
+                    || !matches!(pred2.realizada.trim().to_uppercase().as_str(), "SI" | "NO")
+                    || (pred2.realizada.eq_ignore_ascii_case("NO")
+                        && pred2.motivo.trim().is_empty());
+                if falta_oblig {
+                    let _ = rechazar_caso_masivo_en(
+                        &ruta_lote2,
+                        &ruta_memoria,
+                        &c2.id,
+                        Some("Falta info obligatoria en fuente".to_string()),
+                    );
+                    continue;
+                }
+                let _ = enviar_caso_masivo_en(
+                    &ruta_lote2,
+                    &ruta_planilla,
+                    &ruta_memoria,
+                    &c2.id,
+                    pred2.clone(),
+                    None,
+                    true,
+                );
+            }
+        }
+
+        let diag2 = crate::aprendizaje::obtener_diagnostico_aprendizaje_para_ambito_en(
+            &ruta_memoria,
+            Some("Defensor Stress"),
+        );
+        let cal = diag2.calibracion_telemetria.unwrap_or_default();
+        println!(
+            "[STRESS:ITER2_DIAG] inducciones={} consolidacion={} aciertos={} ejemplos_pos={} brier_conf={:.4} ece_conf={:.4} brier_suf={:.4}",
+            inducciones_aplicadas,
+            consolidacion_aplicada,
+            diag2.aciertos_totales,
+            diag2.ejemplos_positivos_totales,
+            cal.brier_confianza,
+            cal.ece_confianza,
+            cal.brier_suficiencia
+        );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+
+        // ITERACION 3: Caso limpio entrenado + verificacion ortogonal + casos adversariales
+        let ruta_lote3 = tmp_dir.join("lote_iter3.json");
+        let casos_adv = [
+            // 0. Caso limpio entrenado completo
+            "Audiencia Preparatoria realizada sin novedad el 15/05/2026 a las 09:00 a. m. en el Juzgado 5 Penal del Circuito, radicado 11001600001320247720200.",
+            // 1. Ortogonalidad: sin juzgado/hora/fecha/tipo en texto, pero CUI + realizada claros
+            "Radicado 11001600001320248810100 audiencia realizada sin novedad.",
+            // 2. Sigla ambigua sin especificar Circuito/Municipal
+            "CUI 11001600001320248820200 Juzgado 4 Penal audiencia preparatoria realizada 18/05/2026 10:00.",
+            // 3. Marcador de borrador
+            "PENDIENTE POR CONFIRMAR RADICADO 11001600001320248830300 audiencia de juicio.",
+            // 4. Contradictorio
+            "CUI 11001600001320248840400 Juzgado 5 Penal del Circuito, preparatoria 19/05/2026 08:30 realizada normalmente pero suspendida y reprogramada por inasistencia del defensor.",
+        ];
+        let _ = rt
+            .block_on(preparar_lote_masivo_en(
+                &ruta_lote3,
+                &ruta_planilla,
+                "planilla_stress.xlsx".to_string(),
+                Some(casos_adv.join("\n\n---\n\n")),
+                None,
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        let mem3 = crate::aprendizaje::cargar_memoria_en(&ruta_memoria);
+        let ctx3 = Arc::new(crate::ai::preparar_contexto_extraccion_con_estado(
+            mem3,
+            settings,
+            crate::models::IndicePriorsExcel::default(),
+            Some("Defensor Stress"),
+            Some(ruta_memoria),
+            false,
+        ));
+        let t2 = std::time::Instant::now();
+        let lote3_res = rt
+            .block_on(ejecutar_workers_aislado_en(
+                &ruta_lote3,
+                &ruta_planilla,
+                ctx3,
+                false,
+            ))
+            .unwrap();
+        let dur3 = t2.elapsed().as_millis();
+        imprimir_resumen_agregado("ITER3_ADVERSARIAL", &lote3_res, dur3);
+        for c in lote3_res.casos.iter().skip(2) {
+            assert!(
+                !c.verificado_100 && c.confianza_porcentaje < 100,
+                "Caso adversarial no debe alcanzar 100%: bandeja={} pct={} razones={:?}",
+                c.banda_confianza,
+                c.confianza_porcentaje,
+                c.razones_incertidumbre
+            );
+        }
+
+        // Verificar aislamiento total
+        assert_eq!(snap_settings, meta_snapshot(&cfg_settings), "config/settings.json no debe modificarse");
+        assert_eq!(snap_memoria, meta_snapshot(&cfg_memoria), "config/ia_aprendizaje.json no debe modificarse");
+        assert_eq!(snap_tpl, meta_snapshot(&tpl_path), "templates/plantilla_audiencias.xlsx no debe modificarse");
     }
 }

@@ -13,12 +13,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
+use chrono::{Datelike, NaiveTime};
 use regex::Regex;
 
 use crate::aprendizaje::{
     alias_bloqueado_para_inferencia, aplicar_decaimiento_beta_con_prior_en, calcular_bm25,
-    colapsar_espacios, item_bloqueado_por_reset, limite_inferior_bayesiano, ngramas_caracteres,
-    normalizar_ess_par, observacion_contiene_reprogramacion_futura,
+    colapsar_espacios, item_bloqueado_por_reset, limite_inferior_bayesiano, memoria_base_embebida,
+    ngramas_caracteres, normalizar_ess_par, observacion_contiene_reprogramacion_futura,
     perfil_completitud_efectivo_para_defensor, quitar_tildes, tokenizar_judicial,
     AliasEstadistico, CalibradorOnline, CampoCorregido, MemoriaAprendizaje,
     PrediccionLocalResumen, PreferenciasEstilo, CAMPOS_AUDIENCIA, MAX_ESS_N, PRIOR_ALIAS_ALPHA,
@@ -26,11 +27,11 @@ use crate::aprendizaje::{
 };
 use crate::config::AppSettings;
 use crate::models::{
-    coincide_alcance_defensor, es_alcance_general, extraer_numeros_radicado,
+    coincide_alcance_defensor, equiv_cui, es_alcance_general, extraer_numeros_radicado,
     extraer_prefijo_dane_radicado, extraer_siglas_cortas_juzgado, mapear_motivo_a_indice,
     normalizar_clave_catalogo, normalizar_clave_defensor, normalizar_texto_sin_tildes,
-    texto_indica_instalacion_efectiva, AudienciaInput, IndicePriorsExcel, ProcesoHabitual,
-    MOTIVOS_LABELS, TIPOS_AUDIENCIA,
+    parsear_fecha_priors, texto_indica_instalacion_efectiva, AudienciaInput, IndicePriorsExcel,
+    ProcesoHabitual, MOTIVOS_LABELS, TIPOS_AUDIENCIA,
 };
 use crate::patrones_abreviacion::{
     canonizar_entrada_alias_general, clave_estructural_alias, es_calificador_juzgado,
@@ -2319,18 +2320,18 @@ const N_FEATS_CONFIANZA: usize = 10;
 const N_FEATS_SUFICIENCIA: usize = 8;
 
 const PRIOR_PESOS_CONFIANZA: [f64; N_FEATS_CONFIANZA] = [
-    0.85,  // 0: confianza_llm - 0.5
+    1.15,  // 0: confianza_llm - 0.5
     -1.45, // 1: campo marcado en campos_dudosos
     -0.25, // 2: campo vacío
     -0.95, // 3: desacuerdo fuerte con motor local
     -1.60, // 4: tasa EWMA reciente de error del campo en este ámbito
     -1.35, // 5: anomalía de vacío respecto al perfil histórico del defensor
-    -2.50, // 6: radicado vacío
+    -2.50, // 6: radicado vacío / riesgo soporte radicado
     -1.25, // 7: motivo vacío cuando se_realizo == NO
     -1.40, // 8: fecha futura en observaciones contra política del defensor
     -0.65, // 9: nota fuente demasiado corta (< 28 chars)
 ];
-const PRIOR_SESGO_CONFIANZA: f64 = 1.85;
+const PRIOR_SESGO_CONFIANZA: f64 = 2.45;
 
 const PRIOR_PESOS_SUFICIENCIA: [f64; N_FEATS_SUFICIENCIA] = [
     -2.40, // 0: posible_falta_info del LLM
@@ -2342,7 +2343,20 @@ const PRIOR_PESOS_SUFICIENCIA: [f64; N_FEATS_SUFICIENCIA] = [
     -1.20, // 6: texto demasiado corto (< 28 chars)
     -4.00, // 7: campo configurado en "exigir" por el usuario ausente
 ];
-const PRIOR_SESGO_SUFICIENCIA: f64 = 1.90;
+const PRIOR_SESGO_SUFICIENCIA: f64 = 2.25;
+
+#[derive(Debug, Clone, Default)]
+pub struct VerificacionExtraccion {
+    pub hubo_autoverificacion: bool,
+    pub autoverificacion_cambio: bool,
+    pub tipo_en_catalogo: bool,
+    pub juzgado_en_catalogo_o_alias: bool,
+    pub juzgado_tiene_sigla_ambigua_sin_resolver: bool,
+    pub texto_indicio_tipo: bool,
+    pub texto_indicio_juzgado_especifico: bool,
+    pub texto_indicio_fecha: bool,
+    pub texto_indicio_hora: bool,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct EvaluacionConfianzaYSuficiencia {
@@ -2352,6 +2366,8 @@ pub struct EvaluacionConfianzaYSuficiencia {
     pub prob_subible: f64,
     pub banda_triaje: String,
     pub razones_incertidumbre: Vec<String>,
+    pub verificado_100: bool,
+    pub banda_confianza: String,
 }
 
 #[inline]
@@ -2388,6 +2404,260 @@ fn texto_tiene_marcador_borrador(texto: &str) -> bool {
         || norm.split_whitespace().any(|w| matches!(w, "pendiente" | "verificar" | "completar" | "por_confirmar"))
 }
 
+fn extraer_tokens_numericos_radicado_min4(texto: &str) -> Vec<String> {
+    let mut numeros = Vec::new();
+    let spans = crate::models::extraer_cuis_compuestos_con_spans(texto);
+    let mut enmascarado = texto.to_string();
+    for (s, e, cui) in spans.into_iter().rev() {
+        if !numeros.contains(&cui) {
+            numeros.push(cui);
+        }
+        if s < e && e <= enmascarado.len() && enmascarado.is_char_boundary(s) && enmascarado.is_char_boundary(e) {
+            enmascarado.replace_range(s..e, &" ".repeat(e - s));
+        }
+    }
+    for n in extraer_numeros_radicado(&enmascarado) {
+        if !numeros.contains(&n) {
+            numeros.push(n);
+        }
+    }
+    let mut actual = String::new();
+    let chars: Vec<char> = enmascarado.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_ascii_digit() {
+            actual.push(ch);
+            i += 1;
+        } else if matches!(ch, '-' | '.' | '/') && !actual.is_empty() {
+            let mut j = i + 1;
+            while j < chars.len() && matches!(chars[j], ' ' | '\t') {
+                j += 1;
+            }
+            if j < chars.len() && chars[j].is_ascii_digit() {
+                i = j;
+                continue;
+            }
+            if actual.len() >= 4 && !numeros.contains(&actual) {
+                numeros.push(actual.clone());
+            }
+            actual.clear();
+            i += 1;
+        } else if matches!(ch, ' ' | '\t') && !actual.is_empty() {
+            let mut j = i + 1;
+            while j < chars.len() && matches!(chars[j], ' ' | '\t') {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], '-' | '.' | '/') {
+                let mut k = j + 1;
+                while k < chars.len() && matches!(chars[k], ' ' | '\t') {
+                    k += 1;
+                }
+                if k < chars.len() && chars[k].is_ascii_digit() {
+                    i = k;
+                    continue;
+                }
+            }
+            if actual.len() >= 4 && !numeros.contains(&actual) {
+                numeros.push(actual.clone());
+            }
+            actual.clear();
+            i += 1;
+        } else {
+            if actual.len() >= 4 && !numeros.contains(&actual) {
+                numeros.push(actual.clone());
+            }
+            actual.clear();
+            i += 1;
+        }
+    }
+    if actual.len() >= 4 && !numeros.contains(&actual) {
+        numeros.push(actual);
+    }
+    numeros
+}
+
+/// Elimina encabezados de reenvío de WhatsApp (`[HH:MM AM/PM, MM/DD/YYYY] Remitente:`),
+/// incluso cuando aparecen concatenados en mitad de línea (ej. `"Caso: [10:05 PM, 11/30/2026] Remitente: ..."`),
+/// para que la fecha/hora del chat no se confunda con datos propios de la audiencia.
+pub(crate) fn limpiar_prefijo_whatsapp(texto: &str) -> String {
+    static RE_WA_PREF: OnceLock<Regex> = OnceLock::new();
+    let re = RE_WA_PREF.get_or_init(|| {
+        Regex::new(
+            r"(?i)\[\s*\d{1,2}:\d{2}\s*(?:AM|PM|a\.?\s*m\.?|p\.?\s*m\.?)?\s*,\s*\d{1,2}/\d{1,2}/\d{2,4}\s*\][^:\n]{1,60}:\s*",
+        )
+        .expect("re_wa_pref")
+    });
+    re.replace_all(texto, " ").into_owned()
+}
+
+pub(crate) fn texto_contiene_indicio_fecha(texto: &str) -> bool {
+    let limpio = limpiar_prefijo_whatsapp(texto);
+    let norm = quitar_tildes(&limpio.to_lowercase());
+    static RE_FECHA_NUM: OnceLock<Regex> = OnceLock::new();
+    static RE_FECHA_TXT: OnceLock<Regex> = OnceLock::new();
+    let re_num = RE_FECHA_NUM.get_or_init(|| {
+        Regex::new(r"\b(?:\d{1,2}\s*[-/]\s*\d{1,2}\s*[-/]\s*\d{2,4}|\d{4}\s*[-/]\s*\d{1,2}\s*[-/]\s*\d{1,2})\b")
+            .expect("re_fecha_num")
+    });
+    let re_txt = RE_FECHA_TXT.get_or_init(|| {
+        Regex::new(
+            r"\b(?:\d{1,2}\s+(?:de\s+)?(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)|(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)\s+\d{1,2})\b",
+        )
+        .expect("re_fecha_txt")
+    });
+    re_num.is_match(&norm) || re_txt.is_match(&norm)
+}
+
+pub(crate) fn texto_contiene_indicio_hora(texto: &str) -> bool {
+    let limpio = limpiar_prefijo_whatsapp(texto);
+    let norm = quitar_tildes(&limpio.to_lowercase());
+    static RE_HORA_REL: OnceLock<Regex> = OnceLock::new();
+    static RE_HORA_AMPM: OnceLock<Regex> = OnceLock::new();
+    let re_rel = RE_HORA_REL.get_or_init(|| {
+        Regex::new(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b").expect("re_hora_rel")
+    });
+    let re_ampm = RE_HORA_AMPM.get_or_init(|| {
+        Regex::new(r"\b(?:1?\d)\s*(?:a\.?\s*m\.?|p\.?\s*m\.?|am|pm)\b").expect("re_hora_ampm")
+    });
+    re_rel.is_match(&norm) || re_ampm.is_match(&norm)
+}
+
+pub(crate) fn texto_contiene_indicio_tipo_especifico_base(texto: &str) -> bool {
+    let norm = normalizar_texto_sin_tildes(texto);
+    [
+        "juicio oral",
+        "preparatoria",
+        "acusacion",
+        "preclusion",
+        "imputacion",
+        "concentrada",
+        "preliminar",
+        "control de garantias",
+        "control de legalidad",
+        "medida de aseguramiento",
+        "medidas de aseguramiento",
+        "alegatos",
+        "conciliacion",
+        "individualizacion de pena",
+        "reparacion integral",
+        "nulidad",
+        "prorroga",
+        "revision de medida",
+        "verificacion de cumplimiento",
+        "principio de oportunidad",
+        "libertad",
+        "sentido de fallo",
+        "lectura de fallo",
+        "lectura de sentencia",
+        "lectura de decision",
+        "preacuerdo",
+        "conexidad",
+        "allanamiento",
+        "legalizacion",
+        "sentencia",
+    ]
+    .iter()
+    .any(|p| norm.contains(p))
+}
+
+fn limpiar_fechas_horas_para_radicado(texto: &str) -> String {
+    let limpio_wa = limpiar_prefijo_whatsapp(texto);
+    static RE_FECHAS: OnceLock<Regex> = OnceLock::new();
+    static RE_HORAS: OnceLock<Regex> = OnceLock::new();
+    let re_f = RE_FECHAS.get_or_init(|| {
+        Regex::new(r"\b(?:\d{1,2}\s*[-/]\s*\d{1,2}\s*[-/]\s*\d{2,4}|\d{4}\s*[-/]\s*\d{1,2}\s*[-/]\s*\d{1,2})\b")
+            .expect("re_fechas_rad")
+    });
+    let re_h = RE_HORAS.get_or_init(|| {
+        Regex::new(r"\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\s*(?:a\.?\s*m\.?|p\.?\s*m\.?|am|pm)?\b")
+            .expect("re_horas_rad")
+    });
+    let sin_fechas = re_f.replace_all(&limpio_wa, " ");
+    re_h.replace_all(&sin_fechas, " ").into_owned()
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SoporteRadicado {
+    rad_vacio: bool,
+    rad_solo_nombre: bool,
+    rad_tiene_cui_completo: bool,
+    rad_tiene_num_verificado: bool,
+    rad_num_no_en_texto: bool,
+    texto_tiene_cui: bool,
+    texto_tiene_num_rad: bool,
+    rad_omitio_digitos_texto: bool,
+    nombre_en_texto: bool,
+}
+
+fn analizar_soporte_radicado(radicado: &str, texto: &str) -> SoporteRadicado {
+    let texto_limpio = limpiar_fechas_horas_para_radicado(texto);
+    let nums_txt_reales = extraer_numeros_radicado(&texto_limpio);
+    let nums_txt_min4 = extraer_tokens_numericos_radicado_min4(&texto_limpio);
+    let texto_tiene_cui = nums_txt_reales.iter().any(|n| (18..=23).contains(&n.len()));
+    let texto_tiene_num_rad = !nums_txt_reales.is_empty();
+
+    let rad_trim = radicado.trim();
+    if rad_trim.is_empty() {
+        return SoporteRadicado {
+            rad_vacio: true,
+            texto_tiene_cui,
+            texto_tiene_num_rad,
+            ..Default::default()
+        };
+    }
+
+    let norm_txt = normalizar_texto_sin_tildes(&texto_limpio);
+    let norm_rad = normalizar_texto_sin_tildes(rad_trim);
+    let palabras_nombre: Vec<&str> = norm_rad
+        .split_whitespace()
+        .filter(|w| w.len() >= 2 && !w.chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    let nombre_en_texto =
+        !palabras_nombre.is_empty() && palabras_nombre.iter().all(|w| norm_txt.contains(w));
+
+    let digs_rad: String = rad_trim.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digs_rad.is_empty() {
+        return SoporteRadicado {
+            rad_solo_nombre: true,
+            texto_tiene_cui,
+            texto_tiene_num_rad,
+            rad_omitio_digitos_texto: texto_tiene_cui || texto_tiene_num_rad,
+            nombre_en_texto,
+            ..Default::default()
+        };
+    }
+
+    let nums_rad = extraer_tokens_numericos_radicado_min4(rad_trim);
+    let token_coincide = |nr: &str| -> bool {
+        nums_txt_reales
+            .iter()
+            .any(|nt| equiv_cui(nr, nt) || (nr.len() >= 6 && nt.ends_with(nr)))
+            || nums_txt_min4.iter().any(|nt| equiv_cui(nr, nt))
+    };
+    let rad_tiene_cui_completo = nums_rad
+        .iter()
+        .any(|nr| (18..=23).contains(&nr.len()) && token_coincide(nr));
+    let rad_tiene_num_verificado = nums_rad
+        .iter()
+        .any(|nr| nr.len() >= 4 && token_coincide(nr));
+    let rad_num_no_en_texto = nums_rad.iter().any(|nr| nr.len() >= 4 && !token_coincide(nr));
+    let rad_omitio_digitos_texto =
+        (texto_tiene_cui && !rad_tiene_cui_completo) || (texto_tiene_num_rad && !rad_tiene_num_verificado);
+
+    SoporteRadicado {
+        rad_vacio: false,
+        rad_solo_nombre: false,
+        rad_tiene_cui_completo,
+        rad_tiene_num_verificado,
+        rad_num_no_en_texto,
+        texto_tiene_cui,
+        texto_tiene_num_rad,
+        rad_omitio_digitos_texto,
+        nombre_en_texto,
+    }
+}
+
 fn construir_features_confianza_campo(
     base: &MemoriaAprendizaje,
     local: &MemoriaAprendizaje,
@@ -2397,6 +2667,31 @@ fn construir_features_confianza_campo(
     pred_local: Option<&PrediccionLocalResumen>,
     pref_efectiva: &PreferenciasEstilo,
     defensor: Option<&str>,
+) -> [f64; N_FEATS_CONFIANZA] {
+    construir_features_confianza_campo_con_verif(
+        base,
+        local,
+        texto,
+        salida,
+        campo,
+        pred_local,
+        pref_efectiva,
+        defensor,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn construir_features_confianza_campo_con_verif(
+    base: &MemoriaAprendizaje,
+    local: &MemoriaAprendizaje,
+    texto: &str,
+    salida: &AudienciaInput,
+    campo: &str,
+    pred_local: Option<&PrediccionLocalResumen>,
+    pref_efectiva: &PreferenciasEstilo,
+    defensor: Option<&str>,
+    verif: Option<&VerificacionExtraccion>,
 ) -> [f64; N_FEATS_CONFIANZA] {
     let def_clave = defensor.map(normalizar_clave_defensor).unwrap_or_default();
     let val = valor_campo_audiencia(salida, campo).trim();
@@ -2425,9 +2720,12 @@ fn construir_features_confianza_campo(
                         && normalizar_texto_sin_tildes(m) != normalizar_texto_sin_tildes(val)
                 })
         }
-        "juzgado" => pl.juzgado_sugerido.as_deref().is_some_and(|j| {
-            !j.is_empty() && normalizar_texto_sin_tildes(j) != normalizar_texto_sin_tildes(val)
-        }),
+        "juzgado" => {
+            presente
+                && pl.juzgado_sugerido.as_deref().is_some_and(|j| {
+                    !j.is_empty() && normalizar_texto_sin_tildes(j) != normalizar_texto_sin_tildes(val)
+                })
+        }
         "radicado" => {
             !val.contains(" - ")
                 && pl
@@ -2446,6 +2744,16 @@ fn construir_features_confianza_campo(
             .filter(|m| m.evaluaciones >= 3)
             .map(|m| m.precision_ewma)
             .or_else(|| {
+                local.metricas_por_defensor.get(&def_clave).and_then(|md| {
+                    let tot = md.aciertos + md.correcciones;
+                    if tot >= 5 {
+                        Some((md.aciertos as f64 / tot as f64).clamp(0.50, 0.99))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .or_else(|| {
                 local
                     .metricas_campos
                     .get(campo)
@@ -2461,39 +2769,6 @@ fn construir_features_confianza_campo(
     }
     .unwrap_or(0.85);
 
-    let perfil_comp = perfil_completitud_efectivo_para_defensor(base, local, defensor);
-    let tasa_presencia = perfil_comp
-        .get(campo)
-        .map(|p| {
-            let t = (p.presencia_alpha + p.presencia_beta).max(1e-6);
-            p.presencia_alpha / t
-        })
-        .unwrap_or(0.5);
-    let anomalia_vacio = if !presente {
-        (tasa_presencia - 0.15).max(0.0)
-    } else {
-        0.0
-    };
-
-    let riesgo_radicado = if campo == "radicado" {
-        if !presente {
-            1.0
-        } else if !val.chars().any(|c| c.is_ascii_digit()) {
-            0.70
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
-    let riesgo_motivo = if campo == "motivo"
-        && salida.realizada.trim().eq_ignore_ascii_case("NO")
-        && !presente
-    {
-        1.0
-    } else {
-        0.0
-    };
     let p_reprog = {
         let tot = (pref_efectiva.incluir_reprogramacion_alpha
             + pref_efectiva.incluir_reprogramacion_beta)
@@ -2508,12 +2783,74 @@ fn construir_features_confianza_campo(
     } else {
         0.0
     };
+
+    // Separación Eje 1 (Suficiencia) vs Eje 2 (Fidelidad de lo llenado):
+    // un campo vacío NO penaliza fidelidad si es esperado (`motivo` en SI, `observaciones` benigno)
+    // o si el dato (`fecha`, `hora`, `juzgado`, `tipo`) genuinamente no existía en el texto fuente.
+    let indicio_omitido = match campo {
+        "fecha" => verif.map_or_else(|| texto_contiene_indicio_fecha(texto), |v| v.texto_indicio_fecha),
+        "hora" => verif.map_or_else(|| texto_contiene_indicio_hora(texto), |v| v.texto_indicio_hora),
+        "juzgado" => verif.map_or_else(
+            || texto_contiene_indicio_juzgado_especifico(texto),
+            |v| v.texto_indicio_juzgado_especifico,
+        ),
+        "tipo" => verif.map_or_else(
+            || texto_contiene_indicio_tipo_especifico_base(texto),
+            |v| v.texto_indicio_tipo,
+        ),
+        _ => true,
+    };
+    let es_vacio_benigno = !presente
+        && ((campo == "motivo" && salida.realizada.trim().eq_ignore_ascii_case("SI"))
+            || (campo == "observaciones" && riesgo_reprog == 0.0)
+            || (matches!(campo, "fecha" | "hora" | "juzgado" | "tipo") && !indicio_omitido));
+
+    let perfil_comp = perfil_completitud_efectivo_para_defensor(base, local, defensor);
+    let tasa_presencia = perfil_comp
+        .get(campo)
+        .map(|p| {
+            let t = (p.presencia_alpha + p.presencia_beta).max(1e-6);
+            p.presencia_alpha / t
+        })
+        .unwrap_or(0.5);
+    let anomalia_vacio = if !presente && !es_vacio_benigno {
+        (tasa_presencia - 0.15).max(0.0)
+    } else {
+        0.0
+    };
+
+    let riesgo_radicado = if campo == "radicado" {
+        let sup = analizar_soporte_radicado(val, texto);
+        if sup.rad_vacio {
+            1.0
+        } else if sup.rad_num_no_en_texto {
+            0.85
+        } else if sup.rad_omitio_digitos_texto {
+            0.70
+        } else if sup.rad_solo_nombre {
+            if sup.nombre_en_texto { 0.06 } else { 0.85 }
+        } else if !sup.rad_tiene_cui_completo {
+            0.10
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let riesgo_motivo = if campo == "motivo"
+        && ((salida.realizada.trim().eq_ignore_ascii_case("NO") && !presente)
+            || (salida.realizada.trim().eq_ignore_ascii_case("SI") && presente))
+    {
+        1.0
+    } else {
+        0.0
+    };
     let baja_densidad = if texto.trim().chars().count() < 28 { 1.0 } else { 0.0 };
 
     [
         confianza_llm - 0.5,
         if dudoso_llm { 1.0 } else { 0.0 },
-        if !presente { 1.0 } else { 0.0 },
+        if !presente && !es_vacio_benigno { 1.0 } else { 0.0 },
         if desacuerdo_local { 1.0 } else { 0.0 },
         (1.0 - ewma_precision).clamp(0.0, 1.0),
         anomalia_vacio,
@@ -2679,6 +3016,29 @@ pub fn evaluar_confianza_y_suficiencia(
     pref_efectiva: &PreferenciasEstilo,
     defensor: Option<&str>,
 ) -> EvaluacionConfianzaYSuficiencia {
+    evaluar_confianza_y_suficiencia_con_verif(
+        base,
+        local,
+        texto,
+        salida_final,
+        pred_local,
+        pref_efectiva,
+        defensor,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluar_confianza_y_suficiencia_con_verif(
+    base: &MemoriaAprendizaje,
+    local: &MemoriaAprendizaje,
+    texto: &str,
+    salida_final: &AudienciaInput,
+    pred_local: Option<&PrediccionLocalResumen>,
+    pref_efectiva: &PreferenciasEstilo,
+    defensor: Option<&str>,
+    verif: Option<&VerificacionExtraccion>,
+) -> EvaluacionConfianzaYSuficiencia {
     let def_clave = defensor.map(normalizar_clave_defensor).unwrap_or_default();
     let cal_def = if def_clave.is_empty() {
         None
@@ -2703,12 +3063,18 @@ pub fn evaluar_confianza_y_suficiencia(
     let mut confianza_por_campo = BTreeMap::new();
     let mut campos_baja_confianza = Vec::new();
     let mut razones = Vec::new();
+    let mut push_razon = |msg: &str| {
+        if !msg.is_empty() && !razones.iter().any(|r| r == msg) {
+            razones.push(msg.to_string());
+        }
+    };
     let mut suma_pond = 0.0;
     let mut suma_pesos = 0.0;
     let mut min_critico = 1.0_f64;
+    let mut riesgo_reprog_obs = 0.0_f64;
 
     for campo in CAMPOS_AUDIENCIA {
-        let feats = construir_features_confianza_campo(
+        let feats = construir_features_confianza_campo_con_verif(
             base,
             local,
             texto,
@@ -2717,18 +3083,24 @@ pub fn evaluar_confianza_y_suficiencia(
             pred_local,
             pref_efectiva,
             defensor,
+            verif,
         );
+        if campo == "observaciones" {
+            riesgo_reprog_obs = feats[8];
+        }
         let mut z = b_conf;
         for i in 0..N_FEATS_CONFIANZA {
             z += w_conf[i] * feats[i];
         }
-        let p = sigmoide_calibrador(z).clamp(0.05, 0.99);
+        let p = sigmoide_calibrador(z).clamp(0.05, 0.999);
         confianza_por_campo.insert(campo.to_string(), p);
         if p < 0.72 {
             campos_baja_confianza.push(campo.to_string());
         }
+        let val_c = valor_campo_audiencia(salida_final, campo).trim();
         let peso = match campo {
-            "radicado" | "realizada" | "fecha" => 1.5,
+            "radicado" | "realizada" => 1.5,
+            "fecha" => if val_c.is_empty() { 0.4 } else { 1.5 },
             "motivo" => {
                 if salida_final.realizada.trim().eq_ignore_ascii_case("NO") {
                     1.4
@@ -2736,12 +3108,13 @@ pub fn evaluar_confianza_y_suficiencia(
                     0.4
                 }
             }
-            "juzgado" | "tipo" => 1.2,
+            "juzgado" | "tipo" => if val_c.is_empty() { 0.4 } else { 1.2 },
             _ => 0.8,
         };
         suma_pond += p * peso;
         suma_pesos += peso;
-        if matches!(campo, "radicado" | "realizada" | "fecha" | "juzgado")
+        if matches!(campo, "radicado" | "realizada")
+            || (matches!(campo, "fecha" | "juzgado") && !val_c.is_empty())
             || (campo == "motivo" && salida_final.realizada.trim().eq_ignore_ascii_case("NO"))
         {
             min_critico = min_critico.min(p);
@@ -2753,14 +3126,12 @@ pub fn evaluar_confianza_y_suficiencia(
     } else {
         0.5
     };
-    let confianza_cruda = (0.65 * media_pond + 0.35 * min_critico).clamp(0.05, 0.99);
+    let confianza_cruda = (0.65 * media_pond + 0.35 * min_critico).clamp(0.05, 0.999);
 
-    // Postura inicialmente escéptica (Cold-Start Skepticism):
-    // con poca evidencia empírica verificada del defensor (en audiencias reales, no 8x campos),
-    // evitamos reportar sobreconfianza; la confianza sube gradualmente según precisión demostrada
-    // y se modera ante deriva reciente.
+    // Postura inicialmente escéptica (Cold-Start Skepticism) con rampa suave a 1.0
+    // al demostrar precisión sostenida (>= 15.0 evidencia efectiva y >= 90% acierto).
     let n_campos_aud = CAMPOS_AUDIENCIA.len().max(1) as f64;
-    let ev_efectiva = if !def_clave.is_empty() {
+    let (ev_efectiva, tot_ev, acc_ratio) = if !def_clave.is_empty() {
         let (ac_d, tot_d) = local
             .metricas_por_defensor
             .get(&def_clave)
@@ -2775,7 +3146,8 @@ pub fn evaluar_confianza_y_suficiencia(
             0.5
         };
         let hist_calidad = if tot_d > 0.0 { tot_d * acc_ratio } else { 0.0 };
-        hist_calidad.max(cal_n_aud * acc_ratio * 0.65)
+        let ev = hist_calidad.max(cal_n_aud * acc_ratio * 0.65);
+        (ev, tot_d.max(cal_n_aud * 0.65), acc_ratio)
     } else {
         let ac_g = local.aciertos as f64;
         let tot_g = (local.aciertos + local.correcciones.len() as u32) as f64;
@@ -2786,9 +3158,18 @@ pub fn evaluar_confianza_y_suficiencia(
             0.5
         };
         let hist_calidad = if tot_g > 0.0 { tot_g * acc_ratio } else { 0.0 };
-        hist_calidad.max(cal_n_aud * acc_ratio * 0.65)
+        let ev = hist_calidad.max(cal_n_aud * acc_ratio * 0.65);
+        (ev, tot_g.max(cal_n_aud * 0.65), acc_ratio)
     };
-    let factor_esceptico = ((ev_efectiva + 4.0) / (ev_efectiva + 12.0)).clamp(0.30, 1.0);
+    let base_esc = ((ev_efectiva + 4.0) / (ev_efectiva + 12.0)).clamp(0.30, 1.0);
+    let factor_esceptico = if ev_efectiva >= 5.0 && tot_ev >= 8.0 && acc_ratio >= 0.85 {
+        let progreso = ((ev_efectiva - 8.0) / 7.0).clamp(0.0, 1.0);
+        let calidad = ((acc_ratio - 0.80) / 0.10).clamp(0.0, 1.0);
+        (base_esc + (1.0 - base_esc) * progreso * calidad).clamp(0.30, 1.0)
+    } else {
+        base_esc
+    };
+
     let ph_map = if def_clave.is_empty() {
         Some(&local.page_hinkley_campos)
     } else {
@@ -2800,16 +3181,15 @@ pub fn evaluar_confianza_y_suficiencia(
                 .iter()
                 .any(|c| m.get(*c).is_some_and(|ph| ph.drift_detectado))
         });
-    let mut confianza_global = if confianza_cruda >= 0.52 {
+    let mut confianza_calibrada = if confianza_cruda >= 0.52 {
         0.52 + (confianza_cruda - 0.52) * factor_esceptico
     } else {
         confianza_cruda
     };
     if drift_critico {
-        confianza_global *= 0.88;
-        razones.push("Deriva reciente detectada; confianza moderada.".to_string());
+        confianza_calibrada *= 0.88;
+        push_razon("Deriva reciente detectada; confianza moderada.");
     }
-    let confianza_global = confianza_global.clamp(0.05, 0.99);
 
     let (feats_suf, exigido_faltante) =
         construir_features_suficiencia(base, local, texto, salida_final, pred_local, defensor);
@@ -2831,18 +3211,278 @@ pub fn evaluar_confianza_y_suficiencia(
         "listo_revisar".to_string()
     };
 
-    if exigido_faltante {
-        razones.push("Falta un campo configurado como obligatorio para este defensor.".to_string());
+    // Validación estructural exacta de campos llenos y detección de omisiones desde texto (Eje 2)
+    let sup_rad = analizar_soporte_radicado(&salida_final.radicado, texto);
+    let texto_indicio_tipo = verif.map_or_else(
+        || texto_contiene_indicio_tipo_especifico_base(texto),
+        |v| v.texto_indicio_tipo,
+    );
+    let texto_indicio_juzgado_especifico = verif.map_or_else(
+        || texto_contiene_indicio_juzgado_especifico(texto),
+        |v| v.texto_indicio_juzgado_especifico,
+    );
+    let texto_indicio_fecha = verif.map_or_else(
+        || texto_contiene_indicio_fecha(texto),
+        |v| v.texto_indicio_fecha,
+    );
+    let texto_indicio_hora = verif.map_or_else(
+        || texto_contiene_indicio_hora(texto),
+        |v| v.texto_indicio_hora,
+    );
+
+    let fecha_vacia = salida_final.fecha.trim().is_empty();
+    let fecha_valida = !fecha_vacia
+        && parsear_fecha_priors(&salida_final.fecha)
+            .is_some_and(|d| (2018..=2050).contains(&d.year()));
+    let fecha_invalida = !fecha_vacia && !fecha_valida;
+    let fecha_omitida = fecha_vacia && texto_indicio_fecha;
+
+    let hora_vacia = salida_final.hora.trim().is_empty();
+    let hora_valida = !hora_vacia
+        && NaiveTime::parse_from_str(salida_final.hora.trim(), "%H:%M").is_ok();
+    let hora_invalida = !hora_vacia && !hora_valida;
+    let hora_omitida = hora_vacia && texto_indicio_hora;
+
+    let tipo_vacio = salida_final.tipo.trim().is_empty();
+    let tipo_omitido = tipo_vacio && texto_indicio_tipo;
+
+    let juzgado_vacio = salida_final.juzgado.trim().is_empty();
+    let juzgado_omitido = juzgado_vacio && texto_indicio_juzgado_especifico;
+
+    let realizada_norm = salida_final.realizada.trim().to_uppercase();
+    let realizada_ok = matches!(realizada_norm.as_str(), "SI" | "NO");
+    let motivo_inconsistente_si =
+        realizada_norm == "SI" && !salida_final.motivo.trim().is_empty();
+    let motivo_ok = if realizada_norm == "NO" {
+        mapear_motivo_a_indice(&salida_final.motivo).is_some()
+    } else if realizada_norm == "SI" {
+        salida_final.motivo.trim().is_empty()
+    } else {
+        false
+    };
+    let observaciones_ok = riesgo_reprog_obs == 0.0;
+
+    const CAMPOS_CRITICOS_DUDA: [&str; 5] = ["radicado", "fecha", "realizada", "motivo", "juzgado"];
+    let sin_dudas_criticas = pred_local.is_none_or(|p| {
+        !p.campos_dudosos.iter().any(|d| {
+            let dn = normalizar_texto_sin_tildes(d);
+            CAMPOS_CRITICOS_DUDA.contains(&dn.as_str())
+        })
+    });
+    let tiene_dudas_no_criticas = pred_local.is_some_and(|p| {
+        p.campos_dudosos.iter().any(|d| {
+            let dn = normalizar_texto_sin_tildes(d);
+            !CAMPOS_CRITICOS_DUDA.contains(&dn.as_str())
+        })
+    });
+    let desacuerdo_critico = pred_local.is_some_and(|pl| {
+        pl.realizada
+            .as_deref()
+            .is_some_and(|r| pl.realizada_confianza >= 0.78 && !r.eq_ignore_ascii_case(&realizada_norm))
+            || (realizada_norm == "NO"
+                && pl.motivo.as_deref().is_some_and(|m| {
+                    pl.motivo_confianza >= 0.78
+                        && normalizar_texto_sin_tildes(m)
+                            != normalizar_texto_sin_tildes(&salida_final.motivo)
+                }))
+    });
+
+    let mut nucleares = vec!["radicado", "realizada"];
+    if realizada_norm == "NO" {
+        nucleares.push("motivo");
     }
-    if posible_falta_llm {
-        razones.push("La IA reportó información incompleta en la nota original.".to_string());
+    if !tipo_vacio {
+        nucleares.push("tipo");
     }
-    if !campos_baja_confianza.is_empty() {
-        razones.push(format!(
-            "Menor certeza en: {}.",
-            campos_baja_confianza.join(", ")
-        ));
+    if !fecha_vacia {
+        nucleares.push("fecha");
     }
+    if !hora_vacia {
+        nucleares.push("hora");
+    }
+    if !juzgado_vacio {
+        nucleares.push("juzgado");
+    }
+    let todos_nucleares_85 = nucleares.iter().all(|c| {
+        confianza_por_campo
+            .get(*c)
+            .copied()
+            .unwrap_or(0.0)
+            >= 0.85
+    });
+
+    let es_borrador = texto_tiene_marcador_borrador(texto);
+    let longitud_ok = texto.trim().chars().count() >= 28;
+    let radicado_verificado_para_100 = !sup_rad.rad_vacio
+        && !sup_rad.rad_omitio_digitos_texto
+        && !sup_rad.rad_num_no_en_texto
+        && (sup_rad.rad_tiene_cui_completo
+            || (!sup_rad.texto_tiene_cui
+                && sup_rad.texto_tiene_num_rad
+                && sup_rad.rad_tiene_num_verificado));
+
+    let cumple_compuertas_100 = ev_efectiva >= 15.0
+        && acc_ratio >= 0.90
+        && !drift_critico
+        && !es_borrador
+        && longitud_ok
+        && pred_local.is_none_or(|p| p.confianza_llm >= 0.92 && p.campos_dudosos.is_empty())
+        && radicado_verificado_para_100
+        && !fecha_invalida
+        && !fecha_omitida
+        && !hora_invalida
+        && !hora_omitida
+        && realizada_ok
+        && motivo_ok
+        && observaciones_ok
+        && !tipo_omitido
+        && (tipo_vacio || verif.is_none_or(|v| v.tipo_en_catalogo))
+        && !juzgado_omitido
+        && (juzgado_vacio
+            || verif.is_none_or(|v| {
+                v.juzgado_en_catalogo_o_alias && !v.juzgado_tiene_sigla_ambigua_sin_resolver
+            }))
+        && verif.is_none_or(|v| !v.hubo_autoverificacion && !v.autoverificacion_cambio)
+        && !desacuerdo_critico
+        && todos_nucleares_85;
+
+    let (confianza_global, verificado_100, banda_confianza) =
+        if cumple_compuertas_100 && confianza_calibrada >= 0.88 {
+            razones.clear();
+            (1.0, true, "verificado_100".to_string())
+        } else {
+            let mut techo = 0.99_f64;
+            if sup_rad.rad_vacio || !realizada_ok || !motivo_ok || fecha_invalida || hora_invalida {
+                techo = techo.min(0.72);
+            }
+            if es_borrador || !longitud_ok {
+                techo = techo.min(0.74);
+            }
+            if sup_rad.rad_num_no_en_texto || (sup_rad.rad_solo_nombre && !sup_rad.nombre_en_texto) {
+                techo = techo.min(0.84);
+            }
+            if drift_critico {
+                techo = techo.min(0.86);
+            }
+            if sup_rad.rad_omitio_digitos_texto
+                || fecha_omitida
+                || desacuerdo_critico
+                || !sin_dudas_criticas
+            {
+                techo = techo.min(0.89);
+            }
+            if verif.is_some_and(|v| v.autoverificacion_cambio)
+                || juzgado_omitido
+                || tipo_omitido
+                || hora_omitida
+                || !observaciones_ok
+                || ev_efectiva < 8.0
+            {
+                techo = techo.min(0.94);
+            }
+            if (sup_rad.rad_solo_nombre && !sup_rad.texto_tiene_num_rad)
+                || (!tipo_vacio && verif.is_some_and(|v| !v.tipo_en_catalogo))
+                || (!juzgado_vacio
+                    && verif.is_some_and(|v| {
+                        !v.juzgado_en_catalogo_o_alias || v.juzgado_tiene_sigla_ambigua_sin_resolver
+                    }))
+                || verif.is_some_and(|v| v.hubo_autoverificacion)
+                || tiene_dudas_no_criticas
+                || pred_local.is_some_and(|p| p.confianza_llm < 0.92)
+                || ev_efectiva < 15.0
+                || acc_ratio < 0.90
+                || !todos_nucleares_85
+                || confianza_calibrada < 0.88
+            {
+                techo = techo.min(0.98);
+            }
+
+            if sup_rad.rad_vacio {
+                push_razon("Falta radicado.");
+            } else if sup_rad.rad_num_no_en_texto {
+                push_razon("Radicado con dígitos no verificados en el texto.");
+            } else if sup_rad.rad_omitio_digitos_texto {
+                push_razon("El texto contiene dígitos de radicado que no fueron extraídos.");
+            } else if sup_rad.rad_solo_nombre && !sup_rad.nombre_en_texto {
+                push_razon("Nombre en radicado no se encuentra en el texto fuente.");
+            } else if sup_rad.rad_solo_nombre {
+                push_razon("Radicado solo con nombre (sin dígitos CUI en la fuente).");
+            }
+            if fecha_invalida {
+                push_razon("Fecha extraída con formato o rango inválido.");
+            } else if fecha_omitida {
+                push_razon("El texto indica fecha pero quedó vacía.");
+            }
+            if hora_invalida {
+                push_razon("Hora extraída con formato inválido.");
+            } else if hora_omitida {
+                push_razon("El texto indica hora pero quedó vacía.");
+            }
+            if !realizada_ok {
+                push_razon("Falta confirmar si se realizó.");
+            }
+            if motivo_inconsistente_si {
+                push_razon("Motivo diligenciado aunque la audiencia sí se realizó.");
+            } else if !motivo_ok {
+                push_razon("Falta motivo de no realización.");
+            }
+            if !observaciones_ok {
+                push_razon("Observaciones con fecha futura contra política del defensor.");
+            }
+            if tipo_omitido {
+                push_razon("El texto indica tipo de audiencia pero quedó vacío.");
+            } else if !tipo_vacio && verif.is_some_and(|v| !v.tipo_en_catalogo) {
+                push_razon("Tipo de audiencia fuera de catálogo.");
+            }
+            if juzgado_omitido {
+                push_razon("El texto indica juzgado específico pero quedó vacío.");
+            } else if !juzgado_vacio
+                && verif.is_some_and(|v| v.juzgado_tiene_sigla_ambigua_sin_resolver)
+            {
+                push_razon("Juzgado con sigla ambigua sin resolver.");
+            } else if !juzgado_vacio && verif.is_some_and(|v| !v.juzgado_en_catalogo_o_alias) {
+                push_razon("Juzgado fuera de catálogo o alias.");
+            }
+            if verif.is_some_and(|v| v.autoverificacion_cambio) {
+                push_razon("Autoverificación modificó campos.");
+            } else if verif.is_some_and(|v| v.hubo_autoverificacion) {
+                push_razon("Requirió autoverificación por duda.");
+            }
+            if desacuerdo_critico {
+                push_razon("Desacuerdo entre IA y motor local.");
+            }
+            if !sin_dudas_criticas || tiene_dudas_no_criticas {
+                push_razon("Campos marcados con duda.");
+            }
+            if es_borrador {
+                push_razon("Texto contiene marcadores de borrador.");
+            }
+            if !longitud_ok {
+                push_razon("Texto fuente demasiado corto.");
+            }
+            if !campos_baja_confianza.is_empty() {
+                push_razon(&format!(
+                    "Menor certeza en: {}.",
+                    campos_baja_confianza.join(", ")
+                ));
+            }
+            if ev_efectiva < 15.0 {
+                push_razon("Historial aún insuficiente para verificación al 100%.");
+            } else if acc_ratio < 0.90 {
+                push_razon("Precisión histórica reciente por debajo del 90%.");
+            }
+
+            let final_conf = confianza_calibrada.min(techo).clamp(0.05, 0.99);
+            let pct = (final_conf * 100.0 + 1e-9).floor() as u8;
+            let banda = match pct {
+                95..=99 => "seguro_95",
+                90..=94 => "revisar_90",
+                80..=89 => "poco_seguro_80",
+                _ => "baja_seguridad",
+            }
+            .to_string();
+            (final_conf, false, banda)
+        };
 
     EvaluacionConfianzaYSuficiencia {
         confianza_global,
@@ -2851,6 +3491,8 @@ pub fn evaluar_confianza_y_suficiencia(
         prob_subible,
         banda_triaje,
         razones_incertidumbre: razones,
+        verificado_100,
+        banda_confianza,
     }
 }
 
@@ -2914,7 +3556,7 @@ pub fn actualizar_calibrador_en_memoria(
     ahora: &str,
     es_subible: bool,
 ) {
-    let base_vacia = MemoriaAprendizaje::default();
+    let base_emb = memoria_base_embebida();
     let pref_ef = if def_clave.is_empty() {
         memoria.preferencias_estilo.clone()
     } else {
@@ -2938,7 +3580,7 @@ pub fn actualizar_calibrador_en_memoria(
     if es_subible {
         for campo in CAMPOS_AUDIENCIA {
             let feats = construir_features_confianza_campo(
-                &base_vacia,
+                base_emb,
                 memoria,
                 texto,
                 prediccion,
@@ -2961,7 +3603,7 @@ pub fn actualizar_calibrador_en_memoria(
     }
     let salida_para_suf = if es_subible { final_usuario } else { prediccion };
     let (feats_suf, _) = construir_features_suficiencia(
-        &base_vacia,
+        base_emb,
         memoria,
         texto,
         salida_para_suf,
@@ -4608,5 +5250,355 @@ mod tests {
         assert!(cal.bins_obs_sum.iter().all(|v| v.is_finite()));
         let json = serde_json::to_string(cal).unwrap();
         assert!(!json.contains("null"), "CalibradorOnline no debe serializar null: {}", json);
+    }
+
+    #[test]
+    fn test_calibracion_5_niveles_y_dos_ejes_ortogonales() {
+        let base = memoria_base_embebida();
+        let def = "Dra. Ana Prueba";
+        let def_clave = normalizar_clave_defensor(def);
+        let texto_completo = "Audiencia concentrada radicado 20001 - 60 - 01075 - 2026 - 00101 - 00 PERSONA UNO el 15/10/2026 a las 09:00 en Juzgado 1 Penal Municipal, se realizó sin novedad.";
+        let aud_completa = AudienciaInput {
+            radicado: "PERSONA UNO - 200016001075202600101".into(),
+            tipo: "Audiencia concentrada".into(),
+            fecha: "15/10/2026".into(),
+            hora: "09:00".into(),
+            juzgado: "Juzgado 1 Penal Municipal".into(),
+            realizada: "SI".into(),
+            motivo: String::new(),
+            observaciones: String::new(),
+        };
+        let pred_limpia = PrediccionLocalResumen {
+            confianza_llm: 0.96,
+            ..Default::default()
+        };
+        let verif_limpia = VerificacionExtraccion {
+            hubo_autoverificacion: false,
+            autoverificacion_cambio: false,
+            tipo_en_catalogo: true,
+            juzgado_en_catalogo_o_alias: true,
+            juzgado_tiene_sigla_ambigua_sin_resolver: false,
+            texto_indicio_tipo: true,
+            texto_indicio_juzgado_especifico: true,
+            texto_indicio_fecha: true,
+            texto_indicio_hora: true,
+        };
+
+        // 1) Cold-start (0 muestras) nunca alcanza 100% y queda < 0.75
+        let mem_frio = MemoriaAprendizaje::default();
+        let eval_frio = evaluar_confianza_y_suficiencia_con_verif(
+            base,
+            &mem_frio,
+            texto_completo,
+            &aud_completa,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(def),
+            Some(&verif_limpia),
+        );
+        assert!(!eval_frio.verificado_100);
+        assert!(eval_frio.confianza_global < 0.75, "frio={:.3}", eval_frio.confianza_global);
+        assert_eq!(eval_frio.banda_confianza, "baja_seguridad");
+
+        // 2) Defensor con >= 15 aciertos y >= 90% precisión alcanza 100% exacto (SI con motivo y obs vacíos, CUI 21 vs 23 "00")
+        let mut mem_exp = MemoriaAprendizaje::default();
+        mem_exp.metricas_por_defensor.insert(
+            def_clave.clone(),
+            crate::aprendizaje::MetricasDefensor {
+                nombre_mostrar: def.into(),
+                aciertos: 18,
+                correcciones: 1,
+                por_campo: Default::default(),
+            },
+        );
+        let eval_100 = evaluar_confianza_y_suficiencia_con_verif(
+            base,
+            &mem_exp,
+            texto_completo,
+            &aud_completa,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(def),
+            Some(&verif_limpia),
+        );
+        assert!(eval_100.verificado_100, "razones={:?}", eval_100.razones_incertidumbre);
+        assert_eq!(eval_100.confianza_global, 1.0);
+        assert_eq!(eval_100.banda_confianza, "verificado_100");
+        assert!(eval_100.razones_incertidumbre.is_empty());
+
+        // 3) Ortogonalidad Eje 1 vs Eje 2:
+        // (a) Campos opcionales (juzgado, hora, fecha, tipo) genuinamente AUSENTES en texto -> NO bloquean 100%
+        let texto_sin_opcionales =
+            "Audiencia del procesado PERSONA UNO CUI 200016001075202600101 se realizó sin novedad.";
+        let aud_sin_opcionales = AudienciaInput {
+            radicado: "PERSONA UNO - 200016001075202600101".into(),
+            tipo: String::new(),
+            fecha: String::new(),
+            hora: String::new(),
+            juzgado: String::new(),
+            realizada: "SI".into(),
+            motivo: String::new(),
+            observaciones: String::new(),
+        };
+        let verif_sin_opcionales = VerificacionExtraccion {
+            texto_indicio_tipo: false,
+            texto_indicio_juzgado_especifico: false,
+            texto_indicio_fecha: false,
+            texto_indicio_hora: false,
+            ..Default::default()
+        };
+        // Incluso aunque Eje 1 tenga modo "exigir" en hora (prob_subible <= 0.25), Eje 2 sigue siendo 100% fiel
+        let mut mem_exige = mem_exp.clone();
+        mem_exige
+            .perfil_completitud_defensor
+            .entry(def_clave.clone())
+            .or_default()
+            .insert(
+                "hora".into(),
+                crate::aprendizaje::PerfilCompletitudCampo {
+                    modo_usuario: "exigir".into(),
+                    ..Default::default()
+                },
+            );
+        let eval_ort = evaluar_confianza_y_suficiencia_con_verif(
+            base,
+            &mem_exige,
+            texto_sin_opcionales,
+            &aud_sin_opcionales,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(def),
+            Some(&verif_sin_opcionales),
+        );
+        assert_eq!(eval_ort.banda_triaje, "falta_info_segura");
+        assert!(eval_ort.prob_subible <= 0.25);
+        assert!(
+            eval_ort.verificado_100,
+            "Eje 2 debe ser 100% fiel si los datos ausentes no estaban en texto: {:?}",
+            eval_ort.razones_incertidumbre
+        );
+        assert_eq!(eval_ort.banda_confianza, "verificado_100");
+
+        // (b) Timestamp de encabezado WhatsApp NO debe disparar omisión falsa de fecha u hora
+        let texto_wa_sin_hora =
+            "[10:05 PM, 11/30/2026] Remitente: Audiencia del procesado PERSONA UNO CUI 200016001075202600101 se realizó sin novedad.";
+        assert!(!texto_contiene_indicio_fecha(texto_wa_sin_hora));
+        assert!(!texto_contiene_indicio_hora(texto_wa_sin_hora));
+        let eval_wa = evaluar_confianza_y_suficiencia_con_verif(
+            base,
+            &mem_exp,
+            texto_wa_sin_hora,
+            &aud_sin_opcionales,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(def),
+            None,
+        );
+        assert!(
+            eval_wa.verificado_100,
+            "Header WhatsApp no debe marcar fecha/hora omitida: {:?}",
+            eval_wa.razones_incertidumbre
+        );
+
+        // (c) Si juzgado o fecha SÍ estaban en el texto y fueron omitidos -> baja de 100% con razón explícita
+        let verif_juz_omitido = VerificacionExtraccion {
+            texto_indicio_juzgado_especifico: true,
+            ..verif_sin_opcionales.clone()
+        };
+        let eval_juz_omit = evaluar_confianza_y_suficiencia_con_verif(
+            base,
+            &mem_exp,
+            "Audiencia de PERSONA UNO CUI 200016001075202600101 en Juzgado 4 Penal se realizó.",
+            &aud_sin_opcionales,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(def),
+            Some(&verif_juz_omitido),
+        );
+        assert!(!eval_juz_omit.verificado_100);
+        assert!(eval_juz_omit.confianza_global <= 0.94);
+        assert!(eval_juz_omit
+            .razones_incertidumbre
+            .iter()
+            .any(|r| r.contains("juzgado específico")));
+
+        // 4) Techos por banda:
+        // - Radicado con dígitos inventados no en texto -> <= 0.84
+        let mut aud_aluc = aud_completa.clone();
+        aud_aluc.radicado = "PERSONA UNO - 999999999999999999999".into();
+        let eval_aluc = evaluar_confianza_y_suficiencia_con_verif(
+            base,
+            &mem_exp,
+            texto_completo,
+            &aud_aluc,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(def),
+            Some(&verif_limpia),
+        );
+        assert!(!eval_aluc.verificado_100);
+        assert!(eval_aluc.confianza_global <= 0.84);
+
+        // - Radicado solo con nombre cuando texto sí tenía CUI -> <= 0.89
+        let mut aud_solo_nom = aud_completa.clone();
+        aud_solo_nom.radicado = "PERSONA UNO".into();
+        let eval_omit_cui = evaluar_confianza_y_suficiencia_con_verif(
+            base,
+            &mem_exp,
+            texto_completo,
+            &aud_solo_nom,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(def),
+            Some(&verif_limpia),
+        );
+        assert!(!eval_omit_cui.verificado_100);
+        assert!(eval_omit_cui.confianza_global <= 0.89);
+
+        // - Radicado solo con nombre cuando texto NO tenía dígitos -> seguro_95 (<= 0.98)
+        let texto_solo_nombre = "Audiencia concentrada PERSONA UNO el 15/10/2026 a las 09:00 en Juzgado 1 Penal Municipal se realizó sin novedad.";
+        let eval_nom_ok = evaluar_confianza_y_suficiencia_con_verif(
+            base,
+            &mem_exp,
+            texto_solo_nombre,
+            &aud_solo_nom,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(def),
+            Some(&verif_limpia),
+        );
+        assert!(!eval_nom_ok.verificado_100);
+        assert!(eval_nom_ok.confianza_global <= 0.98);
+        assert!(eval_nom_ok.confianza_global >= 0.90);
+
+        // - Autoverificación modificó campos -> <= 0.94; solo verificó sin cambiar -> <= 0.98
+        let verif_cambio = VerificacionExtraccion {
+            hubo_autoverificacion: true,
+            autoverificacion_cambio: true,
+            ..verif_limpia.clone()
+        };
+        let eval_cambio = evaluar_confianza_y_suficiencia_con_verif(
+            base,
+            &mem_exp,
+            texto_completo,
+            &aud_completa,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(def),
+            Some(&verif_cambio),
+        );
+        assert!(!eval_cambio.verificado_100);
+        assert!(eval_cambio.confianza_global <= 0.94);
+
+        let verif_sin_cambio = VerificacionExtraccion {
+            hubo_autoverificacion: true,
+            autoverificacion_cambio: false,
+            ..verif_limpia.clone()
+        };
+        let eval_sin_cambio = evaluar_confianza_y_suficiencia_con_verif(
+            base,
+            &mem_exp,
+            texto_completo,
+            &aud_completa,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(def),
+            Some(&verif_sin_cambio),
+        );
+        assert!(!eval_sin_cambio.verificado_100);
+        assert!(eval_sin_cambio.confianza_global <= 0.98);
+
+        // - Marcador de borrador -> <= 0.74 (baja_seguridad)
+        let eval_borrador = evaluar_confianza_y_suficiencia_con_verif(
+            base,
+            &mem_exp,
+            "Audiencia concentrada 200016001075202600101 PERSONA UNO 15/10/2026 09:00 Juzgado 1 Penal Municipal pendiente por confirmar",
+            &aud_completa,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(def),
+            Some(&verif_limpia),
+        );
+        assert!(!eval_borrador.verificado_100);
+        assert!(eval_borrador.confianza_global <= 0.74);
+        assert_eq!(eval_borrador.banda_confianza, "baja_seguridad");
+
+        // 5) Regresiones Gate 2:
+        // - Defecto 1A: dígitos de fecha/hora/WhatsApp en fuente SIN radicado NO verifican "15102026" ni "2026"
+        let texto_wa_sin_rad = "Caso: [10:05 PM, 11/30/2026] Remitente: Audiencia concentrada PERSONA UNO el 15/10/2026 a las 09:00 en Juzgado 1 Penal Municipal se realizó sin novedad.";
+        let mut aud_fecha_aluc = aud_completa.clone();
+        aud_fecha_aluc.radicado = "PERSONA UNO - 15102026".into();
+        let eval_fecha_aluc = evaluar_confianza_y_suficiencia_con_verif(
+            base,
+            &mem_exp,
+            texto_wa_sin_rad,
+            &aud_fecha_aluc,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(def),
+            Some(&verif_limpia),
+        );
+        assert!(!eval_fecha_aluc.verificado_100);
+        assert!(eval_fecha_aluc.confianza_global <= 0.84);
+
+        let mut aud_anio_aluc = aud_completa.clone();
+        aud_anio_aluc.radicado = "PERSONA UNO - 2026".into();
+        let eval_anio_aluc = evaluar_confianza_y_suficiencia_con_verif(
+            base,
+            &mem_exp,
+            texto_wa_sin_rad,
+            &aud_anio_aluc,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(def),
+            Some(&verif_limpia),
+        );
+        assert!(!eval_anio_aluc.verificado_100);
+        assert!(eval_anio_aluc.confianza_global <= 0.84);
+
+        // - Defecto 1B: dígitos extra alucinados junto a un CUI válido bloquean 100% y caen a <= 0.84
+        let mut aud_extra_dig = aud_completa.clone();
+        aud_extra_dig.radicado = "200016001075202600101 9999".into();
+        let eval_extra_dig = evaluar_confianza_y_suficiencia_con_verif(
+            base,
+            &mem_exp,
+            texto_completo,
+            &aud_extra_dig,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(def),
+            Some(&verif_limpia),
+        );
+        assert!(!eval_extra_dig.verificado_100);
+        assert!(eval_extra_dig.confianza_global <= 0.84);
+
+        // - Defecto 2: realizada == "SI" con motivo diligenciado bloquea 100% y acota <= 0.72
+        let mut aud_si_con_motivo = aud_completa.clone();
+        aud_si_con_motivo.realizada = "SI".into();
+        aud_si_con_motivo.motivo = "Fiscalía".into();
+        let eval_si_con_motivo = evaluar_confianza_y_suficiencia_con_verif(
+            base,
+            &mem_exp,
+            texto_completo,
+            &aud_si_con_motivo,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(def),
+            Some(&verif_limpia),
+        );
+        assert!(!eval_si_con_motivo.verificado_100);
+        assert!(eval_si_con_motivo.confianza_global <= 0.72);
+        assert!(eval_si_con_motivo
+            .razones_incertidumbre
+            .iter()
+            .any(|r| r.contains("Motivo diligenciado aunque la audiencia sí se realizó")));
+
+        // - Defecto 4: encabezados de WhatsApp concatenados en mitad de línea no contaminan indicios de fecha/hora
+        let msg_wa_mid = "Caso: [10:05 PM, 11/30/2026] Remitente: Audiencia realizada sin novedad.";
+        assert!(!texto_contiene_indicio_hora(msg_wa_mid));
+        assert!(!texto_contiene_indicio_fecha(msg_wa_mid));
+        assert!(texto_contiene_indicio_hora(
+            "Caso: [10:05 PM, 11/30/2026] Remitente: Audiencia realizada a las 14:30."
+        ));
     }
 }

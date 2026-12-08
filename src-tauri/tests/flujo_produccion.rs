@@ -13,18 +13,28 @@ use lokus_audiencias_lib::aprendizaje::{
     cargar_memoria_en, exportar_aprendizaje_en, gestionar_criterio_ia_en,
     obtener_diagnostico_aprendizaje_en, registrar_confirmacion_duplicado_en,
     registrar_resultado_con_rl_en, seleccionar_contexto_detallado_para_defensor,
-    AliasEstadistico, MemoriaAprendizaje, ReglaAprendida, NOMBRE_ARCHIVO_MEMORIA,
+    AliasEstadistico, MemoriaAprendizaje, PrediccionLocalResumen, PreferenciasEstilo,
+    ReglaAprendida, NOMBRE_ARCHIVO_MEMORIA,
 };
 use lokus_audiencias_lib::config::AppSettings;
+use lokus_audiencias_lib::estadistica_ia::{
+    evaluar_confianza_y_suficiencia_con_verif, VerificacionExtraccion,
+};
 use lokus_audiencias_lib::excel::{
     calcular_estadisticas_en, cargar_o_inicializar_priors_en, crear_carpeta_con_color_en,
     listar_archivos_en, obtener_capacidad_planilla_en, top_juzgados_frecuentes_defensor,
     NOMBRE_INDICE_PRIORS,
 };
 use lokus_audiencias_lib::instancia_unica::{acquire_lock_in, InstanceLockError};
+use lokus_audiencias_lib::masivo::{
+    confirmar_duplicado_caso_masivo_en, deshacer_envio_masivo_en,
+    editar_recien_enviado_masivo_en, enviar_caso_masivo_en, preparar_lote_masivo_en,
+    rechazar_caso_masivo_en, LoteMasivo,
+};
 use lokus_audiencias_lib::models::{
-    mapear_motivo_a_indice, normalizar_clave_defensor, validar_audiencia, AudienciaInput,
-    IndicePriorsExcel, MOTIVOS_LABELS,
+    extraer_numeros_radicado, mapear_motivo_a_indice, normalizar_clave_defensor,
+    son_radicados_equivalentes, validar_audiencia, AudienciaInput, IndicePriorsExcel,
+    MOTIVOS_LABELS,
 };
 use lokus_audiencias_lib::paquete::{
     decodificar_paquete_b64, exportar_paquete_completo_con_ia_en, importar_paquete_completo_en,
@@ -840,5 +850,604 @@ fn test_flujo_produccion_ia_aislamiento_defensores_y_retracciones() {
     assert_eq!(
         res_b.inferidas.first().map(|p| p.expansion_sugerida.as_str()),
         Some("Juzgado 5 Penal Municipal")
+    );
+}
+
+#[test]
+fn test_flujo_produccion_ortogonalidad_dos_ejes_y_fidelidad_100() {
+    let dir = TempDirGuard::new("ortogonalidad_dos_ejes");
+    let ruta_mem = dir.path().join(NOMBRE_ARCHIVO_MEMORIA);
+    let defensor = "Dra. Ana Prueba";
+    let def_clave = normalizar_clave_defensor(defensor);
+
+    // 1) El defensor envía >= 15 audiencias limpias aceptando registros SIN juzgado / hora / fecha / tipo
+    // (cuando dichos datos no estaban en la nota). Esto enseña Eje 1 (perfil_completitud_defensor)
+    // y acumula historial limpio (>= 15, acc >= 0.90) para Eje 2.
+    for i in 0..16u32 {
+        let cui = format!("200016001075202600{:03}", 100 + i);
+        let texto = format!(
+            "Audiencia del procesado PERSONA PRUEBA {} con radicado {} realizada sin novedad.",
+            i + 1,
+            cui
+        );
+        let aud_sin_opcionales = audiencia_sintetica(
+            &format!("PERSONA PRUEBA {} - {}", i + 1, cui),
+            "",
+            "",
+            "",
+            "",
+            "SI",
+            "",
+            "Instalada y evacuada sin novedad.",
+        );
+        registrar_resultado_con_rl_en(
+            &ruta_mem,
+            &texto,
+            &aud_sin_opcionales,
+            &aud_sin_opcionales,
+            "openai",
+            "gpt-5-mini",
+            &[],
+            Some(defensor),
+            Some(&PrediccionLocalResumen {
+                confianza_llm: 0.96,
+                ..Default::default()
+            }),
+            None,
+            &[],
+            None,
+        )
+        .expect("registrar envío limpio sin campos opcionales");
+    }
+
+    let mem = cargar_memoria_en(&ruta_mem);
+    let perfil = mem
+        .perfil_completitud_defensor
+        .get(&def_clave)
+        .expect("debe existir perfil de completitud para Dra. Ana Prueba");
+    for campo in ["juzgado", "hora", "fecha", "tipo"] {
+        let p = perfil.get(campo).expect("campo debe existir en perfil");
+        assert!(
+            p.presencia_beta > p.presencia_alpha,
+            "campo '{}' debe reflejar aceptación frecuente de vacío: alpha={}, beta={}",
+            campo,
+            p.presencia_alpha,
+            p.presencia_beta
+        );
+    }
+
+    let base = MemoriaAprendizaje::default();
+    let pred_limpia = PrediccionLocalResumen {
+        confianza_llm: 0.96,
+        ..Default::default()
+    };
+
+    // 2) Caso nuevo sin opcionales en el texto fuente:
+    // Eje 1 -> listo_revisar (aprendió que este defensor acepta casos sin juzgado/hora/fecha/tipo)
+    // Eje 2 -> 100% (verificado_100 == true) porque lo extraído es fiel y nada fue omitido.
+    let texto_ausente_ok = "Audiencia del procesado PERSONA PRUEBA 99 CUI 200016001075202600199 se realizó sin novedad.";
+    let aud_ausente_ok = audiencia_sintetica(
+        "PERSONA PRUEBA 99 - 200016001075202600199",
+        "",
+        "",
+        "",
+        "",
+        "SI",
+        "",
+        "",
+    );
+    let verif_ausente_ok = VerificacionExtraccion::default();
+    let eval_ok = evaluar_confianza_y_suficiencia_con_verif(
+        &base,
+        &mem,
+        texto_ausente_ok,
+        &aud_ausente_ok,
+        Some(&pred_limpia),
+        &PreferenciasEstilo::default(),
+        Some(defensor),
+        Some(&verif_ausente_ok),
+    );
+    assert_eq!(
+        eval_ok.banda_triaje, "listo_revisar",
+        "Eje 1 debe enrutar a listo_revisar tras aprender el perfil del defensor (prob_subible={:.3})",
+        eval_ok.prob_subible
+    );
+    assert!(
+        eval_ok.verificado_100,
+        "Eje 2 debe alcanzar 100% cuando los opcionales ausentes no existían en la fuente: razones={:?}",
+        eval_ok.razones_incertidumbre
+    );
+    assert_eq!(eval_ok.confianza_global, 1.0);
+    assert_eq!(eval_ok.banda_confianza, "verificado_100");
+    assert!(eval_ok.razones_incertidumbre.is_empty());
+
+    // 3) Si el texto fuente SÍ contiene explícitamente juzgado y fecha y la extracción los omite ->
+    // Eje 2 cae por debajo de 100% con razones_incertidumbre pobladas.
+    let texto_con_datos = "Audiencia del procesado PERSONA PRUEBA 99 CUI 200016001075202600199 el 18/04/2026 en Juzgado 1 Penal Municipal se realizó sin novedad.";
+    let verif_omitidos = VerificacionExtraccion {
+        texto_indicio_juzgado_especifico: true,
+        texto_indicio_fecha: true,
+        ..Default::default()
+    };
+    let eval_omitido = evaluar_confianza_y_suficiencia_con_verif(
+        &base,
+        &mem,
+        texto_con_datos,
+        &aud_ausente_ok,
+        Some(&pred_limpia),
+        &PreferenciasEstilo::default(),
+        Some(defensor),
+        Some(&verif_omitidos),
+    );
+    assert!(!eval_omitido.verificado_100);
+    assert!(
+        eval_omitido.confianza_global <= 0.89,
+        "omitir fecha presente en texto debe acotar confianza <= 0.89, obtuvo {:.3}",
+        eval_omitido.confianza_global
+    );
+    assert!(!eval_omitido.razones_incertidumbre.is_empty());
+    assert!(eval_omitido
+        .razones_incertidumbre
+        .iter()
+        .any(|r| r.contains("fecha") || r.contains("juzgado")));
+
+    // 4) Alucinación de dígitos de radicado inexistentes en la fuente -> cae por debajo de 100% (<= 0.84)
+    let aud_alucinado = audiencia_sintetica(
+        "PERSONA PRUEBA 99 - 999999999999999999999",
+        "",
+        "",
+        "",
+        "",
+        "SI",
+        "",
+        "",
+    );
+    let eval_alucinado = evaluar_confianza_y_suficiencia_con_verif(
+        &base,
+        &mem,
+        texto_ausente_ok,
+        &aud_alucinado,
+        Some(&pred_limpia),
+        &PreferenciasEstilo::default(),
+        Some(defensor),
+        Some(&verif_ausente_ok),
+    );
+    assert!(!eval_alucinado.verificado_100);
+    assert!(
+        eval_alucinado.confianza_global <= 0.84,
+        "radicado con dígitos alucinados debe acotar confianza <= 0.84, obtuvo {:.3}",
+        eval_alucinado.confianza_global
+    );
+    assert!(eval_alucinado
+        .razones_incertidumbre
+        .iter()
+        .any(|r| r.contains("dígitos no verificados")));
+}
+
+#[test]
+fn test_flujo_produccion_masivo_en_ciclo_completo_e_invariante_100() {
+    let dir = TempDirGuard::new("masivo_en_ciclo");
+    let ruta_planilla = dir.path().join("2026/Marzo/audiencias_masivo.xlsx");
+    let ruta_lote = dir.path().join("lote_masivo_aislado.json");
+    let ruta_mem = dir.path().join(NOMBRE_ARCHIVO_MEMORIA);
+    let defensor = "Dra. Ana Prueba";
+
+    let aud_existente = audiencia_sintetica(
+        "PERSONA EXISTENTE - 200016001075202600099",
+        "Audiencia de juicio oral",
+        "10/03/2026",
+        "08:00",
+        "Juzgado 1 Penal Municipal",
+        "SI",
+        "",
+        "Registro previo en planilla.",
+    );
+    escribir_planilla_sintetica(&ruta_planilla, defensor, &[aud_existente]);
+
+    let texto_lote = [
+        "1. Audiencia concentrada radicado 200016001075202600101 PERSONA PRUEBA UNO el 15/03/2026 a las 09:00 en Juzgado 1 Penal Municipal, se realizó sin novedad.",
+        "2. Audiencia preparatoria radicado 200016001075202600102 PERSONA PRUEBA DOS el 16/03/2026 a las 10:30 en Juzgado 2 Penal Municipal, no se realizó por Fiscalía.",
+        "3. Audiencia concentrada radicado 200016001075202600101 PERSONA PRUEBA UNO el 15/03/2026 a las 09:00 en Juzgado 1 Penal Municipal, repetida en lote.",
+        "4. Nota breve incompleta para descartar por falta de información.",
+    ]
+    .join("\n\n");
+
+    let rt = tokio::runtime::Runtime::new().expect("crear runtime tokio");
+    let lote_prep = rt
+        .block_on(preparar_lote_masivo_en(
+            &ruta_lote,
+            &ruta_planilla,
+            "2026/Marzo/audiencias_masivo.xlsx".to_string(),
+            Some(texto_lote),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .expect("preparar_lote_masivo_en debe segmentar y persistir en directorio aislado");
+    assert_eq!(lote_prep.total_casos, 4);
+    assert_eq!(lote_prep.defensor, defensor);
+
+    // Poblar predicciones sintéticas en el lote aislado para validar compuertas e invariantes
+    let mut lote_mod: LoteMasivo =
+        serde_json::from_str(&fs::read_to_string(&ruta_lote).unwrap()).unwrap();
+    let id_c1 = lote_mod.casos[0].id.clone();
+    let id_c2 = lote_mod.casos[1].id.clone();
+    let id_c3_dup = lote_mod.casos[2].id.clone();
+    let id_c4_rechazo = lote_mod.casos[3].id.clone();
+
+    let aud_c1 = audiencia_sintetica(
+        "PERSONA PRUEBA UNO - 200016001075202600101",
+        "Audiencia concentrada",
+        "15/03/2026",
+        "09:00",
+        "Juzgado 1 Penal Municipal",
+        "SI",
+        "",
+        "Realizada sin novedad.",
+    );
+    let aud_c2 = audiencia_sintetica(
+        "PERSONA PRUEBA DOS - 200016001075202600102",
+        "Audiencia preparatoria",
+        "16/03/2026",
+        "10:30",
+        "Juzgado 2 Penal Municipal",
+        "NO",
+        "Fiscalía",
+        "Aplazada por Fiscalía.",
+    );
+    let aud_c4 = audiencia_sintetica(
+        "",
+        "Otra",
+        "",
+        "",
+        "",
+        "SI",
+        "",
+        "",
+    );
+
+    // c1: verificado_100 == true y 100%
+    lote_mod.casos[0].estado = "por_revisar".into();
+    lote_mod.casos[0].prediccion = Some(aud_c1.clone());
+    lote_mod.casos[0].prediccion_original = Some(aud_c1.clone());
+    lote_mod.casos[0].confianza_porcentaje = 100;
+    lote_mod.casos[0].verificado_100 = true;
+    lote_mod.casos[0].banda_confianza = "verificado_100".into();
+
+    // c2: 100 sin verificado_100 -> debe degradarse a <= 99% por invariante al reordenar
+    lote_mod.casos[1].estado = "por_revisar".into();
+    lote_mod.casos[1].prediccion = Some(aud_c2.clone());
+    lote_mod.casos[1].prediccion_original = Some(aud_c2.clone());
+    lote_mod.casos[1].confianza_porcentaje = 100;
+    lote_mod.casos[1].verificado_100 = false;
+    lote_mod.casos[1].banda_confianza = String::new();
+
+    // c3: duplicado interno de c1 aunque venga marcado con 100 -> debe acotarse <= 94%
+    lote_mod.casos[2].estado = "por_revisar".into();
+    lote_mod.casos[2].prediccion = Some(aud_c1.clone());
+    lote_mod.casos[2].prediccion_original = Some(aud_c1.clone());
+    lote_mod.casos[2].confianza_porcentaje = 100;
+    lote_mod.casos[2].verificado_100 = true;
+    lote_mod.casos[2].banda_confianza = "verificado_100".into();
+
+    // c4: falta_info para rechazar
+    lote_mod.casos[3].estado = "falta_info".into();
+    lote_mod.casos[3].posible_falta_info = true;
+    lote_mod.casos[3].prediccion = Some(aud_c4);
+    lote_mod.casos[3].confianza_porcentaje = 40;
+    lote_mod.casos[3].banda_confianza = "baja_seguridad".into();
+
+    fs::write(&ruta_lote, serde_json::to_string_pretty(&lote_mod).unwrap()).unwrap();
+
+    // A) rechazar_caso_masivo_en dispara ordenar_y_contar_lote y verifica invariantes en el lote
+    let lote_tras_rechazo = rechazar_caso_masivo_en(
+        &ruta_lote,
+        &ruta_mem,
+        &id_c4_rechazo,
+        Some("Falta radicado y fecha para subir".to_string()),
+    )
+    .expect("rechazar_caso_masivo_en");
+    assert_eq!(lote_tras_rechazo.ediciones_desde_ultima_reevaluacion, 1);
+
+    let c1_check = lote_tras_rechazo.casos.iter().find(|c| c.id == id_c1).unwrap();
+    assert_eq!(c1_check.confianza_porcentaje, 100);
+    assert!(c1_check.verificado_100);
+    assert_eq!(c1_check.banda_confianza, "verificado_100");
+    assert!(c1_check.posible_duplicado.is_none());
+
+    let c2_check = lote_tras_rechazo.casos.iter().find(|c| c.id == id_c2).unwrap();
+    assert_eq!(c2_check.confianza_porcentaje, 99);
+    assert!(!c2_check.verificado_100);
+    assert_eq!(c2_check.banda_confianza, "seguro_95");
+
+    let c3_check = lote_tras_rechazo.casos.iter().find(|c| c.id == id_c3_dup).unwrap();
+    assert!(c3_check.posible_duplicado.is_some());
+    assert!(
+        c3_check.confianza_porcentaje <= 94,
+        "duplicado debe acotarse <= 94%, obtuvo {}",
+        c3_check.confianza_porcentaje
+    );
+    assert!(!c3_check.verificado_100);
+    assert_eq!(c3_check.banda_confianza, "revisar_90");
+
+    for c in &lote_tras_rechazo.casos {
+        assert_eq!(
+            c.confianza_porcentaje == 100,
+            c.verificado_100 && c.banda_confianza == "verificado_100" && c.posible_duplicado.is_none(),
+            "invariante 100% violada en caso {}",
+            c.id
+        );
+    }
+
+    let c4_check = lote_tras_rechazo.casos.iter().find(|c| c.id == id_c4_rechazo).unwrap();
+    assert_eq!(c4_check.estado, "descartado");
+
+    // B) enviar_caso_masivo_en sobre c1 escribe en la planilla aislada y registra RL
+    let res_envio = enviar_caso_masivo_en(
+        &ruta_lote,
+        &ruta_planilla,
+        &ruta_mem,
+        &id_c1,
+        aud_c1.clone(),
+        Some("Extracción perfecta".into()),
+        false,
+    )
+    .expect("enviar_caso_masivo_en c1");
+    assert_eq!(res_envio.totales.num_registros, 2);
+    assert_eq!(res_envio.capacidad.registros_actuales, 2);
+    let c1_env = res_envio.lote.casos.iter().find(|c| c.id == id_c1).unwrap();
+    assert_eq!(c1_env.estado, "enviado");
+    assert!(c1_env.huella_excel.is_some());
+
+    // C) Intentar enviar el duplicado c3 con permitir_duplicado=false debe devolver POSIBLE_DUPLICADO
+    let err_dup = enviar_caso_masivo_en(
+        &ruta_lote,
+        &ruta_planilla,
+        &ruta_mem,
+        &id_c3_dup,
+        aud_c1.clone(),
+        None,
+        false,
+    )
+    .expect_err("duplicado sin permitir_duplicado debe bloquearse");
+    assert!(err_dup.starts_with("POSIBLE_DUPLICADO:"));
+
+    // Confirmar duplicado lo descarta sin sumar fila a Excel ni inflar aciertos en memoria
+    let mem_antes_dup = cargar_memoria_en(&ruta_mem);
+    let lote_dup_conf = confirmar_duplicado_caso_masivo_en(
+        &ruta_lote,
+        &ruta_mem,
+        &id_c3_dup,
+        Some("Caso repetido en el lote".to_string()),
+    )
+    .expect("confirmar_duplicado_caso_masivo_en");
+    assert_eq!(
+        lote_dup_conf.casos.iter().find(|c| c.id == id_c3_dup).unwrap().estado,
+        "descartado_duplicado"
+    );
+    assert_eq!(
+        cargar_memoria_en(&ruta_mem).aciertos,
+        mem_antes_dup.aciertos,
+        "confirmar duplicado no debe inflar aciertos"
+    );
+    assert_eq!(
+        obtener_capacidad_planilla_en(&ruta_planilla).unwrap().registros_actuales,
+        2
+    );
+
+    // D) editar_recien_enviado_masivo_en actualiza fila en Excel sin duplicar
+    let mut aud_c1_edit = aud_c1.clone();
+    aud_c1_edit.observaciones = "Observación editada tras envío en prueba aislada.".into();
+    let res_edit = editar_recien_enviado_masivo_en(
+        &ruta_lote,
+        &ruta_planilla,
+        &ruta_mem,
+        &id_c1,
+        aud_c1_edit,
+        Some("Ajuste en observación".into()),
+        false,
+    )
+    .expect("editar_recien_enviado_masivo_en");
+    assert_eq!(res_edit.totales.num_registros, 2);
+    assert_eq!(res_edit.capacidad.registros_actuales, 2);
+    let c1_editado = res_edit.lote.casos.iter().find(|c| c.id == id_c1).unwrap();
+    assert_eq!(
+        c1_editado.prediccion.as_ref().unwrap().observaciones,
+        "Observación editada tras envío en prueba aislada."
+    );
+
+    // E) deshacer_envio_masivo_en revierte la fila en Excel y devuelve c1 a por_revisar
+    let res_deshacer = deshacer_envio_masivo_en(&ruta_lote, &ruta_planilla, &id_c1)
+        .expect("deshacer_envio_masivo_en");
+    assert_eq!(res_deshacer.totales.num_registros, 1);
+    assert_eq!(res_deshacer.capacidad.registros_actuales, 1);
+    let c1_rev = res_deshacer.lote.casos.iter().find(|c| c.id == id_c1).unwrap();
+    assert_eq!(c1_rev.estado, "por_revisar");
+    assert!(c1_rev.huella_excel.is_none());
+}
+
+#[test]
+fn test_flujo_produccion_regresion_calibracion_radicados_y_whatsapp() {
+    let base = MemoriaAprendizaje::default();
+    let defensor = "Dra. Ana Prueba";
+    let def_clave = normalizar_clave_defensor(defensor);
+    let mut mem_exp = MemoriaAprendizaje::default();
+    mem_exp.metricas_por_defensor.insert(
+        def_clave,
+        lokus_audiencias_lib::aprendizaje::MetricasDefensor {
+            nombre_mostrar: defensor.into(),
+            aciertos: 18,
+            correcciones: 1,
+            por_campo: Default::default(),
+        },
+    );
+    let pred_limpia = PrediccionLocalResumen {
+        confianza_llm: 0.96,
+        ..Default::default()
+    };
+    let verif_completa = VerificacionExtraccion {
+        tipo_en_catalogo: true,
+        juzgado_en_catalogo_o_alias: true,
+        texto_indicio_tipo: true,
+        texto_indicio_juzgado_especifico: true,
+        texto_indicio_fecha: true,
+        texto_indicio_hora: true,
+        ..Default::default()
+    };
+
+    // 1A) Nota con encabezado WhatsApp + fecha/hora y SIN radicado numérico:
+    // dígitos alucinados copiados de fecha/hora/WhatsApp NO deben pasar como verificado_100
+    let texto_sin_num_rad = "[10:05 PM, 11/30/2026] Remitente: Audiencia concentrada de PERSONA PRUEBA UNO el 15/10/2026 a las 09:00 en Juzgado 1 Penal Municipal, se realizó sin novedad.";
+    for rad_alucinado in [
+        "PERSONA PRUEBA UNO - 15102026",
+        "PERSONA PRUEBA UNO - 11302026",
+        "PERSONA PRUEBA UNO - 2026",
+        "PERSONA PRUEBA UNO - 0900",
+    ] {
+        let aud_aluc = audiencia_sintetica(
+            rad_alucinado,
+            "Audiencia concentrada",
+            "15/10/2026",
+            "09:00",
+            "Juzgado 1 Penal Municipal",
+            "SI",
+            "",
+            "",
+        );
+        let eval = evaluar_confianza_y_suficiencia_con_verif(
+            &base,
+            &mem_exp,
+            texto_sin_num_rad,
+            &aud_aluc,
+            Some(&pred_limpia),
+            &PreferenciasEstilo::default(),
+            Some(defensor),
+            Some(&verif_completa),
+        );
+        assert!(
+            !eval.verificado_100 && eval.confianza_global <= 0.84,
+            "radicado alucinado '{}' desde fecha/hora/WA no debe ser 100% (verif100={}, conf={:.3})",
+            rad_alucinado,
+            eval.verificado_100,
+            eval.confianza_global
+        );
+    }
+
+    // 1B) CUI válido + token numérico extra no soportado por el texto fuente -> NO verificado_100
+    let texto_con_cui = "Audiencia concentrada radicado 200016001075202600101 PERSONA PRUEBA UNO el 15/10/2026 a las 09:00 en Juzgado 1 Penal Municipal, se realizó sin novedad.";
+    let aud_cui_mas_extra = audiencia_sintetica(
+        "PERSONA PRUEBA UNO - 200016001075202600101 9999",
+        "Audiencia concentrada",
+        "15/10/2026",
+        "09:00",
+        "Juzgado 1 Penal Municipal",
+        "SI",
+        "",
+        "",
+    );
+    let eval_extra = evaluar_confianza_y_suficiencia_con_verif(
+        &base,
+        &mem_exp,
+        texto_con_cui,
+        &aud_cui_mas_extra,
+        Some(&pred_limpia),
+        &PreferenciasEstilo::default(),
+        Some(defensor),
+        Some(&verif_completa),
+    );
+    assert!(
+        !eval_extra.verificado_100 && eval_extra.confianza_global <= 0.84,
+        "CUI válido con token extra no verificado '9999' no debe ser 100% (verif100={}, conf={:.3})",
+        eval_extra.verificado_100,
+        eval_extra.confianza_global
+    );
+
+    // 2) realizada == "SI" con motivo no vacío es inconsistente y NO debe alcanzar verificado_100
+    let aud_si_con_motivo = audiencia_sintetica(
+        "PERSONA PRUEBA UNO - 200016001075202600101",
+        "Audiencia concentrada",
+        "15/10/2026",
+        "09:00",
+        "Juzgado 1 Penal Municipal",
+        "SI",
+        "Juez",
+        "",
+    );
+    let eval_motivo_si = evaluar_confianza_y_suficiencia_con_verif(
+        &base,
+        &mem_exp,
+        texto_con_cui,
+        &aud_si_con_motivo,
+        Some(&pred_limpia),
+        &PreferenciasEstilo::default(),
+        Some(defensor),
+        Some(&verif_completa),
+    );
+    assert!(
+        !eval_motivo_si.verificado_100 && eval_motivo_si.confianza_global <= 0.89,
+        "realizada='SI' con motivo no vacío no debe alcanzar 100% (verif100={}, conf={:.3})",
+        eval_motivo_si.verificado_100,
+        eval_motivo_si.confianza_global
+    );
+
+    // 3A) No fusionar números sueltos de 5 dígitos en un CUI fantasma de 20 dígitos
+    let nums_no_cui =
+        extraer_numeros_radicado("Audiencia de PERSONA PRUEBA UNO 30012 34567 31098 76543 realizada");
+    assert!(
+        !nums_no_cui.iter().any(|n| n.len() >= 18),
+        "números sueltos separados por espacios no deben fusionarse en CUI fantasma: {:?}",
+        nums_no_cui
+    );
+
+    // 3B) Soportar CUI mixto espacios+guiones y prefijo de 7 dígitos separado por espacios
+    let nums_mixto = extraer_numeros_radicado("Radicado 20001 60 01075-2020-50871-00 proceso");
+    assert!(
+        nums_mixto.contains(&"20001600107520205087100".to_string()),
+        "debe reconstruir CUI con espacios y guiones mezclados: {:?}",
+        nums_mixto
+    );
+    assert!(son_radicados_equivalentes(
+        "20001 60 01075-2020-50871-00",
+        "200016001075202050871"
+    ));
+
+    let nums_pref7 = extraer_numeros_radicado("Radicado 2000160 01075 2020 50871 00 proceso");
+    assert!(
+        nums_pref7.contains(&"20001600107520205087100".to_string()),
+        "debe reconstruir CUI con prefijo de 7 dígitos separado por espacios: {:?}",
+        nums_pref7
+    );
+    assert!(son_radicados_equivalentes(
+        "2000160 01075 2020 50871 00",
+        "200016001075202050871"
+    ));
+
+    // 4) Encabezado WhatsApp en mitad de línea / concatenado no debe disparar omisión de fecha/hora
+    let texto_wa_mid = "Caso: [10:05 PM, 11/30/2026] Remitente: Audiencia del procesado PERSONA PRUEBA UNO CUI 200016001075202600101 se realizó sin novedad.";
+    let aud_sin_opc = audiencia_sintetica(
+        "PERSONA PRUEBA UNO - 200016001075202600101",
+        "",
+        "",
+        "",
+        "",
+        "SI",
+        "",
+        "",
+    );
+    let eval_wa_mid = evaluar_confianza_y_suficiencia_con_verif(
+        &base,
+        &mem_exp,
+        texto_wa_mid,
+        &aud_sin_opc,
+        Some(&pred_limpia),
+        &PreferenciasEstilo::default(),
+        Some(defensor),
+        None,
+    );
+    assert!(
+        eval_wa_mid.verificado_100,
+        "encabezado WhatsApp concatenado no debe penalizar fecha/hora omitida: {:?}",
+        eval_wa_mid.razones_incertidumbre
     );
 }

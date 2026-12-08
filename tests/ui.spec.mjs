@@ -1165,7 +1165,9 @@ function mockTauriInit(opts = {}) {
             fuente_nombre: args.archivoNombre || "Texto pegado",
             incluirDupBadge: String(args.textoDirecto || "").includes("DUPLICADO_CON_BADGE"),
             incluirFaltaConRadicado: String(args.textoDirecto || "").includes("FALTA_HORA_CON_RAD"),
-            total_casos: 3,
+            modoCincoBandas: String(args.textoDirecto || "").includes("CINCO_BANDAS"),
+            modoSolo95Sin100: String(args.textoDirecto || "").includes("SOLO_95_SIN_100"),
+            total_casos: String(args.textoDirecto || "").includes("CINCO_BANDAS") ? 7 : 3,
             procesados: 0,
             ediciones_desde_ultima_reevaluacion: 0,
             casos: [],
@@ -1176,93 +1178,369 @@ function mockTauriInit(opts = {}) {
           const destino = loteMasivoMock?.archivo_destino || archivos[0];
           const conDupBadge = Boolean(loteMasivoMock?.incluirDupBadge);
           const conFaltaRad = Boolean(loteMasivoMock?.incluirFaltaConRadicado);
+          const modoCincoBandas = Boolean(loteMasivoMock?.modoCincoBandas);
+          const modoSolo95Sin100 = Boolean(loteMasivoMock?.modoSolo95Sin100);
+          const casosGenerados = modoCincoBandas
+            ? [
+                {
+                  id: "c-100",
+                  indice: 0,
+                  texto_original: "Caso 100%: CUI 200016001075202600101 PERSONA PRUEBA UNO 19/01/2026 09:00 Juzgado 1 Penal Municipal realizada SI.",
+                  estado: "por_revisar",
+                  confianza_porcentaje: 100,
+                  verificado_100: true,
+                  banda_confianza: "verificado_100",
+                  razones_incertidumbre: [],
+                  campos_dudosos: [],
+                  posible_falta_info: false,
+                  pregunta_falta_info: "",
+                  archivo_destino: destino,
+                  prediccion: {
+                    radicado: "200016001075202600101 PERSONA PRUEBA UNO",
+                    tipo: "Audiencia de juicio oral",
+                    fecha: "19/01/2026",
+                    hora: "09:00",
+                    juzgado: "Juzgado 1 Penal Municipal de Valledupar",
+                    realizada: "SI",
+                    motivo: "",
+                    observaciones: "Sin novedad.",
+                  },
+                },
+                {
+                  id: "c-96",
+                  indice: 1,
+                  texto_original: "Caso 96%: CUI 200016001075202600102 PERSONA PRUEBA DOS 19/01/2026 10:00 Juzgado 1 Penal Municipal realizada SI.",
+                  estado: "por_revisar",
+                  confianza_porcentaje: 96,
+                  verificado_100: false,
+                  banda_confianza: "seguro_95",
+                  razones_incertidumbre: ["Requirió autoverificación por duda."],
+                  campos_dudosos: [],
+                  posible_falta_info: false,
+                  pregunta_falta_info: "",
+                  archivo_destino: destino,
+                  prediccion: {
+                    radicado: "200016001075202600102 PERSONA PRUEBA DOS",
+                    tipo: "Audiencia preparatoria",
+                    fecha: "19/01/2026",
+                    hora: "10:00",
+                    juzgado: "Juzgado 1 Penal Municipal de Valledupar",
+                    realizada: "SI",
+                    motivo: "",
+                    observaciones: "",
+                  },
+                },
+                {
+                  id: "c-dup-94",
+                  indice: 2,
+                  texto_original: "Caso duplicado 94%: CUI 200016001075202600103 PERSONA PRUEBA TRES 19/01/2026.",
+                  estado: "por_revisar",
+                  confianza_porcentaje: 94,
+                  verificado_100: false,
+                  banda_confianza: "revisar_90",
+                  razones_incertidumbre: ["Posible duplicado detectado en la planilla o en el lote."],
+                  campos_dudosos: [],
+                  posible_falta_info: false,
+                  pregunta_falta_info: "",
+                  posible_duplicado: {
+                    numero: 12,
+                    fila_excel: 22,
+                    radicado: "200016001075202600103 PERSONA PRUEBA TRES",
+                    fecha: "19/01/2026",
+                    hora: "11:00",
+                    tipo: "Audiencia concentrada",
+                    juzgado: "Juzgado 1 Penal Municipal de Valledupar",
+                  },
+                  archivo_destino: destino,
+                  prediccion: {
+                    radicado: "200016001075202600103 PERSONA PRUEBA TRES",
+                    tipo: "Audiencia concentrada",
+                    fecha: "19/01/2026",
+                    hora: "11:00",
+                    juzgado: "Juzgado 1 Penal Municipal de Valledupar",
+                    realizada: "SI",
+                    motivo: "",
+                    observaciones: "",
+                  },
+                },
+                {
+                  id: "c-92",
+                  indice: 3,
+                  texto_original: "Caso 92%: CUI 200016001075202600104 PERSONA PRUEBA CUATRO 19/01/2026 a las 14:00.",
+                  estado: "por_revisar",
+                  confianza_porcentaje: 92,
+                  verificado_100: false,
+                  banda_confianza: "revisar_90",
+                  razones_incertidumbre: ["El texto indica hora pero quedó vacía."],
+                  campos_dudosos: [],
+                  posible_falta_info: false,
+                  pregunta_falta_info: "",
+                  archivo_destino: destino,
+                  prediccion: {
+                    radicado: "200016001075202600104 PERSONA PRUEBA CUATRO",
+                    tipo: "Audiencia de acusación",
+                    fecha: "19/01/2026",
+                    hora: "",
+                    juzgado: "Juzgado 2 Penal del Circuito de Valledupar",
+                    realizada: "SI",
+                    motivo: "",
+                    observaciones: "",
+                  },
+                },
+                {
+                  id: "c-84",
+                  indice: 4,
+                  texto_original: "Caso 84%: PERSONA PRUEBA CINCO 19/01/2026.",
+                  estado: "por_revisar",
+                  confianza_porcentaje: 84,
+                  verificado_100: false,
+                  banda_confianza: "poco_seguro_80",
+                  razones_incertidumbre: ["Radicado con dígitos no verificados en el texto."],
+                  campos_dudosos: ["radicado"],
+                  posible_falta_info: false,
+                  pregunta_falta_info: "",
+                  archivo_destino: destino,
+                  prediccion: {
+                    radicado: "200016001075202600105 PERSONA PRUEBA CINCO",
+                    tipo: "Audiencia preparatoria",
+                    fecha: "19/01/2026",
+                    hora: "15:00",
+                    juzgado: "Juzgado 2 Penal del Circuito de Valledupar",
+                    realizada: "NO",
+                    motivo: "Fiscalía",
+                    observaciones: "",
+                  },
+                },
+                {
+                  id: "c-71",
+                  indice: 5,
+                  texto_original: "Caso 71%: borrador por confirmar PERSONA PRUEBA SEIS.",
+                  estado: "por_revisar",
+                  confianza_porcentaje: 71,
+                  verificado_100: false,
+                  banda_confianza: "baja_seguridad",
+                  razones_incertidumbre: ["Texto contiene marcadores de borrador."],
+                  campos_dudosos: ["juzgado"],
+                  posible_falta_info: false,
+                  pregunta_falta_info: "",
+                  archivo_destino: destino,
+                  prediccion: {
+                    radicado: "PERSONA PRUEBA SEIS",
+                    tipo: "Otra",
+                    fecha: "19/01/2026",
+                    hora: "16:00",
+                    juzgado: "",
+                    realizada: "SI",
+                    motivo: "",
+                    observaciones: "",
+                  },
+                },
+                {
+                  id: "c-falta-100",
+                  indice: 6,
+                  texto_original: "Caso falta info 100%: CUI 200016001075202600107 PERSONA PRUEBA SIETE sin juzgado.",
+                  estado: "falta_info",
+                  confianza_porcentaje: 100,
+                  verificado_100: true,
+                  banda_confianza: "verificado_100",
+                  razones_incertidumbre: [],
+                  campos_dudosos: [],
+                  posible_falta_info: true,
+                  pregunta_falta_info: "Falta juzgado según perfil del defensor.",
+                  archivo_destino: destino,
+                  prediccion: {
+                    radicado: "200016001075202600107 PERSONA PRUEBA SIETE",
+                    tipo: "Audiencia de imputación",
+                    fecha: "19/01/2026",
+                    hora: "",
+                    juzgado: "",
+                    realizada: "SI",
+                    motivo: "",
+                    observaciones: "",
+                  },
+                },
+              ]
+            : modoSolo95Sin100
+              ? [
+                  {
+                    id: "c-97",
+                    indice: 0,
+                    texto_original: "Caso 97%: CUI 200016001075202600201 PERSONA PRUEBA OCHO.",
+                    estado: "por_revisar",
+                    confianza_porcentaje: 97,
+                    verificado_100: false,
+                    banda_confianza: "seguro_95",
+                    razones_incertidumbre: ["Tipo de audiencia fuera de catálogo."],
+                    campos_dudosos: [],
+                    posible_falta_info: false,
+                    pregunta_falta_info: "",
+                    archivo_destino: destino,
+                    prediccion: {
+                      radicado: "200016001075202600201 PERSONA PRUEBA OCHO",
+                      tipo: "Audiencia especial",
+                      fecha: "20/01/2026",
+                      hora: "09:30",
+                      juzgado: "Juzgado 1 Penal Municipal de Valledupar",
+                      realizada: "SI",
+                      motivo: "",
+                      observaciones: "",
+                    },
+                  },
+                  {
+                    id: "c-95",
+                    indice: 1,
+                    texto_original: "Caso 95%: CUI 200016001075202600202 PERSONA PRUEBA NUEVE.",
+                    estado: "por_revisar",
+                    confianza_porcentaje: 95,
+                    verificado_100: false,
+                    banda_confianza: "seguro_95",
+                    razones_incertidumbre: ["Juzgado fuera de catálogo o alias."],
+                    campos_dudosos: [],
+                    posible_falta_info: false,
+                    pregunta_falta_info: "",
+                    archivo_destino: destino,
+                    prediccion: {
+                      radicado: "200016001075202600202 PERSONA PRUEBA NUEVE",
+                      tipo: "Audiencia de juicio oral",
+                      fecha: "20/01/2026",
+                      hora: "10:30",
+                      juzgado: "Juzgado Promiscuo Prueba",
+                      realizada: "SI",
+                      motivo: "",
+                      observaciones: "",
+                    },
+                  },
+                  {
+                    id: "c-dup-excluido",
+                    indice: 2,
+                    texto_original: "Caso duplicado 96%: CUI 200016001075202600203 PERSONA PRUEBA DIEZ.",
+                    estado: "por_revisar",
+                    confianza_porcentaje: 96,
+                    verificado_100: false,
+                    banda_confianza: "seguro_95",
+                    razones_incertidumbre: ["Posible duplicado detectado en la planilla o en el lote."],
+                    campos_dudosos: [],
+                    posible_falta_info: false,
+                    pregunta_falta_info: "",
+                    posible_duplicado: {
+                      numero: 3,
+                      fila_excel: 13,
+                      radicado: "200016001075202600203 PERSONA PRUEBA DIEZ",
+                      fecha: "20/01/2026",
+                      hora: "11:30",
+                      tipo: "Audiencia preparatoria",
+                      juzgado: "Juzgado 1 Penal Municipal de Valledupar",
+                    },
+                    archivo_destino: destino,
+                    prediccion: {
+                      radicado: "200016001075202600203 PERSONA PRUEBA DIEZ",
+                      tipo: "Audiencia preparatoria",
+                      fecha: "20/01/2026",
+                      hora: "11:30",
+                      juzgado: "Juzgado 1 Penal Municipal de Valledupar",
+                      realizada: "SI",
+                      motivo: "",
+                      observaciones: "",
+                    },
+                  },
+                ]
+              : [
+                  {
+                    id: "c-alta",
+                    indice: 0,
+                    texto_original: "Caso 1 completo: Juicio oral radicado 200016001075202600111 CARLOS RUIZ en Juzgado 1 Penal del Circuito, realizada SI.",
+                    estado: "por_revisar",
+                    confianza_porcentaje: 94,
+                    verificado_100: false,
+                    banda_confianza: "revisar_90",
+                    razones_incertidumbre: ["El texto indica hora pero quedó vacía."],
+                    campos_dudosos: [],
+                    posible_falta_info: false,
+                    pregunta_falta_info: "",
+                    archivo_destino: destino,
+                    prediccion: {
+                      radicado: "200016001075202600111 CARLOS RUIZ",
+                      tipo: "Audiencia de juicio oral",
+                      fecha: "19/01/2026",
+                      hora: "09:00",
+                      juzgado: "Juzgado 1 Penal del Circuito de Valledupar",
+                      realizada: "SI",
+                      motivo: "",
+                      observaciones: "Práctica testimonial.",
+                    },
+                  },
+                  {
+                    id: "c-media",
+                    indice: 1,
+                    texto_original: "Caso 2 dudoso: Preparatoria radicado 200016001075202600222 MARIA PAZ sin juez.",
+                    estado: "por_revisar",
+                    confianza_porcentaje: 71,
+                    verificado_100: false,
+                    banda_confianza: "baja_seguridad",
+                    razones_incertidumbre: ["Juzgado fuera de catálogo o alias."],
+                    campos_dudosos: ["juzgado"],
+                    posible_falta_info: false,
+                    pregunta_falta_info: "",
+                    posible_duplicado: conDupBadge
+                      ? {
+                          numero: 18,
+                          fila_excel: 24,
+                          radicado: "200016001075202600222 MARIA PAZ",
+                          fecha: "19/01/2026",
+                          hora: "14:00",
+                          tipo: "Audiencia preparatoria",
+                          juzgado: "Juzgado 2 Penal del Circuito de Valledupar",
+                        }
+                      : null,
+                    archivo_destino: destino,
+                    prediccion: {
+                      radicado: "200016001075202600222 MARIA PAZ",
+                      tipo: "Audiencia preparatoria",
+                      fecha: "19/01/2026",
+                      hora: "14:00",
+                      juzgado: "Juzgado 2 Penal del Circuito de Valledupar",
+                      realizada: "NO",
+                      motivo: "Juez",
+                      observaciones: "Sin disponibilidad.",
+                    },
+                  },
+                  {
+                    id: "c-falta",
+                    indice: 2,
+                    texto_original: "Caso 3 incompleto: Nota breve de seguimiento.",
+                    estado: "falta_info",
+                    confianza_porcentaje: 32,
+                    verificado_100: false,
+                    banda_confianza: "baja_seguridad",
+                    razones_incertidumbre: ["Falta radicado."],
+                    campos_dudosos: conFaltaRad ? ["hora"] : ["radicado", "juzgado"],
+                    posible_falta_info: true,
+                    pregunta_falta_info: conFaltaRad
+                      ? "Falta hora en la nota."
+                      : "Falta radicado y despacho para poder subir este caso.",
+                    archivo_destino: destino,
+                    prediccion: {
+                      radicado: conFaltaRad ? "200016001075202600333 PEDRO DIAZ" : "",
+                      tipo: "Otra",
+                      fecha: "19/01/2026",
+                      hora: "",
+                      juzgado: conFaltaRad ? "Juzgado 1 Penal" : "",
+                      realizada: "SI",
+                      motivo: "",
+                      observaciones: "",
+                    },
+                  },
+                ];
           loteMasivoMock = {
             id: "lote-test-1",
             creado: "2026-12-01T08:00:00-05:00",
             archivo_destino: destino,
             defensor: defensoresPorArchivo[destino] || "Dra. Laura Gómez",
             fuente_nombre: loteMasivoMock?.fuente_nombre || "Texto pegado",
-            total_casos: 3,
-            procesados: 3,
+            total_casos: casosGenerados.length,
+            procesados: casosGenerados.length,
             ediciones_desde_ultima_reevaluacion: 0,
-            casos: [
-              {
-                id: "c-alta",
-                indice: 0,
-                texto_original: "Caso 1 completo: Juicio oral radicado 200016001075202600111 CARLOS RUIZ en Juzgado 1 Penal del Circuito, realizada SI.",
-                estado: "por_revisar",
-                confianza_porcentaje: 94,
-                campos_dudosos: [],
-                posible_falta_info: false,
-                pregunta_falta_info: "",
-                archivo_destino: destino,
-                prediccion: {
-                  radicado: "200016001075202600111 CARLOS RUIZ",
-                  tipo: "Audiencia de juicio oral",
-                  fecha: "19/01/2026",
-                  hora: "09:00",
-                  juzgado: "Juzgado 1 Penal del Circuito de Valledupar",
-                  realizada: "SI",
-                  motivo: "",
-                  observaciones: "Práctica testimonial.",
-                },
-              },
-              {
-                id: "c-media",
-                indice: 1,
-                texto_original: "Caso 2 dudoso: Preparatoria radicado 200016001075202600222 MARIA PAZ sin juez.",
-                estado: "por_revisar",
-                confianza_porcentaje: 71,
-                campos_dudosos: ["juzgado"],
-                posible_falta_info: false,
-                pregunta_falta_info: "",
-                posible_duplicado: conDupBadge
-                  ? {
-                      numero: 18,
-                      fila_excel: 24,
-                      radicado: "200016001075202600222 MARIA PAZ",
-                      fecha: "19/01/2026",
-                      hora: "14:00",
-                      tipo: "Audiencia preparatoria",
-                      juzgado: "Juzgado 2 Penal del Circuito de Valledupar",
-                    }
-                  : null,
-                archivo_destino: destino,
-                prediccion: {
-                  radicado: "200016001075202600222 MARIA PAZ",
-                  tipo: "Audiencia preparatoria",
-                  fecha: "19/01/2026",
-                  hora: "14:00",
-                  juzgado: "Juzgado 2 Penal del Circuito de Valledupar",
-                  realizada: "NO",
-                  motivo: "Juez",
-                  observaciones: "Sin disponibilidad.",
-                },
-              },
-              {
-                id: "c-falta",
-                indice: 2,
-                texto_original: "Caso 3 incompleto: Nota breve de seguimiento.",
-                estado: "falta_info",
-                confianza_porcentaje: 32,
-                campos_dudosos: conFaltaRad ? ["hora"] : ["radicado", "juzgado"],
-                posible_falta_info: true,
-                pregunta_falta_info: conFaltaRad
-                  ? "Falta hora en la nota."
-                  : "Falta radicado y despacho para poder subir este caso.",
-                archivo_destino: destino,
-                prediccion: {
-                  radicado: conFaltaRad ? "200016001075202600333 PEDRO DIAZ" : "",
-                  tipo: "Otra",
-                  fecha: "19/01/2026",
-                  hora: "",
-                  juzgado: conFaltaRad ? "Juzgado 1 Penal" : "",
-                  realizada: "SI",
-                  motivo: "",
-                  observaciones: "",
-                },
-              },
-            ],
+            casos: casosGenerados,
           };
           return loteMasivoMock;
         }
@@ -3013,8 +3291,8 @@ test.describe("Lokus UI smoke checks", () => {
 
     const tarjetasRevisar = page.locator(".masivo-case-card");
     await expect(tarjetasRevisar).toHaveCount(2);
-    await expect(tarjetasRevisar.nth(0)).toContainText("94% seguridad");
-    await expect(tarjetasRevisar.nth(1)).toContainText("71% seguridad");
+    await expect(tarjetasRevisar.nth(0)).toContainText("94% · Seguro (revisar)");
+    await expect(tarjetasRevisar.nth(1)).toContainText("71% · Baja seguridad");
 
     // Comentar opcional y enviar el caso #1 individualmente (pasa a Recién enviados)
     await tarjetasRevisar.nth(0).getByRole("button", { name: "Comentar" }).click();
@@ -3646,6 +3924,169 @@ test.describe("Lokus UI smoke checks", () => {
     });
     expect(insetClosed.inset).toBe("0px");
     expect(insetClosed.overflow).toBe(false);
+
+    expect(errors).toEqual([]);
+  });
+
+  test("Procesos Masivos renderiza los 5 niveles de confianza, notas de incertidumbre y menú Enviar (Solo 100% vs 100% y ≥ 95%)", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(msg.text());
+    });
+
+    await page.addInitScript(mockTauriInit, { configured: true });
+    await page.goto("/");
+
+    await page.getByRole("tab", { name: /Procesos Masivos/i }).click();
+    await page.getByLabel("Texto con múltiples audiencias").fill("CINCO_BANDAS");
+    await page.getByRole("button", { name: "Analizar lote" }).click();
+
+    // En Por revisar hay 6 tarjetas (excluye el de falta_info aunque tenga 100%)
+    const tarjetas = page.locator(".masivo-case-card");
+    await expect(tarjetas).toHaveCount(6);
+
+    // 1. Validar etiquetas exactas de los 5 niveles y .masivo-uncertainty-note solo cuando < 100%
+    const card100 = page.locator('[data-caso-id="c-100"]');
+    const card96 = page.locator('[data-caso-id="c-96"]');
+    const cardDup94 = page.locator('[data-caso-id="c-dup-94"]');
+    const card92 = page.locator('[data-caso-id="c-92"]');
+    const card84 = page.locator('[data-caso-id="c-84"]');
+    const card71 = page.locator('[data-caso-id="c-71"]');
+
+    await expect(card100.locator(".masivo-conf-pill")).toHaveText("100% · Todo verificado");
+    await expect(card100.locator(".masivo-uncertainty-note")).toHaveCount(0);
+
+    await expect(card96.locator(".masivo-conf-pill")).toHaveText("96% · Seguro (riesgo mínimo)");
+    await expect(card96.locator(".masivo-uncertainty-note")).toContainText("Requirió autoverificación por duda.");
+
+    await expect(cardDup94.locator(".masivo-conf-pill")).toHaveText("94% · Seguro (revisar)");
+    await expect(cardDup94.locator(".masivo-uncertainty-note")).toContainText("Posible duplicado");
+
+    await expect(card92.locator(".masivo-conf-pill")).toHaveText("92% · Seguro (revisar)");
+    await expect(card92.locator(".masivo-uncertainty-note")).toContainText("El texto indica hora pero quedó vacía.");
+
+    await expect(card84.locator(".masivo-conf-pill")).toHaveText("84% · Poco seguro (revisar)");
+    await expect(card84.locator(".masivo-uncertainty-note")).toContainText("Radicado con dígitos no verificados");
+
+    await expect(card71.locator(".masivo-conf-pill")).toHaveText("71% · Baja seguridad");
+    await expect(card71.locator(".masivo-uncertainty-note")).toContainText("marcadores de borrador");
+
+    // 2. El disparador muestra solo los elegibles >= 95% en por_revisar (c-100 + c-96 = 2)
+    const trigger = page.locator(".masivo-batch-send-trigger");
+    await expect(trigger).toBeVisible();
+    await expect(trigger.locator(".masivo-batch-count")).toHaveText("2");
+    await expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+    // Abrir menú y verificar conteos de ambas opciones
+    await trigger.click();
+    await expect(trigger).toHaveAttribute("aria-expanded", "true");
+    const menu = page.locator(".masivo-batch-send-menu");
+    await expect(menu).toBeVisible();
+
+    const item100 = menu.getByRole("menuitem", { name: /Solo 100% seguros/i });
+    const item95 = menu.getByRole("menuitem", { name: /100% y ≥ 95% seguros/i });
+    await expect(item100).toBeEnabled();
+    await expect(item100).toContainText("(1)");
+    await expect(item95).toBeEnabled();
+    await expect(item95).toContainText("(2)");
+
+    // Cerrar con Escape
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+    await expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+    // Reabrir y cerrar haciendo clic fuera
+    await trigger.click();
+    await expect(menu).toBeVisible();
+    await page.locator(".masivo-title").click();
+    await expect(menu).toBeHidden();
+
+    // 3. Ejecutar "Solo 100% seguros": envía únicamente c-100 y deja c-96 en Por revisar
+    await trigger.click();
+    await item100.click();
+    await expect(menu).toBeHidden();
+    await expect(card100).toHaveCount(0);
+    await expect(card96).toBeVisible();
+    await expect(trigger.locator(".masivo-batch-count")).toHaveText("1");
+    await expect(page.locator(".masivo-cap-pill")).toContainText("2/100");
+
+    // 4. Al quedar solo c-96 (sin casos 100%), "Solo 100% seguros (0)" queda deshabilitada
+    await trigger.click();
+    await expect(item100).toBeDisabled();
+    await expect(item100).toContainText("(0)");
+    await expect(item95).toBeEnabled();
+    await expect(item95).toContainText("(1)");
+
+    // Ejecutar "100% y ≥ 95% seguros": envía c-96 y oculta el disparador batch
+    await item95.click();
+    await expect(card96).toHaveCount(0);
+    await expect(trigger).toHaveCount(0);
+    await expect(page.locator(".masivo-cap-pill")).toContainText("3/100");
+
+    const calls = await page.evaluate(() => window.__LOKUS_TEST_CALLS__);
+    expect(calls.masivoEnviar.map((c) => c.casoId)).toEqual(["c-100", "c-96"]);
+
+    expect(errors).toEqual([]);
+  });
+
+  test("Procesos Masivos en móvil 360x780: menú Enviar sin desbordamiento, excluye duplicados y deshabilita Solo 100% cuando no hay casos 100%", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(msg.text());
+    });
+
+    await page.setViewportSize({ width: 360, height: 780 });
+    await page.addInitScript(mockTauriInit, { configured: true });
+    await page.goto("/");
+
+    await page.getByRole("tab", { name: /Procesos Masivos/i }).click();
+    await page.getByLabel("Texto con múltiples audiencias").fill("SOLO_95_SIN_100");
+    await page.getByRole("button", { name: "Analizar lote" }).click();
+
+    // Aunque c-dup-excluido tenga 96%, está marcado con posible_duplicado y debe excluirse del lote (97% + 95% = 2)
+    const trigger = page.locator(".masivo-batch-send-trigger");
+    await expect(trigger).toBeVisible();
+    await expect(trigger.locator(".masivo-batch-count")).toHaveText("2");
+
+    await trigger.click();
+    const menu = page.locator(".masivo-batch-send-menu");
+    await expect(menu).toBeVisible();
+
+    const item100 = menu.getByRole("menuitem", { name: /Solo 100% seguros/i });
+    const item95 = menu.getByRole("menuitem", { name: /100% y ≥ 95% seguros/i });
+    await expect(item100).toBeDisabled();
+    await expect(item100).toContainText("(0)");
+    await expect(item95).toBeEnabled();
+    await expect(item95).toContainText("(2)");
+
+    // Verificar cero desbordamiento horizontal en 360x780 con el menú desplegado
+    const layoutMetrics = await page.evaluate(() => {
+      const menuRect = document.querySelector(".masivo-batch-send-menu")?.getBoundingClientRect();
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        menuRight: menuRect?.right ?? 0,
+        menuLeft: menuRect?.left ?? -1,
+      };
+    });
+    expect(layoutMetrics.scrollWidth).toBeLessThanOrEqual(layoutMetrics.innerWidth);
+    expect(layoutMetrics.menuLeft).toBeGreaterThanOrEqual(0);
+    expect(layoutMetrics.menuRight).toBeLessThanOrEqual(360);
+
+    // Enviar 100% y >= 95%: envía c-97 y c-95 pero conserva c-dup-excluido en Por revisar
+    await item95.click();
+    await expect(page.locator('[data-caso-id="c-dup-excluido"]')).toBeVisible();
+    await expect(trigger).toHaveCount(0);
+    await expect(page.locator(".masivo-cap-pill")).toContainText("3/100");
+
+    const calls = await page.evaluate(() => window.__LOKUS_TEST_CALLS__);
+    expect(calls.masivoEnviar.map((c) => c.casoId)).toEqual(["c-97", "c-95"]);
 
     expect(errors).toEqual([]);
   });

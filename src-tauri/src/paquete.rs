@@ -26,9 +26,9 @@ use crate::excel::{
     asegurar_id_ruta, cargar_registro_estadisticas_en, carpeta_descargas,
     construir_resumen_desde_lectura, crear_respaldo_en, explorar_carpeta_en,
     generar_id_planilla, guardar_registro_estadisticas_en, invalidar_cache, leer_archivo_en,
-    obtener_carpeta_archivos, sanitizar_nombre_archivo, sanitizar_ruta_carpeta,
-    segmentos_ruta_relativa, upsert_resumen_archivado, validar_color_carpeta,
-    RegistroEstadisticasLocal,
+    limpiar_tombstones_carpetas_ancestros, obtener_carpeta_archivos, sanitizar_nombre_archivo,
+    sanitizar_ruta_carpeta, segmentos_ruta_relativa, upsert_resumen_archivado,
+    validar_color_carpeta, RegistroEstadisticasLocal,
 };
 use crate::models::{ResumenPlanillaArchivada, TIPOS_AUDIENCIA};
 use crate::uso_catalogos::{
@@ -736,6 +736,7 @@ pub fn importar_paquete_completo_en(
                     .map_err(|e| format!("No se pudo crear carpeta '{}': {}", limpia, e))?;
                 res.carpetas_creadas += 1;
             }
+            limpiar_tombstones_carpetas_ancestros(&mut reg, &limpia);
         }
     }
 
@@ -764,6 +765,10 @@ pub fn importar_paquete_completo_en(
                     } else {
                         p.id.clone()
                     };
+                    reg.planillas_eliminadas.remove(&final_id);
+                    if let Some((dir_rel, _)) = destino_rel.rsplit_once('/') {
+                        limpiar_tombstones_carpetas_ancestros(&mut reg, dir_rel);
+                    }
                     reg.ids_por_ruta.insert(destino_rel.clone(), final_id.clone());
                     reg.archivadas.retain(|a| a.id != final_id);
                     ruta_por_id.insert(final_id, destino_rel.clone());
@@ -775,6 +780,9 @@ pub fn importar_paquete_completo_en(
                     let nuevo_id = generar_id_planilla();
                     let destino_abs = carpeta_archivos.join(&nueva_rel);
                     escribir_excel_importado(&destino_abs, &bytes, false)?;
+                    if let Some((dir_rel, _)) = nueva_rel.rsplit_once('/') {
+                        limpiar_tombstones_carpetas_ancestros(&mut reg, dir_rel);
+                    }
                     reg.ids_por_ruta.insert(nueva_rel.clone(), nuevo_id.clone());
                     ruta_por_id.insert(nuevo_id, nueva_rel.clone());
                     rutas_activas.insert(nueva_rel.clone());
@@ -791,6 +799,10 @@ pub fn importar_paquete_completo_en(
             } else {
                 p.id.clone()
             };
+            reg.planillas_eliminadas.remove(&final_id);
+            if let Some((dir_rel, _)) = ruta_limpia.rsplit_once('/') {
+                limpiar_tombstones_carpetas_ancestros(&mut reg, dir_rel);
+            }
             reg.ids_por_ruta.insert(ruta_limpia.clone(), final_id.clone());
             // Si antes estaba archivada con el mismo ID, el Excel vivo reemplaza al resumen
             reg.archivadas.retain(|a| a.id != final_id);

@@ -1,6 +1,6 @@
 # Arquitectura de Interfaz de Usuario y Android (`docs/memory/ui/`, `v5.5.0`)
 
-> **Estado:** **Activo** (actualizado `2026-12-06` para `v5.5.0`).
+> **Estado:** **Activo** (actualizado `2026-12-08` para `v6.0.0`).
 > Referencia operativa complementaria a [`DESIGN.md`](../../../DESIGN.md) (tokens, tipografía, radios y excepciones de auditoría).
 
 ---
@@ -20,11 +20,11 @@
 | Archivo | Rol principal | Detalles clave (`v5.5.0`) |
 | :--- | :--- | :--- |
 | `index.html` + `public/theme-init.js` | Arranque HTML y tema sin *flash* | `viewport-fit=cover`, carga síncrona de `data-theme` bajo `script-src 'self'` |
-| `src/App.svelte` | Orquestador global, IPC, atajos y ciclo de vida | `Ctrl+K` (salta a `listado` + `await tick()` + enfoca `#registros-busqueda-input`), listener `visualViewport` (`--ime-inset`) + `focusin` (`scrollIntoView` a `140ms`), confirmación de cambios sin guardar en `modoEdicion` (`edicionOriginalPayload` en `cancelarEdicion` / `seleccionarArchivo`), props `sinPlanillas` / `onCrearArchivo` / `onAbrirImportar` hacia `AudienciaForm` |
-| `src/app.css` | Sistema de diseño y layout responsivo | `overscroll-behavior-y: none` en `html, body` y `.desktop-frame`; `--ime-inset: 0px` integrado con `max(env(safe-area-inset-bottom, 0px), var(--ime-inset, 0px))` en `.workspace-scroll`, `.dossier-actions`, `.modal-body` y `.toast` |
+| `src/App.svelte` | Orquestador global, IPC, atajos y ciclo de vida | `Ctrl+K` (salta a `listado` + `await tick()` + enfoca `#registros-busqueda-input`), listener `visualViewport` (`--ime-inset`) + `focusin` (`scrollIntoView` a `140ms`), confirmación de cambios sin guardar en `modoEdicion` (`edicionOriginalPayload` en `cancelarEdicion` / `seleccionarArchivo`), props `sinPlanillas` / `onCrearArchivo` / `onAbrirImportar` hacia `AudienciaForm`, envío masivo optimizado (`enviarCasoMasivo(..., { refrescar })` difiriendo recarga de planilla/aprendizaje/Drive a `finally` en `enviarSegurosMasivo` y guardando contra el tope de 100 filas) |
+| `src/app.css` | Sistema de diseño y layout responsivo | `overscroll-behavior-y: none` en `html, body` y `.desktop-frame`; `--ime-inset: 0px` integrado con `max(env(safe-area-inset-bottom, 0px), var(--ime-inset, 0px))` en `.workspace-scroll`, `.dossier-actions`, `.modal-body` y `.toast`; menú desplegable `.masivo-batch-send-menu` plano (`box-shadow: none`, `position: static` en `< 660px`) y 5 variantes `.masivo-conf-pill` (`is-perfect`, `is-high`, `is-review`, `is-mid`, `is-low`) |
 | `src/lib/components/AudienciaForm.svelte` | Formulario principal e IA | Tarjeta plana `.onboarding-banner` cuando `archivoActual === null && sinPlanillas && !modoEdicion` (botones **"Crear primera planilla"** e **"Importar respaldo (.lokus) / Drive"**), `<h1>` `.dossier-title`, cuadro `.ia-clarify-panel` |
 | `src/lib/components/RegistrosTable.svelte` | Tabla/tarjetas de audiencias | `<h1>` `.dossier-title`, buscador `#registros-busqueda-input` con `aria-label="Buscar registros"`, columnas numéricas `tabular-nums` |
-| `src/lib/components/ProcesosMasivosView.svelte` | Procesamiento masivo por lotes | Encabezado principal corregido a `<h1 class="masivo-title">` para coherencia `h1` en las 4 vistas |
+| `src/lib/components/ProcesosMasivosView.svelte` | Procesamiento masivo por lotes | `<h1 class="masivo-title">`, adjunto `.pdf`/`.docx`/`.txt`/`.md`/`.csv`, menú desplegable `.masivo-batch-send-wrap` (`Solo 100% seguros` vs `100% y ≥ 95% seguros`) con cierre automático y bloqueo durante envío, `infoConfianza(pct)` de 5 niveles y `.masivo-uncertainty-note` |
 | `src/lib/components/EstadisticasView.svelte` | Métricas y fila 111 | `<h1>` `.dossier-title`, tarjetas KPI y desglose de causales `I..P` |
 | `src/lib/components/ConfigIaModal.svelte` | Configuración IA y diagnóstico | Jerarquía secuencial `h2 -> h3 -> h4`, pestañas `Conexión y ajustes` / `Aprendizaje y memoria`, bloque `calibracion_telemetria` (Brier confianza/suficiencia, ECE, confianza media vs acierto observado y sobreconfianza neta) en `<details class="ia-tech-details">` |
 | `src/lib/components/Modals.svelte` | Diálogos `<dialog>` unificados | Captura `previousActiveElement` al abrir `modalActivo` y restaura el foco al desmontar/cerrar; modal `F1` documenta `Ctrl+K` |

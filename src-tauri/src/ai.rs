@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -11,17 +12,19 @@ use crate::aprendizaje::{
     cargar_memoria_local_snapshot, formatear_contexto_prompt_con_detalle_para_defensor,
     formatear_playbook_y_hechos_para_prompt, heuristica_activa_para_defensor,
     memoria_base_embebida, observacion_contiene_reprogramacion_futura,
-    preferencias_efectivas_con_base_para_defensor, quitar_tildes, registrar_telemetria_extraccion,
-    AnalisisCorreccionIa, CorreccionIa, LoteConsolidacion, MemoriaAprendizaje,
-    PrediccionLocalResumen, PreferenciasEstilo, ResultadoConsolidacionIa,
+    preferencias_efectivas_con_base_para_defensor, quitar_tildes,
+    registrar_telemetria_extraccion_en, AnalisisCorreccionIa, CorreccionIa, LoteConsolidacion,
+    MemoriaAprendizaje, PrediccionLocalResumen, PreferenciasEstilo, ResultadoConsolidacionIa,
 };
 use crate::config::{cargar_settings, guardar_settings, AppSettings};
 use crate::estadistica_ia::{
-    evaluar_confianza_y_suficiencia, juzgados_base,
+    evaluar_confianza_y_suficiencia_con_verif, juzgados_base,
     resolver_alias_exacto_validado_con_base_para_defensor,
     resolver_alias_validado_con_base_para_defensor, resolver_hora_con_prior,
-    seleccionar_candidatos_prompt_con_base_para_defensor, texto_contiene_indicio_juzgado,
-    texto_contiene_indicio_juzgado_especifico, CandidatosPrompt, MotorEstadisticoLocal,
+    seleccionar_candidatos_prompt_con_base_para_defensor, texto_contiene_indicio_fecha,
+    texto_contiene_indicio_hora, texto_contiene_indicio_juzgado,
+    texto_contiene_indicio_juzgado_especifico, texto_contiene_indicio_tipo_especifico_base,
+    CandidatosPrompt, MotorEstadisticoLocal, VerificacionExtraccion,
 };
 use crate::excel::cargar_priors_actuales;
 use crate::models::{
@@ -68,6 +71,12 @@ pub struct AiAudienciaOutput {
     pub banda_triaje: String,
     #[serde(default)]
     pub pregunta_falta_info: String,
+    #[serde(default)]
+    pub verificado_100: bool,
+    #[serde(default)]
+    pub banda_confianza: String,
+    #[serde(default)]
+    pub razones_incertidumbre: Vec<String>,
 }
 
 fn http_client() -> &'static reqwest::Client {
@@ -2284,6 +2293,7 @@ async fn llamar_gemini(
     max_tokens: Option<u32>,
     reasoning_level: Option<&str>,
     response_schema: Option<Value>,
+    persistir_modelo: bool,
 ) -> Result<(Value, String, UsoTokensProveedor), String> {
     let mut modelo_activo = model.trim().trim_start_matches("models/").to_string();
     let mut esfuerzo_activo = reasoning_level;
@@ -2316,7 +2326,8 @@ async fn llamar_gemini(
     }
 
     // Si Google retiró el modelo para cuentas nuevas (404), usar automáticamente el modelo sugerido
-    // por el propio mensaje de error de Google (o "gemini-flash-latest") y actualizar settings.json.
+    // por el propio mensaje de error de Google (o "gemini-flash-latest") y actualizar settings.json
+    // únicamente cuando `persistir_modelo == true` (flujo normal, nunca en pruebas aisladas).
     if status.as_u16() == 404 {
         let msg_404 = json_resp["error"]["message"].as_str().unwrap_or("");
         let reemplazo = extraer_modelo_sugerido_gemini(msg_404)
@@ -2340,7 +2351,7 @@ async fn llamar_gemini(
                     )
                 {
                     modelo_activo = reemplazo.clone();
-                    if st2.is_success() {
+                    if st2.is_success() && persistir_modelo {
                         let mut cfg = cargar_settings();
                         cfg.gemini_model = reemplazo;
                         let _ = guardar_settings(&cfg);
@@ -2365,7 +2376,10 @@ async fn llamar_gemini(
                 None,
             )
             .await?;
-            if status.is_success() && modelo_activo != model.trim().trim_start_matches("models/") {
+            if status.is_success()
+                && persistir_modelo
+                && modelo_activo != model.trim().trim_start_matches("models/")
+            {
                 let mut cfg = cargar_settings();
                 cfg.gemini_model = modelo_activo.clone();
                 let _ = guardar_settings(&cfg);
@@ -2390,7 +2404,8 @@ async fn llamar_gemini(
     Ok((val, modelo_activo, uso))
 }
 
-async fn consultar_json_proveedor_con_cache(
+#[allow(clippy::too_many_arguments)]
+async fn consultar_json_proveedor_con_cache_y_settings(
     prompt: &str,
     system_prompt: &str,
     max_tokens: Option<u32>,
@@ -2398,8 +2413,9 @@ async fn consultar_json_proveedor_con_cache(
     openai_schema: Option<Value>,
     gemini_schema: Option<Value>,
     prompt_cache_key: Option<&str>,
+    settings: &AppSettings,
+    persistir_modelo: bool,
 ) -> Result<(Value, String, UsoTokensProveedor), String> {
-    let settings = cargar_settings();
     if settings.provider == "gemini" {
         if settings.gemini_api_key.trim().is_empty() {
             return Err("No has configurado tu API Key de Google Gemini.".to_string());
@@ -2412,6 +2428,7 @@ async fn consultar_json_proveedor_con_cache(
             max_tokens,
             reasoning_level,
             gemini_schema,
+            persistir_modelo,
         )
         .await?;
         Ok((val, format!("gemini:{}", modelo_usado), uso))
@@ -2434,6 +2451,54 @@ async fn consultar_json_proveedor_con_cache(
     }
 }
 
+async fn consultar_json_proveedor_con_cache(
+    prompt: &str,
+    system_prompt: &str,
+    max_tokens: Option<u32>,
+    reasoning_level: Option<&str>,
+    openai_schema: Option<Value>,
+    gemini_schema: Option<Value>,
+    prompt_cache_key: Option<&str>,
+) -> Result<(Value, String, UsoTokensProveedor), String> {
+    let settings = cargar_settings();
+    consultar_json_proveedor_con_cache_y_settings(
+        prompt,
+        system_prompt,
+        max_tokens,
+        reasoning_level,
+        openai_schema,
+        gemini_schema,
+        prompt_cache_key,
+        &settings,
+        true,
+    )
+    .await
+}
+
+async fn consultar_json_proveedor_con_opciones_y_settings(
+    prompt: &str,
+    system_prompt: &str,
+    max_tokens: Option<u32>,
+    reasoning_level: Option<&str>,
+    openai_schema: Option<Value>,
+    gemini_schema: Option<Value>,
+    settings: &AppSettings,
+    persistir_modelo: bool,
+) -> Result<(Value, String, UsoTokensProveedor), String> {
+    consultar_json_proveedor_con_cache_y_settings(
+        prompt,
+        system_prompt,
+        max_tokens,
+        reasoning_level,
+        openai_schema,
+        gemini_schema,
+        None,
+        settings,
+        persistir_modelo,
+    )
+    .await
+}
+
 async fn consultar_json_proveedor_con_opciones(
     prompt: &str,
     system_prompt: &str,
@@ -2454,14 +2519,20 @@ async fn consultar_json_proveedor_con_opciones(
     .await
 }
 
-async fn consultar_json_proveedor(prompt: &str) -> Result<Value, String> {
-    let (val, _, _) = consultar_json_proveedor_con_opciones(
+async fn consultar_json_proveedor_con_settings(
+    prompt: &str,
+    settings: &AppSettings,
+    persistir_modelo: bool,
+) -> Result<Value, String> {
+    let (val, _, _) = consultar_json_proveedor_con_opciones_y_settings(
         prompt,
         SYSTEM_PROMPT_EXTRACCION,
         None,
         Some("medium"),
         Some(esquema_analisis_openai()),
         Some(esquema_analisis_gemini()),
+        settings,
+        persistir_modelo,
     )
     .await?;
     Ok(val)
@@ -2733,17 +2804,20 @@ INSTRUCCIONES:
     )
 }
 
-pub async fn consolidar_memoria_ia(
+pub async fn consolidar_memoria_ia_con_settings(
     lote: &LoteConsolidacion,
+    settings: &AppSettings,
 ) -> Result<(ResultadoConsolidacionIa, String), String> {
     let prompt = construir_prompt_consolidacion(lote);
-    let (raw, modelo, _) = consultar_json_proveedor_con_opciones(
+    let (raw, modelo, _) = consultar_json_proveedor_con_opciones_y_settings(
         &prompt,
         SYSTEM_PROMPT_CONSOLIDACION,
         Some(2000),
         Some("medium"),
         Some(esquema_consolidacion_openai()),
         Some(esquema_consolidacion_gemini()),
+        settings,
+        false,
     )
     .await?;
     let resultado: ResultadoConsolidacionIa = serde_json::from_value(raw)
@@ -2751,16 +2825,24 @@ pub async fn consolidar_memoria_ia(
     Ok((resultado, modelo))
 }
 
+pub async fn consolidar_memoria_ia(
+    lote: &LoteConsolidacion,
+) -> Result<(ResultadoConsolidacionIa, String), String> {
+    let settings = cargar_settings();
+    consolidar_memoria_ia_con_settings(lote, &settings).await
+}
+
 /// Inducción diferida por clústeres (`N >= 2` ejemplos coherentes): deduce una regla general
 /// en una sola llamada al LLM en lugar de llamar por cada corrección aislada.
-pub async fn analizar_cluster_correcciones_ia(
+pub async fn analizar_cluster_correcciones_ia_con_settings(
     correcciones: &[CorreccionIa],
+    settings: &AppSettings,
 ) -> Result<AnalisisCorreccionIa, String> {
     if correcciones.is_empty() {
         return Err("No hay correcciones en el clúster para analizar.".to_string());
     }
     let prompt = construir_prompt_analisis_cluster(correcciones);
-    let raw = consultar_json_proveedor(&prompt).await?;
+    let raw = consultar_json_proveedor_con_settings(&prompt, settings, false).await?;
 
     let es_error_de_ia = raw
         .get("es_error_de_ia")
@@ -2802,6 +2884,13 @@ pub async fn analizar_cluster_correcciones_ia(
         necesita_aclaracion,
         pregunta,
     })
+}
+
+pub async fn analizar_cluster_correcciones_ia(
+    correcciones: &[CorreccionIa],
+) -> Result<AnalisisCorreccionIa, String> {
+    let settings = cargar_settings();
+    analizar_cluster_correcciones_ia_con_settings(correcciones, &settings).await
 }
 
 /// Segunda llamada a la IA para una corrección puntual (p. ej. tras aclaración manual del usuario).
@@ -2922,6 +3011,35 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_defensor(
     )
 }
 
+fn texto_contiene_indicio_tipo_especifico(
+    texto: &str,
+    memoria_base: &MemoriaAprendizaje,
+    memoria_local: &MemoriaAprendizaje,
+    tipos_usuario: &[String],
+    defensor: Option<&str>,
+) -> bool {
+    if resolver_alias_validado_con_base_para_defensor(
+        memoria_base,
+        memoria_local,
+        "tipo",
+        texto,
+        0.55,
+        defensor,
+    )
+    .is_some()
+    {
+        return true;
+    }
+    let norm = normalizar_texto_sin_tildes(texto);
+    if tipos_usuario
+        .iter()
+        .any(|t| !t.trim().is_empty() && norm.contains(&normalizar_clave_catalogo(t)))
+    {
+        return true;
+    }
+    texto_contiene_indicio_tipo_especifico_base(texto)
+}
+
 fn texto_contiene_indicio_tipo(
     texto: &str,
     memoria_base: &MemoriaAprendizaje,
@@ -2981,8 +3099,59 @@ fn texto_contiene_indicio_tipo(
     .any(|p| norm.contains(p))
 }
 
+fn contiene_token_sigla_ambigua(juzgado: &str) -> bool {
+    let norm = normalizar_texto_sin_tildes(juzgado);
+    for tok in norm
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+    {
+        if matches!(tok, "cto" | "mpal" | "pcto" | "jdo" | "jzg") {
+            return true;
+        }
+        if tok.starts_with('j')
+            && (2..=9).contains(&tok.len())
+            && tok.as_bytes()[1].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
+    texto: &str,
+    raw_json: &Value,
+    memoria_base: &MemoriaAprendizaje,
+    memoria_local: &MemoriaAprendizaje,
+    priors: &IndicePriorsExcel,
+    reglas_inyectadas: Vec<String>,
+    ejemplos_inyectados: Vec<String>,
+    motor_pred: PrediccionLocalResumen,
+    tipos_usuario: &[String],
+    juzgados_usuario: &[String],
+    defensor: Option<&str>,
+) -> AiAudienciaOutput {
+    arbitrar_salida_hibrida_con_base_catalogos_pred_y_autoverif(
+        texto,
+        raw_json,
+        memoria_base,
+        memoria_local,
+        priors,
+        reglas_inyectadas,
+        ejemplos_inyectados,
+        motor_pred,
+        tipos_usuario,
+        juzgados_usuario,
+        defensor,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_pred_y_autoverif(
     texto: &str,
     raw_json: &Value,
     memoria_base: &MemoriaAprendizaje,
@@ -2994,6 +3163,8 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
     tipos_usuario: &[String],
     juzgados_usuario: &[String],
     defensor: Option<&str>,
+    hubo_autoverificacion: bool,
+    autoverificacion_cambio: bool,
 ) -> AiAudienciaOutput {
     let get_str = |key: &str| -> String {
         raw_json
@@ -3165,6 +3336,7 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
     let hay_indicio_juzgado = texto_contiene_indicio_juzgado(texto);
     let hay_indicio_juzgado_especifico = texto_contiene_indicio_juzgado_especifico(texto);
     let gate_juzgado_on = heur_activa("gate_juzgado_sin_indicio");
+    let mut juzgado_resuelto_por_alias = false;
     let juzgado_bruto = if raw_juzgado.is_empty() {
         let por_abrev_exacta = resolver_abreviacion_exacta_unica_en_texto(
             "juzgado",
@@ -3190,6 +3362,9 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
                 None
             }
         });
+        if por_sigla.is_some() {
+            juzgado_resuelto_por_alias = true;
+        }
         por_sigla
             .or_else(|| {
                 if !hay_indicio_juzgado {
@@ -3216,7 +3391,7 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
         heuristicas_aplicadas.push("gate_juzgado_sin_indicio".to_string());
         String::new()
     } else {
-        resolver_alias_exacto_validado_con_base_para_defensor(
+        let resuelto = resolver_alias_exacto_validado_con_base_para_defensor(
             memoria_base,
             memoria_local,
             "juzgado",
@@ -3235,8 +3410,13 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
                     defensor,
                 )
             })
-        })
-        .unwrap_or(raw_juzgado.clone())
+        });
+        if let Some(r) = resuelto {
+            juzgado_resuelto_por_alias = true;
+            r
+        } else {
+            raw_juzgado.clone()
+        }
     };
     let mantener_cto_on = heur_activa("mantener_cto");
     if !juzgado_bruto.is_empty()
@@ -3441,7 +3621,71 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
         observaciones: observaciones.clone(),
     };
 
-    let eval_conf = evaluar_confianza_y_suficiencia(
+    let tipo_final = if !tipo_otra.is_empty() {
+        tipo_otra.as_str()
+    } else {
+        tipo_audiencia.as_str()
+    };
+    let k_tipo = normalizar_clave_catalogo(tipo_final);
+    let tipo_en_catalogo = !tipo_final.trim().is_empty()
+        && (TIPOS_AUDIENCIA
+            .iter()
+            .filter(|&&t| t != "Otra")
+            .any(|t| normalizar_clave_catalogo(t) == k_tipo)
+            || tipos_usuario
+                .iter()
+                .any(|t| normalizar_clave_catalogo(t) == k_tipo));
+
+    let k_juz = normalizar_clave_catalogo(&juzgado);
+    let def_key_priors = defensor.map(normalizar_clave_defensor).unwrap_or_default();
+    let juzgado_en_catalogo_o_alias = !juzgado.trim().is_empty()
+        && (juzgados_usuario
+            .iter()
+            .any(|j| normalizar_clave_catalogo(j) == k_juz)
+            || juzgados_base()
+                .iter()
+                .any(|j| normalizar_clave_catalogo(j) == k_juz)
+            || juzgado_resuelto_por_alias
+            || priors
+                .juzgados_freq
+                .iter()
+                .any(|(k, &f)| f >= 2 && normalizar_clave_catalogo(k) == k_juz)
+            || (!def_key_priors.is_empty()
+                && priors
+                    .grafo
+                    .defensor_a_juzgados
+                    .get(&def_key_priors)
+                    .is_some_and(|m| {
+                        m.iter()
+                            .any(|(k, &f)| f >= 2 && normalizar_clave_catalogo(k) == k_juz)
+                    })));
+    let juzgado_tiene_despacho_completo = normalizar_texto_sin_tildes(&juzgado)
+        .split_whitespace()
+        .any(|t| matches!(t, "juzgado" | "tribunal" | "corte"));
+    let juzgado_tiene_sigla_ambigua_sin_resolver = !juzgado.trim().is_empty()
+        && (!juzgado_en_catalogo_o_alias
+            || es_solo_sigla_corta_juzgado(&juzgado).is_some()
+            || (!juzgado_tiene_despacho_completo && contiene_token_sigla_ambigua(&juzgado)));
+
+    let verif = VerificacionExtraccion {
+        hubo_autoverificacion,
+        autoverificacion_cambio,
+        tipo_en_catalogo,
+        juzgado_en_catalogo_o_alias,
+        juzgado_tiene_sigla_ambigua_sin_resolver,
+        texto_indicio_tipo: texto_contiene_indicio_tipo_especifico(
+            texto,
+            memoria_base,
+            memoria_local,
+            tipos_usuario,
+            defensor,
+        ),
+        texto_indicio_juzgado_especifico: hay_indicio_juzgado_especifico,
+        texto_indicio_fecha: texto_contiene_indicio_fecha(texto),
+        texto_indicio_hora: texto_contiene_indicio_hora(texto),
+    };
+
+    let eval_conf = evaluar_confianza_y_suficiencia_con_verif(
         memoria_base,
         memoria_local,
         texto,
@@ -3449,6 +3693,7 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
         Some(&motor_pred),
         &pref_efectiva,
         defensor,
+        Some(&verif),
     );
     let pregunta_final = if eval_conf.banda_triaje != "listo_revisar" {
         if !pregunta_llm.is_empty() {
@@ -3488,6 +3733,9 @@ pub(crate) fn arbitrar_salida_hibrida_con_base_catalogos_y_pred(
         prob_subible: eval_conf.prob_subible,
         banda_triaje: eval_conf.banda_triaje,
         pregunta_falta_info: pregunta_final,
+        verificado_100: eval_conf.verificado_100,
+        banda_confianza: eval_conf.banda_confianza,
+        razones_incertidumbre: eval_conf.razones_incertidumbre,
     }
 }
 
@@ -3629,7 +3877,7 @@ pub(crate) fn autoverificacion_modifico_campos(borrador: &Value, verificado: &Va
     })
 }
 
-pub(crate) struct ContextoExtraccionDefensor {
+pub struct ContextoExtraccionDefensor {
     pub memoria_local: MemoriaAprendizaje,
     pub memoria_base: &'static MemoriaAprendizaje,
     pub settings: AppSettings,
@@ -3640,15 +3888,19 @@ pub(crate) struct ContextoExtraccionDefensor {
     pub defensor: Option<String>,
     pub cache_key: Option<String>,
     pub modelo_actual: String,
+    pub ruta_memoria_telemetria: Option<PathBuf>,
+    pub persistir_modelo: bool,
 }
 
-pub(crate) fn preparar_contexto_extraccion_defensor(
+pub fn preparar_contexto_extraccion_con_estado(
+    memoria_local: MemoriaAprendizaje,
+    settings: AppSettings,
+    priors: IndicePriorsExcel,
     defensor: Option<&str>,
+    ruta_memoria_telemetria: Option<PathBuf>,
+    persistir_modelo: bool,
 ) -> ContextoExtraccionDefensor {
-    let memoria_local = cargar_memoria_local_snapshot();
     let memoria_base = memoria_base_embebida();
-    let settings = cargar_settings();
-    let priors = cargar_priors_actuales();
     let motor = MotorEstadisticoLocal::entrenar_desde_memorias_para_defensor(
         memoria_base,
         &memoria_local,
@@ -3699,10 +3951,28 @@ pub(crate) fn preparar_contexto_extraccion_defensor(
         defensor: defensor.map(|s| s.to_string()),
         cache_key,
         modelo_actual,
+        ruta_memoria_telemetria,
+        persistir_modelo,
     }
 }
 
-pub(crate) async fn extraer_datos_audiencia_con_contexto(
+pub(crate) fn preparar_contexto_extraccion_defensor(
+    defensor: Option<&str>,
+) -> ContextoExtraccionDefensor {
+    let memoria_local = cargar_memoria_local_snapshot();
+    let settings = cargar_settings();
+    let priors = cargar_priors_actuales();
+    preparar_contexto_extraccion_con_estado(
+        memoria_local,
+        settings,
+        priors,
+        defensor,
+        Some(crate::aprendizaje::ruta_memoria()),
+        true,
+    )
+}
+
+pub async fn extraer_datos_audiencia_con_contexto(
     texto: &str,
     ctx: &ContextoExtraccionDefensor,
 ) -> Result<AiAudienciaOutput, String> {
@@ -3744,7 +4014,7 @@ pub(crate) async fn extraer_datos_audiencia_con_contexto(
         &contexto_aprendizaje,
         Some(&candidatos),
     );
-    let (mut raw_json, _, mut uso_total) = consultar_json_proveedor_con_cache(
+    let (mut raw_json, _, mut uso_total) = consultar_json_proveedor_con_cache_y_settings(
         &user_prompt,
         &ctx.system_prompt,
         None,
@@ -3752,6 +4022,8 @@ pub(crate) async fn extraer_datos_audiencia_con_contexto(
         Some(esquema_extraccion_audiencia_openai()),
         Some(esquema_extraccion_audiencia_gemini()),
         ctx.cache_key.as_deref(),
+        &ctx.settings,
+        ctx.persistir_modelo,
     )
     .await?;
 
@@ -3767,7 +4039,7 @@ pub(crate) async fn extraer_datos_audiencia_con_contexto(
     if hubo_autoverificacion {
         let prompt_verif =
             construir_prompt_verificacion_audiencia(&user_prompt, &raw_json, &motivos_duda);
-        if let Ok((verificado, _, uso_verif)) = consultar_json_proveedor_con_cache(
+        if let Ok((verificado, _, uso_verif)) = consultar_json_proveedor_con_cache_y_settings(
             &prompt_verif,
             &ctx.system_prompt,
             None,
@@ -3775,6 +4047,8 @@ pub(crate) async fn extraer_datos_audiencia_con_contexto(
             Some(esquema_extraccion_audiencia_openai()),
             Some(esquema_extraccion_audiencia_gemini()),
             ctx.cache_key.as_deref(),
+            &ctx.settings,
+            ctx.persistir_modelo,
         )
         .await
         {
@@ -3784,14 +4058,17 @@ pub(crate) async fn extraer_datos_audiencia_con_contexto(
         }
     }
 
-    registrar_telemetria_extraccion(
-        uso_total.tokens_entrada,
-        uso_total.tokens_cacheados,
-        hubo_autoverificacion,
-        autoverificacion_cambio,
-    );
+    if let Some(ref ruta_mem) = ctx.ruta_memoria_telemetria {
+        registrar_telemetria_extraccion_en(
+            ruta_mem,
+            uso_total.tokens_entrada,
+            uso_total.tokens_cacheados,
+            hubo_autoverificacion,
+            autoverificacion_cambio,
+        );
+    }
 
-    Ok(arbitrar_salida_hibrida_con_base_catalogos_y_pred(
+    Ok(arbitrar_salida_hibrida_con_base_catalogos_pred_y_autoverif(
         texto,
         &raw_json,
         ctx.memoria_base,
@@ -3803,25 +4080,44 @@ pub(crate) async fn extraer_datos_audiencia_con_contexto(
         &ctx.settings.tipos_audiencia,
         &ctx.settings.juzgados,
         def_ref,
+        hubo_autoverificacion,
+        autoverificacion_cambio,
     ))
 }
 
-pub(crate) async fn segmentar_texto_masivo_con_llm(texto: &str) -> Result<Vec<String>, String> {
+pub(crate) async fn segmentar_texto_masivo_con_llm_con_settings(
+    texto: &str,
+    settings: Option<&AppSettings>,
+) -> Result<Vec<String>, String> {
     let prompt = format!(
         "Divide el siguiente texto continuo en bloques individuales de audiencias/diligencias judiciales.\n\
          Devuelve ÚNICAMENTE un JSON válido: {{\"anclas\": [\"primeras 40 letras EXACTAS de cada audiencia en orden\", ...]}}.\n\
          No resumas ni cambies el texto; copia los primeros caracteres literales de inicio de cada caso distinto.\n\n{}",
         texto.chars().take(12000).collect::<String>()
     );
-    let (val, _, _) = consultar_json_proveedor_con_opciones(
-        &prompt,
-        "Eres un segmentador preciso de registros judiciales. Devuelve JSON {\"anclas\": string[]}.",
-        Some(1200),
-        Some("low"),
-        None,
-        None,
-    )
-    .await?;
+    let (val, _, _) = if let Some(cfg) = settings {
+        consultar_json_proveedor_con_opciones_y_settings(
+            &prompt,
+            "Eres un segmentador preciso de registros judiciales. Devuelve JSON {\"anclas\": string[]}.",
+            Some(1200),
+            Some("low"),
+            None,
+            None,
+            cfg,
+            false,
+        )
+        .await?
+    } else {
+        consultar_json_proveedor_con_opciones(
+            &prompt,
+            "Eres un segmentador preciso de registros judiciales. Devuelve JSON {\"anclas\": string[]}.",
+            Some(1200),
+            Some("low"),
+            None,
+            None,
+        )
+        .await?
+    };
     let anclas: Vec<String> = val
         .get("anclas")
         .and_then(|v| v.as_array())

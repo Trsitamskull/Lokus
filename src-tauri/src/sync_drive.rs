@@ -38,14 +38,17 @@ use crate::config::{
 };
 use crate::estadistica_ia::juzgados_base;
 use crate::excel::{
-    asegurar_id_ruta, cargar_registro_estadisticas_en, crear_respaldo_en, explorar_carpeta_en,
-    generar_id_planilla, guardar_registro_estadisticas_en, invalidar_cache, invalidar_priors_en,
-    leer_archivo_en, obtener_carpeta_archivos, sanear_archivo_excel_en, sanitizar_nombre_archivo,
+    asegurar_id_ruta, cargar_registro_estadisticas_en, carpeta_esta_vacia_de_planillas_en,
+    crear_respaldo_en, escribir_planilla_fusionada_en, explorar_carpeta_en,
+    generar_id_planilla, guardar_registro_estadisticas_en, huella_semantica_planilla,
+    invalidar_cache, invalidar_priors_en, leer_archivo_en, leer_planilla_desde_bytes,
+    limpiar_tombstones_carpetas_ancestros, obtener_carpeta_archivos,
+    reubicar_archivo_a_ruta_relativa_en, sanear_archivo_excel_en, sanitizar_nombre_archivo,
     sanitizar_ruta_carpeta, segmentos_ruta_relativa, upsert_resumen_archivado,
-    validar_color_carpeta,
+    validar_color_carpeta, FILA_INICIO_DATOS, FILA_MAXIMA_DATOS,
 };
 use crate::ingesta::sha256_hex;
-use crate::models::{ResumenPlanillaArchivada, TIPOS_AUDIENCIA};
+use crate::models::{AudienciaInput, RegistroAudiencia, ResumenPlanillaArchivada, TIPOS_AUDIENCIA};
 use crate::uso_catalogos::{
     asegurar_uso_inicializado_en, cargar_uso_con_lock_en, fusionar_snapshot_instancia_en,
     ruta_uso_catalogos, UsoCatalogosInstancia,
@@ -134,6 +137,10 @@ pub struct ConfigDriveSyncLocal {
     /// Mapa `clave -> "<hash_local>|<hash_remoto>"` (o `<hash>` único) de la última sincronización
     /// exitosa para detectar cambios concurrentes sin falsos conflictos ni ping-pong.
     pub hashes_ult_sync: BTreeMap<String, String>,
+    /// Mapa `id_planilla -> ruta_relativa` en la última sincronización exitosa para detectar renombres/movimientos.
+    pub rutas_ult_sync: BTreeMap<String, String>,
+    /// Carpetas conocidas en la última sincronización exitosa (para propagar borrados sin resucitar carpetas vacías).
+    pub carpetas_ult_sync: BTreeSet<String>,
 }
 
 /// Estado seguro enviado al frontend (nunca expone tokens OAuth).
@@ -159,6 +166,9 @@ pub struct ResultadoDriveSync {
     pub sincronizado_en: String,
     pub planillas_subidas: usize,
     pub planillas_descargadas: usize,
+    pub planillas_fusionadas: usize,
+    pub planillas_renombradas: usize,
+    pub planillas_eliminadas: usize,
     pub conflictos_respaldados: usize,
     pub carpetas_creadas: usize,
     pub resumenes_fusionados: usize,
@@ -215,6 +225,7 @@ struct EntradaPlanillaNube {
     id: String,
     ruta_relativa: String,
     sha256: String,
+    content_hash: String,
     drive_file_name: String,
     actualizada_en: String,
     defensor: String,
@@ -239,6 +250,8 @@ struct ManifiestoSyncNube {
     orden_carpetas: Vec<String>,
     colores_carpetas: BTreeMap<String, String>,
     planillas: BTreeMap<String, EntradaPlanillaNube>,
+    planillas_eliminadas: BTreeMap<String, String>,
+    carpetas_eliminadas: BTreeMap<String, String>,
     resumenes_archivados: Vec<ResumenPlanillaArchivada>,
     listas: ListasSincronizadas,
 }
@@ -253,6 +266,8 @@ impl Default for ManifiestoSyncNube {
             orden_carpetas: Vec::new(),
             colores_carpetas: BTreeMap::new(),
             planillas: BTreeMap::new(),
+            planillas_eliminadas: BTreeMap::new(),
+            carpetas_eliminadas: BTreeMap::new(),
             resumenes_archivados: Vec::new(),
             listas: ListasSincronizadas::default(),
         }
@@ -1486,11 +1501,338 @@ pub async fn conectar_google_drive_desde_token(
 // Motor de sincronización incremental sin conflictos
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct InfoPlanillaLocal {
     id: String,
     ruta_relativa: String,
     sha256: String,
+    content_hash: String,
+    defensor: String,
+    registros: Vec<RegistroAudiencia>,
     bytes: Vec<u8>,
+}
+
+const MAX_TOMBSTONES_SYNC: usize = 500;
+
+fn norm_celda_sync(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn timestamp_es_mayor(a: &str, b: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(a.trim()),
+        chrono::DateTime::parse_from_rfc3339(b.trim()),
+    ) {
+        (Ok(ta), Ok(tb)) => ta > tb,
+        _ => a > b,
+    }
+}
+
+fn clave_identidad_registro(r: &RegistroAudiencia) -> String {
+    let rad = norm_celda_sync(&r.radicado);
+    let fecha = norm_celda_sync(&r.fecha);
+    let hora = norm_celda_sync(&r.hora);
+    if !rad.is_empty() {
+        format!("R|{}|{}|{}", rad, fecha, hora)
+    } else {
+        format!(
+            "T|{}|{}|{}|{}",
+            norm_celda_sync(&r.tipo),
+            fecha,
+            hora,
+            norm_celda_sync(&r.juzgado)
+        )
+    }
+}
+
+fn firma_completa_registro(r: &RegistroAudiencia) -> [String; 8] {
+    [
+        norm_celda_sync(&r.radicado),
+        norm_celda_sync(&r.tipo),
+        norm_celda_sync(&r.fecha),
+        norm_celda_sync(&r.hora),
+        norm_celda_sync(&r.juzgado),
+        norm_celda_sync(&r.realizada),
+        norm_celda_sync(&r.motivo),
+        norm_celda_sync(&r.observaciones),
+    ]
+}
+
+fn registro_a_input(r: &RegistroAudiencia) -> AudienciaInput {
+    AudienciaInput {
+        radicado: r.radicado.clone(),
+        tipo: r.tipo.clone(),
+        fecha: r.fecha.clone(),
+        hora: r.hora.clone(),
+        juzgado: r.juzgado.clone(),
+        realizada: r.realizada.clone(),
+        motivo: r.motivo.clone(),
+        observaciones: r.observaciones.clone(),
+    }
+}
+
+/// Intenta fusionar dos versiones de la misma planilla cuando modificaron o agregaron
+/// audiencias distintas sin contradicción de filas ni conflicto de defensor.
+fn fusionar_planillas_sin_conflicto(
+    def_loc: &str,
+    regs_loc: &[RegistroAudiencia],
+    def_rem: &str,
+    regs_rem: &[RegistroAudiencia],
+) -> Option<(String, Vec<AudienciaInput>)> {
+    let def_loc_norm = norm_celda_sync(def_loc);
+    let def_rem_norm = norm_celda_sync(def_rem);
+    let defensor_final = if def_loc_norm.is_empty() {
+        def_rem.trim().to_string()
+    } else if def_rem_norm.is_empty() || def_loc_norm == def_rem_norm {
+        def_loc.trim().to_string()
+    } else {
+        return None;
+    };
+
+    let mut conteo_loc: HashMap<[String; 8], usize> = HashMap::new();
+    let mut claves_loc: HashSet<String> = HashSet::new();
+    for r in regs_loc {
+        *conteo_loc.entry(firma_completa_registro(r)).or_insert(0) += 1;
+        claves_loc.insert(clave_identidad_registro(r));
+    }
+
+    let mut resultado: Vec<AudienciaInput> = regs_loc.iter().map(registro_a_input).collect();
+    for r_rem in regs_rem {
+        let firma = firma_completa_registro(r_rem);
+        if let Some(cnt) = conteo_loc.get_mut(&firma) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                continue;
+            }
+        }
+        let clave = clave_identidad_registro(r_rem);
+        if claves_loc.contains(&clave) {
+            return None;
+        }
+        claves_loc.insert(clave);
+        resultado.push(registro_a_input(r_rem));
+    }
+
+    let max_filas = (FILA_MAXIMA_DATOS - FILA_INICIO_DATOS + 1) as usize;
+    if resultado.len() > max_filas {
+        return None;
+    }
+
+    Some((defensor_final, resultado))
+}
+
+fn agregar_prefijos_carpeta(ruta_planilla: &str, destino: &mut HashSet<String>) {
+    if let Some((dir_rel, _)) = ruta_planilla.rsplit_once('/') {
+        let mut acum = String::new();
+        for seg in dir_rel.split('/').filter(|s| !s.trim().is_empty()) {
+            if !acum.is_empty() {
+                acum.push('/');
+            }
+            acum.push_str(seg);
+            destino.insert(acum.clone());
+        }
+    }
+}
+
+fn clave_ruta_normalizada(ruta: &str) -> String {
+    normalizar_ruta_planilla_sync(ruta)
+        .unwrap_or_else(|_| ruta.trim().to_string())
+        .to_lowercase()
+}
+
+fn fusionar_tombstones(
+    locales: &mut BTreeMap<String, String>,
+    remotos: &mut BTreeMap<String, String>,
+    limite: usize,
+) -> (bool, bool) {
+    let mut loc_mod = false;
+    let mut rem_mod = false;
+
+    let keys: Vec<String> = locales
+        .keys()
+        .chain(remotos.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    for k in keys {
+        match (locales.get(&k).cloned(), remotos.get(&k).cloned()) {
+            (Some(tl), Some(tr)) => {
+                if timestamp_es_mayor(&tr, &tl) {
+                    locales.insert(k, tr);
+                    loc_mod = true;
+                } else if timestamp_es_mayor(&tl, &tr) {
+                    remotos.insert(k, tl);
+                    rem_mod = true;
+                }
+            }
+            (Some(tl), None) => {
+                remotos.insert(k, tl);
+                rem_mod = true;
+            }
+            (None, Some(tr)) => {
+                locales.insert(k, tr);
+                loc_mod = true;
+            }
+            (None, None) => {}
+        }
+    }
+
+    for (mapa, flag) in [(locales, &mut loc_mod), (remotos, &mut rem_mod)] {
+        if mapa.len() > limite {
+            let mut pares: Vec<(String, String)> =
+                mapa.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            pares.sort_by(|a, b| {
+                if timestamp_es_mayor(&b.1, &a.1) {
+                    std::cmp::Ordering::Greater
+                } else if timestamp_es_mayor(&a.1, &b.1) {
+                    std::cmp::Ordering::Less
+                } else {
+                    a.0.cmp(&b.0)
+                }
+            });
+            pares.truncate(limite);
+            *mapa = pares.into_iter().collect();
+            *flag = true;
+        }
+    }
+
+    (loc_mod, rem_mod)
+}
+
+async fn eliminar_duplicados_manifiesto<T: SyncTransport>(
+    transport: &T,
+    manifest: &mut ManifiestoSyncNube,
+    reg: &mut crate::excel::RegistroEstadisticasLocal,
+    cfg_drive: &mut ConfigDriveSyncLocal,
+    remoto_por_nombre: &mut HashMap<String, ArchivoRemoto>,
+) -> (bool, bool) {
+    let mut grupos: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, entry) in &manifest.planillas {
+        let clave = clave_ruta_normalizada(&entry.ruta_relativa);
+        grupos.entry(clave).or_default().push(id.clone());
+    }
+
+    let ids_locales: HashSet<String> = reg.ids_por_ruta.values().cloned().collect();
+    let mut cache_semantica: HashMap<String, String> = HashMap::new();
+    let mut manifest_mod = false;
+    let mut reg_mod = false;
+
+    for (_ruta_key, mut ids) in grupos {
+        if ids.len() <= 1 {
+            continue;
+        }
+        ids.sort_by(|a, b| {
+            let ea = &manifest.planillas[a];
+            let eb = &manifest.planillas[b];
+            let key_a = (
+                ids_locales.contains(a),
+                cfg_drive.hashes_ult_sync.contains_key(a),
+                !ea.content_hash.is_empty(),
+            );
+            let key_b = (
+                ids_locales.contains(b),
+                cfg_drive.hashes_ult_sync.contains_key(b),
+                !eb.content_hash.is_empty(),
+            );
+            key_b
+                .cmp(&key_a)
+                .then_with(|| {
+                    if timestamp_es_mayor(&eb.actualizada_en, &ea.actualizada_en) {
+                        std::cmp::Ordering::Greater
+                    } else if timestamp_es_mayor(&ea.actualizada_en, &eb.actualizada_en) {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| a.cmp(b))
+        });
+
+        let canon_id = ids[0].clone();
+        let canon_entry = manifest.planillas[&canon_id].clone();
+        let mut canon_ch = canon_entry.content_hash.clone();
+
+        for dup_id in ids.into_iter().skip(1) {
+            let Some(dup_entry) = manifest.planillas.get(&dup_id).cloned() else {
+                continue;
+            };
+            let mismo_contenido = canon_entry.sha256 == dup_entry.sha256
+                || (!canon_ch.is_empty() && canon_ch == dup_entry.content_hash);
+
+            let equivalente_por_descarga = if mismo_contenido {
+                true
+            } else {
+                if canon_ch.is_empty() {
+                    if let Some(meta) = remoto_por_nombre.get(&canon_entry.drive_file_name) {
+                        if let Ok(bytes) = transport.descargar_archivo(&meta.id).await {
+                            if let Ok((def, regs)) = leer_planilla_desde_bytes(&bytes) {
+                                canon_ch = huella_semantica_planilla(&def, &regs);
+                                cache_semantica.insert(canon_id.clone(), canon_ch.clone());
+                            }
+                        }
+                    }
+                }
+                let dup_ch = if !dup_entry.content_hash.is_empty() {
+                    dup_entry.content_hash.clone()
+                } else if let Some(cached) = cache_semantica.get(&dup_id) {
+                    cached.clone()
+                } else if let Some(meta) = remoto_por_nombre.get(&dup_entry.drive_file_name) {
+                    if let Ok(bytes) = transport.descargar_archivo(&meta.id).await {
+                        if let Ok((def, regs)) = leer_planilla_desde_bytes(&bytes) {
+                            let h = huella_semantica_planilla(&def, &regs);
+                            cache_semantica.insert(dup_id.clone(), h.clone());
+                            h
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+                !canon_ch.is_empty() && !dup_ch.is_empty() && canon_ch == dup_ch
+            };
+
+            if !equivalente_por_descarga {
+                continue;
+            }
+
+            if let Some(c_mut) = manifest.planillas.get_mut(&canon_id) {
+                if c_mut.content_hash.is_empty() && !canon_ch.is_empty() {
+                    c_mut.content_hash = canon_ch.clone();
+                }
+            }
+            manifest.planillas.remove(&dup_id);
+            manifest_mod = true;
+
+            for v in reg.ids_por_ruta.values_mut() {
+                if *v == dup_id {
+                    *v = canon_id.clone();
+                    reg_mod = true;
+                }
+            }
+            cfg_drive.hashes_ult_sync.remove(&dup_id);
+            cfg_drive.rutas_ult_sync.remove(&dup_id);
+
+            let sigue_en_uso = manifest
+                .planillas
+                .values()
+                .any(|e| e.drive_file_name == dup_entry.drive_file_name);
+            if !sigue_en_uso {
+                if let Some(meta) = remoto_por_nombre.remove(&dup_entry.drive_file_name) {
+                    let _ = transport.eliminar_archivo(&meta.id).await;
+                }
+            }
+        }
+    }
+
+    (manifest_mod, reg_mod)
 }
 
 fn normalizar_ruta_planilla_sync(ruta_relativa: &str) -> Result<String, String> {
@@ -1562,13 +1904,6 @@ fn escribir_excel_desde_nube(
     Ok(sha256_hex(&bytes_finales))
 }
 
-fn leer_meta_planilla(abs: &Path) -> (String, u32) {
-    match leer_archivo_en(abs) {
-        Ok((regs, _tot, def)) => (def, regs.len() as u32),
-        Err(_) => (String::new(), 0),
-    }
-}
-
 fn construir_resumen_mensaje(r: &ResultadoDriveSync) -> String {
     if r.sin_cambios {
         return "Todo ya estaba al día con Google Drive.".to_string();
@@ -1581,6 +1916,24 @@ fn construir_resumen_mensaje(r: &ResultadoDriveSync) -> String {
         partes.push(format!(
             "{} planilla(s) descargada(s)",
             r.planillas_descargadas
+        ));
+    }
+    if r.planillas_fusionadas > 0 {
+        partes.push(format!(
+            "{} planilla(s) fusionada(s)",
+            r.planillas_fusionadas
+        ));
+    }
+    if r.planillas_renombradas > 0 {
+        partes.push(format!(
+            "{} planilla(s) renombrada(s)/movida(s)",
+            r.planillas_renombradas
+        ));
+    }
+    if r.planillas_eliminadas > 0 {
+        partes.push(format!(
+            "{} planilla(s) eliminada(s)",
+            r.planillas_eliminadas
         ));
     }
     if r.conflictos_respaldados > 0 {
@@ -1631,16 +1984,26 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
         ..Default::default()
     };
 
-    // Listar contenido remoto actual en `appDataFolder`
+    // Listar contenido remoto actual en `appDataFolder` y limpiar duplicados con el mismo `name`
     let archivos_remotos = transport.listar_archivos().await?;
     let mut remoto_por_nombre: HashMap<String, ArchivoRemoto> = HashMap::new();
+    let mut duplicados_remotos_ids: Vec<String> = Vec::new();
     for item in archivos_remotos {
         match remoto_por_nombre.get(&item.name) {
-            Some(prev) if prev.modified_time > item.modified_time => {}
-            _ => {
+            Some(prev) if prev.modified_time > item.modified_time => {
+                duplicados_remotos_ids.push(item.id);
+            }
+            Some(prev) => {
+                duplicados_remotos_ids.push(prev.id.clone());
+                remoto_por_nombre.insert(item.name.clone(), item);
+            }
+            None => {
                 remoto_por_nombre.insert(item.name.clone(), item);
             }
         }
+    }
+    for dup_id in duplicados_remotos_ids {
+        let _ = transport.eliminar_archivo(&dup_id).await;
     }
 
     // -----------------------------------------------------------------------
@@ -1798,43 +2161,120 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
     let mut reg = cargar_registro_estadisticas_en(carpeta_archivos);
     let mut reg_modificado = false;
 
-    // 3.1 Carpetas bidireccionales
-    let mut set_carpetas: BTreeSet<String> = BTreeSet::new();
-    for c in &carpetas_locales {
-        if let Ok(limpia) = sanitizar_ruta_carpeta(c) {
-            set_carpetas.insert(limpia);
-        }
+    // Fusión de tombstones de planillas y carpetas eliminadas
+    let (reg_del_pl, man_del_pl) = fusionar_tombstones(
+        &mut reg.planillas_eliminadas,
+        &mut manifest.planillas_eliminadas,
+        MAX_TOMBSTONES_SYNC,
+    );
+    if reg_del_pl {
+        reg_modificado = true;
     }
-    for c in &manifest.carpetas {
-        if let Ok(limpia) = sanitizar_ruta_carpeta(c) {
-            let dir = carpeta_archivos.join(&limpia);
-            if !dir.exists() {
-                fs::create_dir_all(&dir).map_err(|e| {
-                    format!("No se pudo crear carpeta sincronizada '{}': {}", limpia, e)
-                })?;
-                res.carpetas_creadas += 1;
-            }
-            set_carpetas.insert(limpia);
-        }
+    if man_del_pl {
+        manifest_modificado = true;
     }
-    let carpetas_unificadas: Vec<String> = set_carpetas.into_iter().collect();
-    if manifest.carpetas != carpetas_unificadas {
-        manifest.carpetas = carpetas_unificadas;
+    let (reg_del_cp, man_del_cp) = fusionar_tombstones(
+        &mut reg.carpetas_eliminadas,
+        &mut manifest.carpetas_eliminadas,
+        MAX_TOMBSTONES_SYNC,
+    );
+    if reg_del_cp {
+        reg_modificado = true;
+    }
+    if man_del_cp {
         manifest_modificado = true;
     }
 
-    // 3.2 Inventario local de planillas
+    // Autolimpieza de duplicados preexistentes en el manifiesto remoto (misma ruta + mismo contenido)
+    let (dedup_man, dedup_reg) = eliminar_duplicados_manifiesto(
+        transport,
+        &mut manifest,
+        &mut reg,
+        &mut cfg_drive,
+        &mut remoto_por_nombre,
+    )
+    .await;
+    if dedup_man {
+        manifest_modificado = true;
+    }
+    if dedup_reg {
+        reg_modificado = true;
+    }
+
+    // 3.2 Inventario local de planillas con adopción de ID remoto por ruta normalizada
+    let mut mapa_remoto_por_ruta: HashMap<String, String> = HashMap::new();
+    for (rem_id, rem_entry) in &manifest.planillas {
+        let key = clave_ruta_normalizada(&rem_entry.ruta_relativa);
+        mapa_remoto_por_ruta
+            .entry(key)
+            .or_insert_with(|| rem_id.clone());
+    }
+
+    let mut ids_ya_reclamados_local: HashSet<String> = HashSet::new();
+    for rel in &archivos_locales {
+        if let Some(id_exist) = reg.ids_por_ruta.get(rel).filter(|s| !s.trim().is_empty()) {
+            if manifest.planillas.contains_key(id_exist)
+                || cfg_drive.hashes_ult_sync.contains_key(id_exist)
+            {
+                ids_ya_reclamados_local.insert(id_exist.clone());
+            }
+        }
+    }
+
     let mut local_por_id: BTreeMap<String, InfoPlanillaLocal> = BTreeMap::new();
     let mut rutas_activas: HashSet<String> = HashSet::new();
     for rel in &archivos_locales {
-        let (id, creado) = asegurar_id_ruta(&mut reg, rel);
-        if creado {
-            reg_modificado = true;
-        }
+        let ruta_key = clave_ruta_normalizada(rel);
+        let id_actual_opt = reg
+            .ids_por_ruta
+            .get(rel)
+            .cloned()
+            .filter(|s| !s.trim().is_empty());
+
+        let es_huerfano_local = match id_actual_opt.as_deref() {
+            None => true,
+            Some(id_loc) => {
+                !manifest.planillas.contains_key(id_loc)
+                    && !cfg_drive.hashes_ult_sync.contains_key(id_loc)
+                    && !manifest.planillas_eliminadas.contains_key(id_loc)
+            }
+        };
+
+        let id = if es_huerfano_local {
+            if let Some(rem_id) = mapa_remoto_por_ruta
+                .get(&ruta_key)
+                .filter(|rid| !ids_ya_reclamados_local.contains(*rid))
+                .cloned()
+            {
+                reg.ids_por_ruta.insert(rel.clone(), rem_id.clone());
+                reg_modificado = true;
+                ids_ya_reclamados_local.insert(rem_id.clone());
+                rem_id
+            } else {
+                let (id_gen, creado) = asegurar_id_ruta(&mut reg, rel);
+                if creado {
+                    reg_modificado = true;
+                }
+                id_gen
+            }
+        } else {
+            let (id_gen, creado) = asegurar_id_ruta(&mut reg, rel);
+            if creado {
+                reg_modificado = true;
+            }
+            id_gen
+        };
+
         let abs = carpeta_archivos.join(rel);
         let bytes = fs::read(&abs)
             .map_err(|e| format!("No se pudo leer planilla local '{}': {}", rel, e))?;
         let sha256 = sha256_hex(&bytes);
+        let (defensor, registros) = leer_archivo_en(&abs)
+            .map(|(regs, _, def)| (def, regs))
+            .or_else(|_| leer_planilla_desde_bytes(&bytes))
+            .unwrap_or_else(|_| (String::new(), Vec::new()));
+        let content_hash = huella_semantica_planilla(&defensor, &registros);
+
         rutas_activas.insert(rel.clone());
         local_por_id.insert(
             id.clone(),
@@ -1842,6 +2282,9 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
                 id,
                 ruta_relativa: rel.clone(),
                 sha256,
+                content_hash,
+                defensor,
+                registros,
                 bytes,
             },
         );
@@ -1855,16 +2298,49 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
     let mut ids_activos_finales: HashSet<String> = local_por_id.keys().cloned().collect();
 
     for id in todos_ids {
-        let loc_opt = local_por_id.get(&id);
+        let loc_opt = local_por_id.get(&id).cloned();
         let rem_opt = manifest.planillas.get(&id).cloned();
         let prev_pair = cfg_drive
             .hashes_ult_sync
             .get(&id)
             .map(|s| parsear_par_hash(s.as_str()));
+        let prev_ruta = cfg_drive.rutas_ult_sync.get(&id).cloned();
 
         match (loc_opt, rem_opt) {
-            // Caso A: Solo existe localmente -> subir a Drive
+            // Caso A: Solo existe localmente -> comprobar tombstone remoto o subir a Drive
             (Some(loc), None) => {
+                if manifest.planillas_eliminadas.contains_key(&id) {
+                    let local_cambio = prev_pair
+                        .as_ref()
+                        .map(|(p_loc, _)| p_loc != &loc.sha256)
+                        .unwrap_or(false);
+                    if prev_pair.is_some() && !local_cambio {
+                        let local_abs = carpeta_archivos.join(&loc.ruta_relativa);
+                        let _ = crear_respaldo_en(&local_abs);
+                        if local_abs.exists() {
+                            fs::remove_file(&local_abs).map_err(|e| {
+                                format!(
+                                    "No se pudo eliminar planilla sincronizada '{}': {}",
+                                    loc.ruta_relativa, e
+                                )
+                            })?;
+                        }
+                        invalidar_cache(&local_abs);
+                        reg.ids_por_ruta.remove(&loc.ruta_relativa);
+                        reg_modificado = true;
+                        rutas_activas.remove(&loc.ruta_relativa);
+                        ids_activos_finales.remove(&id);
+                        cfg_drive.hashes_ult_sync.remove(&id);
+                        cfg_drive.rutas_ult_sync.remove(&id);
+                        res.planillas_eliminadas += 1;
+                        continue;
+                    }
+                    // Si se editó o reimportó intencionalmente, revive la planilla
+                    manifest.planillas_eliminadas.remove(&id);
+                    reg.planillas_eliminadas.remove(&id);
+                    reg_modificado = true;
+                }
+
                 let drive_name = format!("planilla_{}.xlsx", sanitizar_segmento_id(&loc.id));
                 let file_id_exist = remoto_por_nombre.get(&drive_name).map(|m| m.id.as_str());
                 let subido = transport
@@ -1872,29 +2348,67 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
                     .await?;
                 remoto_por_nombre.insert(drive_name.clone(), subido);
 
-                let (defensor, num_registros) =
-                    leer_meta_planilla(&carpeta_archivos.join(&loc.ruta_relativa));
                 manifest.planillas.insert(
                     loc.id.clone(),
                     EntradaPlanillaNube {
                         id: loc.id.clone(),
                         ruta_relativa: loc.ruta_relativa.clone(),
                         sha256: loc.sha256.clone(),
+                        content_hash: loc.content_hash.clone(),
                         drive_file_name: drive_name,
                         actualizada_en: ahora_iso.clone(),
-                        defensor,
-                        num_registros,
+                        defensor: loc.defensor.clone(),
+                        num_registros: loc.registros.len() as u32,
                     },
                 );
                 cfg_drive
                     .hashes_ult_sync
                     .insert(loc.id.clone(), formatear_par_hash(&loc.sha256, &loc.sha256));
+                cfg_drive
+                    .rutas_ult_sync
+                    .insert(loc.id.clone(), loc.ruta_relativa.clone());
+                if let Some((dir_rel, _)) = loc.ruta_relativa.rsplit_once('/') {
+                    if limpiar_tombstones_carpetas_ancestros(&mut reg, dir_rel) {
+                        reg_modificado = true;
+                    }
+                }
                 manifest_modificado = true;
                 res.planillas_subidas += 1;
             }
 
-            // Caso B: Solo existe en la nube -> descargar localmente
+            // Caso B: Solo existe en la nube -> respetar borrado local o descargar
             (None, Some(rem)) => {
+                if let Some(ts_del) = manifest.planillas_eliminadas.get(&id).cloned() {
+                    let editado_despues = !rem.actualizada_en.is_empty()
+                        && timestamp_es_mayor(&rem.actualizada_en, &ts_del)
+                        && prev_pair
+                            .as_ref()
+                            .map(|(_, p_rem)| p_rem != &rem.sha256)
+                            .unwrap_or(true);
+                    if !editado_despues {
+                        manifest.planillas.remove(&id);
+                        let sigue_en_uso = manifest
+                            .planillas
+                            .values()
+                            .any(|e| e.drive_file_name == rem.drive_file_name);
+                        if !sigue_en_uso {
+                            if let Some(meta) = remoto_por_nombre.remove(&rem.drive_file_name) {
+                                let _ = transport.eliminar_archivo(&meta.id).await;
+                            }
+                        }
+                        cfg_drive.hashes_ult_sync.remove(&id);
+                        cfg_drive.rutas_ult_sync.remove(&id);
+                        ids_activos_finales.remove(&id);
+                        manifest_modificado = true;
+                        res.planillas_eliminadas += 1;
+                        continue;
+                    }
+                    manifest.planillas_eliminadas.remove(&id);
+                    reg.planillas_eliminadas.remove(&id);
+                    manifest_modificado = true;
+                    reg_modificado = true;
+                }
+
                 let Some(meta) = remoto_por_nombre.get(&rem.drive_file_name).cloned() else {
                     continue;
                 };
@@ -1910,40 +2424,109 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
 
                 reg.ids_por_ruta.insert(destino_rel.clone(), id.clone());
                 reg.archivadas.retain(|a| a.id != id);
+                reg.planillas_eliminadas.remove(&id);
+                if let Some((dir_rel, _)) = destino_rel.rsplit_once('/') {
+                    limpiar_tombstones_carpetas_ancestros(&mut reg, dir_rel);
+                }
                 reg_modificado = true;
-                rutas_activas.insert(destino_rel);
+                rutas_activas.insert(destino_rel.clone());
                 ids_activos_finales.insert(id.clone());
 
                 cfg_drive
                     .hashes_ult_sync
                     .insert(id.clone(), formatear_par_hash(&hash_disco, &rem.sha256));
+                cfg_drive.rutas_ult_sync.insert(id.clone(), destino_rel);
                 res.planillas_descargadas += 1;
             }
 
-            // Caso C: Existe tanto local como en la nube
+            // Caso C: Existe tanto local como en la nube -> reconciliar ruta y contenido
             (Some(loc), Some(rem)) => {
-                // C1: Idénticos por contenido o sin cambios respecto a la última sync registrada
-                let sin_cambios_desde_base = prev_pair
-                    .is_some_and(|(p_loc, p_rem)| p_loc == loc.sha256 && p_rem == rem.sha256);
+                if manifest.planillas_eliminadas.remove(&id).is_some() {
+                    manifest_modificado = true;
+                }
+                if reg.planillas_eliminadas.remove(&id).is_some() {
+                    reg_modificado = true;
+                }
 
-                if loc.sha256 == rem.sha256 || sin_cambios_desde_base {
-                    // Asegurar que el binario exista en Drive si faltaba
+                // 1) Reconciliar renombre / movimiento de carpeta manteniendo el mismo ID
+                let local_movio = prev_ruta
+                    .as_deref()
+                    .is_some_and(|p| p != loc.ruta_relativa.as_str());
+                let remoto_movio = prev_ruta
+                    .as_deref()
+                    .is_some_and(|p| p != rem.ruta_relativa.as_str());
+                let mut ruta_efectiva = loc.ruta_relativa.clone();
+
+                if !local_movio
+                    && (remoto_movio || prev_ruta.is_none())
+                    && loc.ruta_relativa != rem.ruta_relativa
+                {
+                    let rem_norm = normalizar_ruta_planilla_sync(&rem.ruta_relativa)?;
+                    if !rutas_activas.contains(&rem_norm)
+                        || rem_norm.eq_ignore_ascii_case(&loc.ruta_relativa)
+                    {
+                        if let Ok(nueva_rel) = reubicar_archivo_a_ruta_relativa_en(
+                            carpeta_archivos,
+                            &loc.ruta_relativa,
+                            &rem_norm,
+                        ) {
+                            rutas_activas.remove(&loc.ruta_relativa);
+                            rutas_activas.insert(nueva_rel.clone());
+                            reg.ids_por_ruta.remove(&loc.ruta_relativa);
+                            reg.ids_por_ruta.insert(nueva_rel.clone(), id.clone());
+                            reg_modificado = true;
+                            ruta_efectiva = nueva_rel;
+                            res.planillas_renombradas += 1;
+                        }
+                    }
+                } else if loc.ruta_relativa != rem.ruta_relativa {
+                    if let Some(m_entry) = manifest.planillas.get_mut(&id) {
+                        m_entry.ruta_relativa = loc.ruta_relativa.clone();
+                        manifest_modificado = true;
+                        res.planillas_renombradas += 1;
+                    }
+                }
+
+                // 2) Reconciliar contenido (por SHA256 de ZIP, historial base o huella semántica)
+                let sin_cambios_desde_base = prev_pair
+                    .as_ref()
+                    .is_some_and(|(p_loc, p_rem)| p_loc == &loc.sha256 && p_rem == &rem.sha256);
+                let semanticamente_igual = !loc.content_hash.is_empty()
+                    && !rem.content_hash.is_empty()
+                    && loc.content_hash == rem.content_hash;
+
+                if loc.sha256 == rem.sha256 || sin_cambios_desde_base || semanticamente_igual {
                     if !remoto_por_nombre.contains_key(&rem.drive_file_name) {
                         let subido = transport
                             .subir_o_actualizar(&rem.drive_file_name, MIME_XLSX, &loc.bytes, None)
                             .await?;
                         remoto_por_nombre.insert(rem.drive_file_name.clone(), subido);
                     }
-                    if loc.sha256 == rem.sha256 {
+                    if rem.content_hash.is_empty() && !loc.content_hash.is_empty() {
+                        if let Some(m_entry) = manifest.planillas.get_mut(&id) {
+                            m_entry.content_hash = loc.content_hash.clone();
+                            manifest_modificado = true;
+                        }
+                    }
+                    if loc.sha256 == rem.sha256 || semanticamente_igual {
                         cfg_drive
                             .hashes_ult_sync
                             .insert(id.clone(), formatear_par_hash(&loc.sha256, &rem.sha256));
                     }
+                    cfg_drive
+                        .rutas_ult_sync
+                        .insert(id.clone(), ruta_efectiva);
                     continue;
                 }
 
-                let local_cambio = prev_pair.map(|(p_loc, _)| p_loc != loc.sha256).unwrap_or(true);
-                let remoto_cambio = prev_pair.map(|(_, p_rem)| p_rem != rem.sha256).unwrap_or(true);
+                let local_cambio = prev_pair
+                    .as_ref()
+                    .map(|(p_loc, _)| p_loc != &loc.sha256)
+                    .unwrap_or(true);
+                let remoto_cambio = prev_pair
+                    .as_ref()
+                    .map(|(_, p_rem)| p_rem != &rem.sha256)
+                    .unwrap_or(true);
 
                 if local_cambio && !remoto_cambio {
                     // C2: Solo cambió localmente -> subir actualización
@@ -1960,50 +2543,118 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
                         .await?;
                     remoto_por_nombre.insert(rem.drive_file_name.clone(), subido);
 
-                    let (defensor, num_registros) =
-                        leer_meta_planilla(&carpeta_archivos.join(&loc.ruta_relativa));
                     manifest.planillas.insert(
                         id.clone(),
                         EntradaPlanillaNube {
                             id: id.clone(),
-                            ruta_relativa: loc.ruta_relativa.clone(),
+                            ruta_relativa: ruta_efectiva.clone(),
                             sha256: loc.sha256.clone(),
+                            content_hash: loc.content_hash.clone(),
                             drive_file_name: rem.drive_file_name.clone(),
                             actualizada_en: ahora_iso.clone(),
-                            defensor,
-                            num_registros,
+                            defensor: loc.defensor.clone(),
+                            num_registros: loc.registros.len() as u32,
                         },
                     );
                     cfg_drive
                         .hashes_ult_sync
                         .insert(id.clone(), formatear_par_hash(&loc.sha256, &loc.sha256));
+                    cfg_drive.rutas_ult_sync.insert(id.clone(), ruta_efectiva);
                     manifest_modificado = true;
                     res.planillas_subidas += 1;
                 } else if !local_cambio && remoto_cambio {
                     // C3: Solo cambió remotamente -> descargar actualización respaldando copia previa
                     if let Some(meta) = remoto_por_nombre.get(&rem.drive_file_name).cloned() {
                         let bytes = transport.descargar_archivo(&meta.id).await?;
-                        let destino_abs = carpeta_archivos.join(&loc.ruta_relativa);
+                        let destino_abs = carpeta_archivos.join(&ruta_efectiva);
                         let hash_disco = escribir_excel_desde_nube(&destino_abs, &bytes, true)?;
                         cfg_drive
                             .hashes_ult_sync
                             .insert(id.clone(), formatear_par_hash(&hash_disco, &rem.sha256));
+                        cfg_drive.rutas_ult_sync.insert(id.clone(), ruta_efectiva);
                         res.planillas_descargadas += 1;
                     }
                 } else {
-                    // C4: Conflicto simultáneo (cambió local Y cambió remoto con distinto hash).
-                    // Política cero pérdida de datos:
-                    // 1) Respalda la planilla local en `.respaldos/`.
-                    // 2) Descarga la versión remota como copia segura `*_nube_conflicto.xlsx` con ID propio.
-                    // 3) Sube tanto la versión local (en `id`) como la copia de conflicto para convergencia.
-                    let local_abs = carpeta_archivos.join(&loc.ruta_relativa);
-                    let _ = crear_respaldo_en(&local_abs);
-
+                    // C4: Ambos tienen cambios o faltaba baseline: verificar igualdad semántica
+                    // o fusionar fila a fila sin duplicar antes de recurrir a copia de conflicto.
+                    let local_abs = carpeta_archivos.join(&ruta_efectiva);
                     if let Some(meta) = remoto_por_nombre.get(&rem.drive_file_name).cloned() {
                         let bytes_remotos = transport.descargar_archivo(&meta.id).await?;
+                        if let Ok((def_rem, regs_rem)) = leer_planilla_desde_bytes(&bytes_remotos) {
+                            let rem_ch = huella_semantica_planilla(&def_rem, &regs_rem);
+                            if !loc.content_hash.is_empty() && rem_ch == loc.content_hash {
+                                if let Some(m_entry) = manifest.planillas.get_mut(&id) {
+                                    if m_entry.content_hash.is_empty() {
+                                        m_entry.content_hash = rem_ch;
+                                        manifest_modificado = true;
+                                    }
+                                }
+                                cfg_drive.hashes_ult_sync.insert(
+                                    id.clone(),
+                                    formatear_par_hash(&loc.sha256, &rem.sha256),
+                                );
+                                cfg_drive.rutas_ult_sync.insert(id.clone(), ruta_efectiva);
+                                continue;
+                            }
+
+                            if let Some((def_f, filas_f)) = fusionar_planillas_sin_conflicto(
+                                &loc.defensor,
+                                &loc.registros,
+                                &def_rem,
+                                &regs_rem,
+                            ) {
+                                let _ = crear_respaldo_en(&local_abs);
+                                escribir_planilla_fusionada_en(&local_abs, &def_f, &filas_f)?;
+                                let bytes_fusion = fs::read(&local_abs).map_err(|e| {
+                                    format!("No se pudo leer planilla fusionada '{}': {}", ruta_efectiva, e)
+                                })?;
+                                let sha_fusion = sha256_hex(&bytes_fusion);
+                                let (def_fin, regs_fin) = leer_archivo_en(&local_abs)
+                                    .map(|(regs, _, def)| (def, regs))
+                                    .unwrap_or_else(|_| (def_f, Vec::new()));
+                                let ch_fusion = huella_semantica_planilla(&def_fin, &regs_fin);
+
+                                let subido = transport
+                                    .subir_o_actualizar(
+                                        &rem.drive_file_name,
+                                        MIME_XLSX,
+                                        &bytes_fusion,
+                                        Some(meta.id.as_str()),
+                                    )
+                                    .await?;
+                                remoto_por_nombre.insert(rem.drive_file_name.clone(), subido);
+
+                                manifest.planillas.insert(
+                                    id.clone(),
+                                    EntradaPlanillaNube {
+                                        id: id.clone(),
+                                        ruta_relativa: ruta_efectiva.clone(),
+                                        sha256: sha_fusion.clone(),
+                                        content_hash: ch_fusion,
+                                        drive_file_name: rem.drive_file_name.clone(),
+                                        actualizada_en: ahora_iso.clone(),
+                                        defensor: def_fin,
+                                        num_registros: regs_fin.len() as u32,
+                                    },
+                                );
+                                cfg_drive.hashes_ult_sync.insert(
+                                    id.clone(),
+                                    formatear_par_hash(&sha_fusion, &sha_fusion),
+                                );
+                                cfg_drive.rutas_ult_sync.insert(id.clone(), ruta_efectiva);
+                                manifest_modificado = true;
+                                res.planillas_fusionadas += 1;
+                                res.planillas_subidas += 1;
+                                continue;
+                            }
+                        }
+
+                        // Conflicto real en la misma fila / distinto defensor / >100 filas:
+                        // Política cero pérdida de datos con copia segura `*_nube_conflicto.xlsx`
+                        let _ = crear_respaldo_en(&local_abs);
                         let conflicto_rel = ruta_alternativa_conflicto(
                             carpeta_archivos,
-                            &loc.ruta_relativa,
+                            &ruta_efectiva,
                             "nube_conflicto",
                         );
                         let conflicto_abs = carpeta_archivos.join(&conflicto_rel);
@@ -2026,7 +2677,10 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
                             .await?;
                         remoto_por_nombre.insert(conflicto_drive_name.clone(), subido_conf);
 
-                        let (def_conf, num_conf) = leer_meta_planilla(&conflicto_abs);
+                        let (def_conf, regs_conf) = leer_archivo_en(&conflicto_abs)
+                            .map(|(r, _, d)| (d, r))
+                            .unwrap_or_else(|_| (String::new(), Vec::new()));
+                        let ch_conf = huella_semantica_planilla(&def_conf, &regs_conf);
                         reg.ids_por_ruta
                             .insert(conflicto_rel.clone(), conflicto_id.clone());
                         reg_modificado = true;
@@ -2037,18 +2691,20 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
                             conflicto_id.clone(),
                             EntradaPlanillaNube {
                                 id: conflicto_id.clone(),
-                                ruta_relativa: conflicto_rel,
+                                ruta_relativa: conflicto_rel.clone(),
                                 sha256: hash_conflicto_disco.clone(),
+                                content_hash: ch_conf,
                                 drive_file_name: conflicto_drive_name,
                                 actualizada_en: ahora_iso.clone(),
                                 defensor: def_conf,
-                                num_registros: num_conf,
+                                num_registros: regs_conf.len() as u32,
                             },
                         );
                         cfg_drive.hashes_ult_sync.insert(
-                            conflicto_id,
+                            conflicto_id.clone(),
                             formatear_par_hash(&hash_conflicto_disco, &hash_conflicto_disco),
                         );
+                        cfg_drive.rutas_ult_sync.insert(conflicto_id, conflicto_rel);
                     }
 
                     // Actualizar la planilla principal `id` con la versión local
@@ -2065,22 +2721,23 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
                         .await?;
                     remoto_por_nombre.insert(rem.drive_file_name.clone(), subido_local);
 
-                    let (defensor, num_registros) = leer_meta_planilla(&local_abs);
                     manifest.planillas.insert(
                         id.clone(),
                         EntradaPlanillaNube {
                             id: id.clone(),
-                            ruta_relativa: loc.ruta_relativa.clone(),
+                            ruta_relativa: ruta_efectiva.clone(),
                             sha256: loc.sha256.clone(),
+                            content_hash: loc.content_hash.clone(),
                             drive_file_name: rem.drive_file_name.clone(),
                             actualizada_en: ahora_iso.clone(),
-                            defensor,
-                            num_registros,
+                            defensor: loc.defensor.clone(),
+                            num_registros: loc.registros.len() as u32,
                         },
                     );
                     cfg_drive
                         .hashes_ult_sync
                         .insert(id.clone(), formatear_par_hash(&loc.sha256, &loc.sha256));
+                    cfg_drive.rutas_ult_sync.insert(id.clone(), ruta_efectiva);
                     manifest_modificado = true;
                     res.conflictos_respaldados += 1;
                 }
@@ -2090,10 +2747,136 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
         }
     }
 
-    // 3.4 Fusión de orden y colores de carpetas
+    // 3.4 Carpetas bidireccionales, propagación de eliminaciones, orden y colores
+    let mut carpetas_vivas_por_planillas: HashSet<String> = HashSet::new();
+    for ruta_p in &rutas_activas {
+        agregar_prefijos_carpeta(ruta_p, &mut carpetas_vivas_por_planillas);
+    }
+    for entry in manifest.planillas.values() {
+        agregar_prefijos_carpeta(&entry.ruta_relativa, &mut carpetas_vivas_por_planillas);
+    }
+
+    for viva in &carpetas_vivas_por_planillas {
+        if reg.carpetas_eliminadas.remove(viva).is_some() {
+            reg_modificado = true;
+        }
+        if manifest.carpetas_eliminadas.remove(viva).is_some() {
+            manifest_modificado = true;
+        }
+    }
+
+    let mut carpetas_locales_limpias: BTreeSet<String> = BTreeSet::new();
+    for c in &carpetas_locales {
+        if let Ok(limpia) = sanitizar_ruta_carpeta(c) {
+            carpetas_locales_limpias.insert(limpia);
+        }
+    }
+
+    // Revivir carpeta si el usuario la recreó localmente después de una sincronización previa
+    let carpetas_tombstone: Vec<(String, String)> = manifest
+        .carpetas_eliminadas
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (c_del, ts_del) in carpetas_tombstone {
+        if carpetas_locales_limpias.contains(&c_del)
+            && !cfg_drive.carpetas_ult_sync.contains(&c_del)
+            && !cfg_drive.ultima_sincronizacion.is_empty()
+            && timestamp_es_mayor(&cfg_drive.ultima_sincronizacion, &ts_del)
+        {
+            manifest.carpetas_eliminadas.remove(&c_del);
+            reg.carpetas_eliminadas.remove(&c_del);
+            manifest_modificado = true;
+            reg_modificado = true;
+        }
+    }
+
+    // Eliminar de más profunda a raíz las carpetas vacías cubiertas por tombstone
+    let mut a_borrar_disco: Vec<String> = manifest
+        .carpetas_eliminadas
+        .keys()
+        .filter(|c| !carpetas_vivas_por_planillas.contains(*c))
+        .cloned()
+        .collect();
+    a_borrar_disco.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    let mut eliminadas_sin_planillas: HashSet<String> = HashSet::new();
+    for c_del in &a_borrar_disco {
+        let dir = carpeta_archivos.join(c_del);
+        if dir.is_dir() && carpeta_esta_vacia_de_planillas_en(&dir) && fs::remove_dir_all(&dir).is_ok() {
+            carpetas_locales_limpias.remove(c_del);
+        }
+        eliminadas_sin_planillas.insert(c_del.clone());
+    }
+
+    let len_man_carp_antes = manifest.carpetas.len();
+    manifest
+        .carpetas
+        .retain(|c| !eliminadas_sin_planillas.contains(c));
+    if manifest.carpetas.len() != len_man_carp_antes {
+        manifest_modificado = true;
+    }
+    let len_man_ord_antes = manifest.orden_carpetas.len();
+    manifest
+        .orden_carpetas
+        .retain(|c| !eliminadas_sin_planillas.contains(c));
+    if manifest.orden_carpetas.len() != len_man_ord_antes {
+        manifest_modificado = true;
+    }
+    let len_man_col_antes = manifest.colores_carpetas.len();
+    manifest
+        .colores_carpetas
+        .retain(|k, _| !eliminadas_sin_planillas.contains(k));
+    if manifest.colores_carpetas.len() != len_man_col_antes {
+        manifest_modificado = true;
+    }
+    let len_reg_ord_antes = reg.orden_carpetas.len();
+    reg.orden_carpetas
+        .retain(|c| !eliminadas_sin_planillas.contains(c));
+    if reg.orden_carpetas.len() != len_reg_ord_antes {
+        reg_modificado = true;
+    }
+    let len_reg_col_antes = reg.colores_carpetas.len();
+    reg.colores_carpetas
+        .retain(|k, _| !eliminadas_sin_planillas.contains(k));
+    if reg.colores_carpetas.len() != len_reg_col_antes {
+        reg_modificado = true;
+    }
+
+    let mut set_carpetas: BTreeSet<String> = BTreeSet::new();
+    for c in &carpetas_locales_limpias {
+        if !eliminadas_sin_planillas.contains(c) {
+            set_carpetas.insert(c.clone());
+        }
+    }
+    for c in &manifest.carpetas {
+        if let Ok(limpia) = sanitizar_ruta_carpeta(c) {
+            if eliminadas_sin_planillas.contains(&limpia) {
+                continue;
+            }
+            let dir = carpeta_archivos.join(&limpia);
+            if !dir.exists() {
+                fs::create_dir_all(&dir).map_err(|e| {
+                    format!("No se pudo crear carpeta sincronizada '{}': {}", limpia, e)
+                })?;
+                res.carpetas_creadas += 1;
+            }
+            set_carpetas.insert(limpia);
+        }
+    }
+    for viva in &carpetas_vivas_por_planillas {
+        set_carpetas.insert(viva.clone());
+    }
+    let carpetas_unificadas: Vec<String> = set_carpetas.iter().cloned().collect();
+    if manifest.carpetas != carpetas_unificadas {
+        manifest.carpetas = carpetas_unificadas;
+        manifest_modificado = true;
+    }
+    cfg_drive.carpetas_ult_sync = set_carpetas;
+
     for item in &manifest.orden_carpetas {
         if let Ok(limpia) = sanitizar_ruta_carpeta(item) {
-            if !reg.orden_carpetas.contains(&limpia) {
+            if !eliminadas_sin_planillas.contains(&limpia) && !reg.orden_carpetas.contains(&limpia) {
                 reg.orden_carpetas.push(limpia);
                 reg_modificado = true;
             }
@@ -2101,7 +2884,9 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
     }
     for item in &reg.orden_carpetas {
         if let Ok(limpia) = sanitizar_ruta_carpeta(item) {
-            if !manifest.orden_carpetas.contains(&limpia) {
+            if !eliminadas_sin_planillas.contains(&limpia)
+                && !manifest.orden_carpetas.contains(&limpia)
+            {
                 manifest.orden_carpetas.push(limpia);
                 manifest_modificado = true;
             }
@@ -2112,7 +2897,10 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
         if let (Ok(limpia), Ok(color_ok)) =
             (sanitizar_ruta_carpeta(carpeta), validar_color_carpeta(color))
         {
-            if !color_ok.is_empty() && !reg.colores_carpetas.contains_key(&limpia) {
+            if !color_ok.is_empty()
+                && !eliminadas_sin_planillas.contains(&limpia)
+                && !reg.colores_carpetas.contains_key(&limpia)
+            {
                 reg.colores_carpetas.insert(limpia, color_ok);
                 reg_modificado = true;
             }
@@ -2122,7 +2910,10 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
         if let (Ok(limpia), Ok(color_ok)) =
             (sanitizar_ruta_carpeta(carpeta), validar_color_carpeta(color))
         {
-            if !color_ok.is_empty() && manifest.colores_carpetas.get(&limpia) != Some(&color_ok) {
+            if !color_ok.is_empty()
+                && !eliminadas_sin_planillas.contains(&limpia)
+                && manifest.colores_carpetas.get(&limpia) != Some(&color_ok)
+            {
                 manifest.colores_carpetas.insert(limpia, color_ok);
                 manifest_modificado = true;
             }
@@ -2170,7 +2961,12 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
     if reg_modificado {
         guardar_registro_estadisticas_en(carpeta_archivos, &reg)?;
     }
-    if res.planillas_descargadas > 0 || res.conflictos_respaldados > 0 {
+    if res.planillas_descargadas > 0
+        || res.conflictos_respaldados > 0
+        || res.planillas_fusionadas > 0
+        || res.planillas_renombradas > 0
+        || res.planillas_eliminadas > 0
+    {
         invalidar_priors_en(carpeta_archivos);
     }
 
@@ -2238,6 +3034,9 @@ pub async fn sincronizar_con_transporte_en<T: SyncTransport>(
 
     res.sin_cambios = res.planillas_subidas == 0
         && res.planillas_descargadas == 0
+        && res.planillas_fusionadas == 0
+        && res.planillas_renombradas == 0
+        && res.planillas_eliminadas == 0
         && res.conflictos_respaldados == 0
         && res.carpetas_creadas == 0
         && res.resumenes_fusionados == 0
@@ -2347,6 +3146,7 @@ pub async fn sincronizar_google_drive() -> Result<ResultadoDriveSync, String> {
 mod tests {
     use super::*;
     use crate::aprendizaje::ReglaAprendida;
+    use crate::excel::listar_archivos_en;
     use crate::models::AudienciaInput;
     use crate::uso_catalogos::{registrar_delta_audiencia_en, NOMBRE_ARCHIVO_USO};
     use std::sync::Arc;
@@ -2652,10 +3452,18 @@ mod tests {
         let _ = fs::remove_dir_all(&cel);
     }
 
+    fn modificar_fila1_juzgado_prueba(ruta: &Path, nuevo_juzgado: &str) {
+        let mut book = umya_spreadsheet::reader::xlsx::read(ruta).unwrap();
+        let ws = book.get_sheet_mut(&0).unwrap();
+        ws.get_cell_mut((6, 11)).set_value_string(nuevo_juzgado);
+        umya_spreadsheet::writer::xlsx::write(&book, ruta).unwrap();
+        invalidar_cache(ruta);
+    }
+
     #[tokio::test]
-    async fn test_sync_conflicto_simultaneo_preserva_ambas_versiones_sin_perdida() {
-        let pc = preparar_entorno("conf_pc");
-        let cel = preparar_entorno("conf_cel");
+    async fn test_sync_edicion_concurrente_filas_distintas_fusiona_sin_duplicar_excel() {
+        let pc = preparar_entorno("merge_pc");
+        let cel = preparar_entorno("merge_cel");
         let cloud = MockSyncTransport::default();
 
         let pc_arch = pc.join("archivos");
@@ -2696,7 +3504,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Edición concurrente SIN sincronizar entre ambos:
+        // Edición concurrente de FILAS DISTINTAS:
         // PC agrega RAD-EDIT-PC y sincroniza primero
         agregar_segunda_audiencia_prueba(&pc_arch.join(rel), "RAD-EDIT-PC", "12/11/2026");
         let r_pc = sincronizar_con_transporte_en(
@@ -2711,8 +3519,119 @@ mod tests {
         .unwrap();
         assert_eq!(r_pc.planillas_subidas, 1);
 
-        // Celular agrega RAD-EDIT-CEL sobre la misma planilla y ahora sincroniza -> CONFLICTO
+        // Celular agrega RAD-EDIT-CEL y sincroniza -> debe FUSIONAR en 1 solo Excel sin duplicar
         agregar_segunda_audiencia_prueba(&cel_arch.join(rel), "RAD-EDIT-CEL", "13/11/2026");
+        let r_cel = sincronizar_con_transporte_en(
+            &cloud,
+            &cel_arch,
+            &cel_cfg,
+            &cel_uso,
+            &cel_mem,
+            &mut settings_cel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_cel.planillas_fusionadas, 1);
+        assert_eq!(r_cel.conflictos_respaldados, 0);
+        assert!(!cel_arch.join("Audiencias_Compartidas_nube_conflicto.xlsx").exists());
+
+        let (regs_cel, _, _) = leer_archivo_en(&cel_arch.join(rel)).unwrap();
+        assert_eq!(regs_cel.len(), 3);
+        assert!(regs_cel.iter().any(|r| r.radicado == "RAD-BASE-1"));
+        assert!(regs_cel.iter().any(|r| r.radicado == "RAD-EDIT-PC"));
+        assert!(regs_cel.iter().any(|r| r.radicado == "RAD-EDIT-CEL"));
+
+        // PC sincroniza y recibe la planilla fusionada sin crear copias extra
+        let r_pc_2 = sincronizar_con_transporte_en(
+            &cloud,
+            &pc_arch,
+            &pc_cfg,
+            &pc_uso,
+            &pc_mem,
+            &mut settings_pc,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_pc_2.planillas_descargadas, 1);
+        assert_eq!(r_pc_2.conflictos_respaldados, 0);
+        assert_eq!(listar_archivos_en(&pc_arch).unwrap(), vec![rel.to_string()]);
+        let (regs_pc, _, _) = leer_archivo_en(&pc_arch.join(rel)).unwrap();
+        assert_eq!(regs_pc.len(), 3);
+
+        // Idempotencia tras convergencia
+        let r_cel_2 = sincronizar_con_transporte_en(
+            &cloud,
+            &cel_arch,
+            &cel_cfg,
+            &cel_uso,
+            &cel_mem,
+            &mut settings_cel,
+        )
+        .await
+        .unwrap();
+        assert!(r_cel_2.sin_cambios, "r_cel_2={:?}", r_cel_2);
+
+        let _ = fs::remove_dir_all(&pc);
+        let _ = fs::remove_dir_all(&cel);
+    }
+
+    #[tokio::test]
+    async fn test_sync_conflicto_real_misma_fila_respalda_sin_perdida() {
+        let pc = preparar_entorno("conf_pc");
+        let cel = preparar_entorno("conf_cel");
+        let cloud = MockSyncTransport::default();
+
+        let pc_arch = pc.join("archivos");
+        let pc_cfg = pc.join("config/drive_sync.json");
+        let pc_uso = pc.join("config").join(NOMBRE_ARCHIVO_USO);
+        let pc_mem = pc.join("config/ia_aprendizaje.json");
+
+        let cel_arch = cel.join("archivos");
+        let cel_cfg = cel.join("config/drive_sync.json");
+        let cel_uso = cel.join("config").join(NOMBRE_ARCHIVO_USO);
+        let cel_mem = cel.join("config/ia_aprendizaje.json");
+
+        let mut settings_pc = AppSettings::default();
+        let mut settings_cel = AppSettings::default();
+
+        let rel = "Audiencias_Compartidas.xlsx";
+        crear_planilla_prueba(&pc_arch.join(rel), "Ana Pérez", "RAD-BASE-1", "01/11/2026");
+
+        sincronizar_con_transporte_en(
+            &cloud,
+            &pc_arch,
+            &pc_cfg,
+            &pc_uso,
+            &pc_mem,
+            &mut settings_pc,
+        )
+        .await
+        .unwrap();
+        sincronizar_con_transporte_en(
+            &cloud,
+            &cel_arch,
+            &cel_cfg,
+            &cel_uso,
+            &cel_mem,
+            &mut settings_cel,
+        )
+        .await
+        .unwrap();
+
+        // Edición contradictoria sobre la MISMA audiencia (RAD-BASE-1, 01/11/2026, 09:00)
+        modificar_fila1_juzgado_prueba(&pc_arch.join(rel), "Juzgado 1 Penal Municipal");
+        sincronizar_con_transporte_en(
+            &cloud,
+            &pc_arch,
+            &pc_cfg,
+            &pc_uso,
+            &pc_mem,
+            &mut settings_pc,
+        )
+        .await
+        .unwrap();
+
+        modificar_fila1_juzgado_prueba(&cel_arch.join(rel), "Juzgado 4 Penal del Circuito");
         let r_cel = sincronizar_con_transporte_en(
             &cloud,
             &cel_arch,
@@ -2725,18 +3644,18 @@ mod tests {
         .unwrap();
         assert_eq!(r_cel.conflictos_respaldados, 1);
 
-        // Verificar que en Celular NO se perdió NINGUNA audiencia:
-        // - La planilla original conserva RAD-EDIT-CEL
-        // - La copia `*_nube_conflicto.xlsx` conserva RAD-EDIT-PC
         let (regs_local, _, _) = leer_archivo_en(&cel_arch.join(rel)).unwrap();
-        assert!(regs_local.iter().any(|r| r.radicado == "RAD-EDIT-CEL"));
+        assert!(regs_local
+            .iter()
+            .any(|r| r.juzgado == "Juzgado 4 Penal del Circuito"));
 
         let copia_conflicto = cel_arch.join("Audiencias_Compartidas_nube_conflicto.xlsx");
         assert!(copia_conflicto.exists());
         let (regs_remoto, _, _) = leer_archivo_en(&copia_conflicto).unwrap();
-        assert!(regs_remoto.iter().any(|r| r.radicado == "RAD-EDIT-PC"));
+        assert!(regs_remoto
+            .iter()
+            .any(|r| r.juzgado == "Juzgado 1 Penal Municipal"));
 
-        // Una 2.ª vuelta inmediata en Celular debe ser idempotente (cero conflictos extra)
         let r_cel_2 = sincronizar_con_transporte_en(
             &cloud,
             &cel_arch,
@@ -2752,6 +3671,428 @@ mod tests {
 
         let _ = fs::remove_dir_all(&pc);
         let _ = fs::remove_dir_all(&cel);
+    }
+
+    #[tokio::test]
+    async fn test_sync_misma_ruta_distintos_ids_adopta_id_sin_duplicar() {
+        let pc = preparar_entorno("adopt_pc");
+        let cel = preparar_entorno("adopt_cel");
+        let cloud = MockSyncTransport::default();
+
+        let pc_arch = pc.join("archivos");
+        let pc_cfg = pc.join("config/drive_sync.json");
+        let pc_uso = pc.join("config").join(NOMBRE_ARCHIVO_USO);
+        let pc_mem = pc.join("config/ia_aprendizaje.json");
+
+        let cel_arch = cel.join("archivos");
+        let cel_cfg = cel.join("config/drive_sync.json");
+        let cel_uso = cel.join("config").join(NOMBRE_ARCHIVO_USO);
+        let cel_mem = cel.join("config/ia_aprendizaje.json");
+
+        let mut settings_pc = AppSettings::default();
+        let mut settings_cel = AppSettings::default();
+
+        let rel = "2026/Ana_Noviembre_2026.xlsx";
+        // Ambos dispositivos ya tenían la misma planilla creada por separado (IDs distintos)
+        crear_planilla_prueba(&pc_arch.join(rel), "Ana Pérez", "RAD-001", "01/11/2026");
+        crear_planilla_prueba(&cel_arch.join(rel), "Ana Pérez", "RAD-001", "01/11/2026");
+        // Forzar IDs locales distintos preexistentes en `.lokus_estadisticas.json`
+        let mut reg_pc = cargar_registro_estadisticas_en(&pc_arch);
+        reg_pc
+            .ids_por_ruta
+            .insert(rel.to_string(), "pl-pc-orig".to_string());
+        guardar_registro_estadisticas_en(&pc_arch, &reg_pc).unwrap();
+        let mut reg_cel = cargar_registro_estadisticas_en(&cel_arch);
+        reg_cel
+            .ids_por_ruta
+            .insert(rel.to_string(), "pl-cel-local".to_string());
+        guardar_registro_estadisticas_en(&cel_arch, &reg_cel).unwrap();
+
+        // PC sincroniza primero -> sube `pl-pc-orig`
+        sincronizar_con_transporte_en(
+            &cloud,
+            &pc_arch,
+            &pc_cfg,
+            &pc_uso,
+            &pc_mem,
+            &mut settings_pc,
+        )
+        .await
+        .unwrap();
+
+        // Celular sincroniza por primera vez -> debe adoptar `pl-pc-orig` SIN crear conflicto
+        let r_cel = sincronizar_con_transporte_en(
+            &cloud,
+            &cel_arch,
+            &cel_cfg,
+            &cel_uso,
+            &cel_mem,
+            &mut settings_cel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_cel.conflictos_respaldados, 0);
+        assert_eq!(r_cel.planillas_descargadas, 0);
+        assert_eq!(r_cel.planillas_subidas, 0);
+        assert_eq!(listar_archivos_en(&cel_arch).unwrap(), vec![rel.to_string()]);
+
+        let reg_cel_despues = cargar_registro_estadisticas_en(&cel_arch);
+        assert_eq!(
+            reg_cel_despues.ids_por_ruta.get(rel).map(String::as_str),
+            Some("pl-pc-orig")
+        );
+
+        let _ = fs::remove_dir_all(&pc);
+        let _ = fs::remove_dir_all(&cel);
+    }
+
+    #[tokio::test]
+    async fn test_sync_reconectar_drive_sin_hashes_no_duplica_por_zip_saneado() {
+        let pc = preparar_entorno("recon_pc");
+        let cel = preparar_entorno("recon_cel");
+        let cloud = MockSyncTransport::default();
+
+        let pc_arch = pc.join("archivos");
+        let pc_cfg = pc.join("config/drive_sync.json");
+        let pc_uso = pc.join("config").join(NOMBRE_ARCHIVO_USO);
+        let pc_mem = pc.join("config/ia_aprendizaje.json");
+
+        let cel_arch = cel.join("archivos");
+        let cel_cfg = cel.join("config/drive_sync.json");
+        let cel_uso = cel.join("config").join(NOMBRE_ARCHIVO_USO);
+        let cel_mem = cel.join("config/ia_aprendizaje.json");
+
+        let mut settings_pc = AppSettings::default();
+        let mut settings_cel = AppSettings::default();
+
+        let rel = "Planilla_Reconexion.xlsx";
+        crear_planilla_prueba(&pc_arch.join(rel), "Luis Díaz", "RAD-777", "05/11/2026");
+
+        sincronizar_con_transporte_en(
+            &cloud,
+            &pc_arch,
+            &pc_cfg,
+            &pc_uso,
+            &pc_mem,
+            &mut settings_pc,
+        )
+        .await
+        .unwrap();
+        sincronizar_con_transporte_en(
+            &cloud,
+            &cel_arch,
+            &cel_cfg,
+            &cel_uso,
+            &cel_mem,
+            &mut settings_cel,
+        )
+        .await
+        .unwrap();
+
+        // Simular desconexión/re-vinculación en Celular (borra hashes_ult_sync) + resaneamiento ZIP local
+        let _ = fs::remove_file(&cel_cfg);
+        sanear_archivo_excel_en(&cel_arch.join(rel));
+
+        let r_recon = sincronizar_con_transporte_en(
+            &cloud,
+            &cel_arch,
+            &cel_cfg,
+            &cel_uso,
+            &cel_mem,
+            &mut settings_cel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_recon.conflictos_respaldados, 0);
+        assert_eq!(listar_archivos_en(&cel_arch).unwrap(), vec![rel.to_string()]);
+
+        let _ = fs::remove_dir_all(&pc);
+        let _ = fs::remove_dir_all(&cel);
+    }
+
+    #[tokio::test]
+    async fn test_sync_renombrar_y_mover_planilla_se_propaga_sin_duplicar() {
+        let pc = preparar_entorno("ren_pc");
+        let cel = preparar_entorno("ren_cel");
+        let cloud = MockSyncTransport::default();
+
+        let pc_arch = pc.join("archivos");
+        let pc_cfg = pc.join("config/drive_sync.json");
+        let pc_uso = pc.join("config").join(NOMBRE_ARCHIVO_USO);
+        let pc_mem = pc.join("config/ia_aprendizaje.json");
+
+        let cel_arch = cel.join("archivos");
+        let cel_cfg = cel.join("config/drive_sync.json");
+        let cel_uso = cel.join("config").join(NOMBRE_ARCHIVO_USO);
+        let cel_mem = cel.join("config/ia_aprendizaje.json");
+
+        let mut settings_pc = AppSettings::default();
+        let mut settings_cel = AppSettings::default();
+
+        let rel_orig = "Borrador.xlsx";
+        let rel_nuevo = "2026/Oficial_Noviembre.xlsx";
+        crear_planilla_prueba(&pc_arch.join(rel_orig), "Sofía Ruiz", "RAD-300", "08/11/2026");
+
+        sincronizar_con_transporte_en(
+            &cloud,
+            &pc_arch,
+            &pc_cfg,
+            &pc_uso,
+            &pc_mem,
+            &mut settings_pc,
+        )
+        .await
+        .unwrap();
+        sincronizar_con_transporte_en(
+            &cloud,
+            &cel_arch,
+            &cel_cfg,
+            &cel_uso,
+            &cel_mem,
+            &mut settings_cel,
+        )
+        .await
+        .unwrap();
+
+        // PC renombra y mueve la planilla a una carpeta
+        let moved = crate::excel::renombrar_archivo_en(
+            &pc_arch,
+            rel_orig,
+            "Oficial_Noviembre",
+            Some("2026"),
+        )
+        .unwrap();
+        assert_eq!(moved, rel_nuevo);
+
+        let r_pc = sincronizar_con_transporte_en(
+            &cloud,
+            &pc_arch,
+            &pc_cfg,
+            &pc_uso,
+            &pc_mem,
+            &mut settings_pc,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_pc.planillas_renombradas, 1);
+
+        // Celular sincroniza y debe mover `Borrador.xlsx` -> `2026/Oficial_Noviembre.xlsx`
+        let r_cel = sincronizar_con_transporte_en(
+            &cloud,
+            &cel_arch,
+            &cel_cfg,
+            &cel_uso,
+            &cel_mem,
+            &mut settings_cel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_cel.planillas_renombradas, 1);
+        assert_eq!(listar_archivos_en(&cel_arch).unwrap(), vec![rel_nuevo.to_string()]);
+        assert!(!cel_arch.join(rel_orig).exists());
+
+        let _ = fs::remove_dir_all(&pc);
+        let _ = fs::remove_dir_all(&cel);
+    }
+
+    #[tokio::test]
+    async fn test_sync_eliminar_planilla_y_carpeta_se_propaga_y_edicion_gana() {
+        let pc = preparar_entorno("del_pc");
+        let cel = preparar_entorno("del_cel");
+        let cloud = MockSyncTransport::default();
+
+        let pc_arch = pc.join("archivos");
+        let pc_cfg = pc.join("config/drive_sync.json");
+        let pc_uso = pc.join("config").join(NOMBRE_ARCHIVO_USO);
+        let pc_mem = pc.join("config/ia_aprendizaje.json");
+
+        let cel_arch = cel.join("archivos");
+        let cel_cfg = cel.join("config/drive_sync.json");
+        let cel_uso = cel.join("config").join(NOMBRE_ARCHIVO_USO);
+        let cel_mem = cel.join("config/ia_aprendizaje.json");
+
+        let mut settings_pc = AppSettings::default();
+        let mut settings_cel = AppSettings::default();
+
+        let rel_borrar = "2026/Temp_Para_Borrar.xlsx";
+        let rel_editar = "Planilla_Editada_VS_Borrada.xlsx";
+        crear_planilla_prueba(&pc_arch.join(rel_borrar), "Ana", "RAD-DEL", "01/11/2026");
+        crear_planilla_prueba(&pc_arch.join(rel_editar), "Ana", "RAD-ED", "02/11/2026");
+
+        sincronizar_con_transporte_en(
+            &cloud,
+            &pc_arch,
+            &pc_cfg,
+            &pc_uso,
+            &pc_mem,
+            &mut settings_pc,
+        )
+        .await
+        .unwrap();
+        sincronizar_con_transporte_en(
+            &cloud,
+            &cel_arch,
+            &cel_cfg,
+            &cel_uso,
+            &cel_mem,
+            &mut settings_cel,
+        )
+        .await
+        .unwrap();
+
+        // 1) PC elimina la carpeta "2026" con su planilla -> debe propagarse a Celular sin resucitarla
+        crate::excel::eliminar_carpeta_con_opciones_en(&pc_arch, "2026", true, false).unwrap();
+
+        // 2) PC elimina `rel_editar`, pero Celular la edita DESPUÉS -> la edición en Celular debe ganar
+        crate::excel::eliminar_archivo_en(&pc_arch, rel_editar, false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        agregar_segunda_audiencia_prueba(&cel_arch.join(rel_editar), "RAD-ED-NUEVA", "03/11/2026");
+
+        let r_pc = sincronizar_con_transporte_en(
+            &cloud,
+            &pc_arch,
+            &pc_cfg,
+            &pc_uso,
+            &pc_mem,
+            &mut settings_pc,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_pc.planillas_eliminadas, 2);
+
+        let r_cel = sincronizar_con_transporte_en(
+            &cloud,
+            &cel_arch,
+            &cel_cfg,
+            &cel_uso,
+            &cel_mem,
+            &mut settings_cel,
+        )
+        .await
+        .unwrap();
+        // `rel_borrar` y su carpeta "2026" se eliminan en Celular; `rel_editar` sobrevive con su edición
+        assert_eq!(r_cel.planillas_eliminadas, 1);
+        assert_eq!(r_cel.planillas_subidas, 1);
+        assert!(!cel_arch.join(rel_borrar).exists());
+        assert!(!cel_arch.join("2026").exists());
+        assert_eq!(
+            listar_archivos_en(&cel_arch).unwrap(),
+            vec![rel_editar.to_string()]
+        );
+
+        // PC sincroniza y recupera la edición ganadora sin resucitar "2026"
+        sincronizar_con_transporte_en(
+            &cloud,
+            &pc_arch,
+            &pc_cfg,
+            &pc_uso,
+            &pc_mem,
+            &mut settings_pc,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            listar_archivos_en(&pc_arch).unwrap(),
+            vec![rel_editar.to_string()]
+        );
+        assert!(!pc_arch.join("2026").exists());
+
+        let _ = fs::remove_dir_all(&pc);
+        let _ = fs::remove_dir_all(&cel);
+    }
+
+    #[tokio::test]
+    async fn test_sync_autolimpieza_duplicados_existentes_en_manifiesto() {
+        let pc = preparar_entorno("dedup_pc");
+        let cloud = MockSyncTransport::default();
+
+        let pc_arch = pc.join("archivos");
+        let pc_cfg = pc.join("config/drive_sync.json");
+        let pc_uso = pc.join("config").join(NOMBRE_ARCHIVO_USO);
+        let pc_mem = pc.join("config/ia_aprendizaje.json");
+        let mut settings_pc = AppSettings::default();
+
+        let rel = "Audiencia_Repetida.xlsx";
+        let abs = pc_arch.join(rel);
+        crear_planilla_prueba(&abs, "Carlos Mendoza", "RAD-DUP", "10/11/2026");
+        let bytes = fs::read(&abs).unwrap();
+        let sha = sha256_hex(&bytes);
+
+        let mut reg = cargar_registro_estadisticas_en(&pc_arch);
+        reg.ids_por_ruta
+            .insert(rel.to_string(), "pl-canon".to_string());
+        guardar_registro_estadisticas_en(&pc_arch, &reg).unwrap();
+
+        // Sembrar en Drive un manifiesto heredado con DOS IDs para la misma ruta y contenido
+        cloud
+            .subir_o_actualizar("planilla_pl-canon.xlsx", MIME_XLSX, &bytes, None)
+            .await
+            .unwrap();
+        cloud
+            .subir_o_actualizar("planilla_pl-fantasma.xlsx", MIME_XLSX, &bytes, None)
+            .await
+            .unwrap();
+
+        let mut man = ManifiestoSyncNube::default();
+        man.planillas.insert(
+            "pl-canon".into(),
+            EntradaPlanillaNube {
+                id: "pl-canon".into(),
+                ruta_relativa: rel.into(),
+                sha256: sha.clone(),
+                content_hash: String::new(),
+                drive_file_name: "planilla_pl-canon.xlsx".into(),
+                actualizada_en: "2026-12-01T10:00:00Z".into(),
+                defensor: "Carlos Mendoza".into(),
+                num_registros: 1,
+            },
+        );
+        man.planillas.insert(
+            "pl-fantasma".into(),
+            EntradaPlanillaNube {
+                id: "pl-fantasma".into(),
+                ruta_relativa: rel.into(),
+                sha256: sha,
+                content_hash: String::new(),
+                drive_file_name: "planilla_pl-fantasma.xlsx".into(),
+                actualizada_en: "2026-12-01T09:00:00Z".into(),
+                defensor: "Carlos Mendoza".into(),
+                num_registros: 1,
+            },
+        );
+        let bytes_man = serde_json::to_vec(&man).unwrap();
+        cloud
+            .subir_o_actualizar(NOMBRE_MANIFIESTO_NUBE, MIME_JSON, &bytes_man, None)
+            .await
+            .unwrap();
+
+        let r = sincronizar_con_transporte_en(
+            &cloud,
+            &pc_arch,
+            &pc_cfg,
+            &pc_uso,
+            &pc_mem,
+            &mut settings_pc,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.conflictos_respaldados, 0);
+        assert_eq!(r.planillas_descargadas, 0);
+        assert_eq!(listar_archivos_en(&pc_arch).unwrap(), vec![rel.to_string()]);
+
+        // Comprobar que el manifiesto en Drive ya no contiene `pl-fantasma` ni su archivo remoto
+        let remotos = cloud.listar_archivos().await.unwrap();
+        assert!(!remotos.iter().any(|f| f.name == "planilla_pl-fantasma.xlsx"));
+        let man_meta = remotos
+            .iter()
+            .find(|f| f.name == NOMBRE_MANIFIESTO_NUBE)
+            .unwrap();
+        let man_final: ManifiestoSyncNube =
+            serde_json::from_slice(&cloud.descargar_archivo(&man_meta.id).await.unwrap()).unwrap();
+        assert_eq!(man_final.planillas.len(), 1);
+        assert!(man_final.planillas.contains_key("pl-canon"));
+
+        let _ = fs::remove_dir_all(&pc);
     }
 
     #[test]

@@ -6905,7 +6905,7 @@ fn compactar_colecciones_memoria(memoria: &mut MemoriaAprendizaje) {
     compactar_inactivos_hechos_en(&mut memoria.hechos_semanticos);
 }
 
-fn guardar_memoria_en(ruta: &Path, memoria: &MemoriaAprendizaje) -> Result<(), String> {
+pub fn guardar_memoria_en(ruta: &Path, memoria: &MemoriaAprendizaje) -> Result<(), String> {
     if let Some(parent) = ruta.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("No se pudo crear la carpeta de aprendizaje de IA: {}", e))?;
@@ -8506,6 +8506,13 @@ pub fn evaluar_y_preparar_consolidacion_en(
     }
     let telemetria = res?;
     preparar_lote_desde_memoria(&memoria, &telemetria.ambito.clone(), telemetria, false, &[])
+}
+
+pub fn evaluar_y_preparar_consolidacion_ia_en(
+    ruta: &Path,
+    defensor: Option<&str>,
+) -> Option<LoteConsolidacion> {
+    evaluar_y_preparar_consolidacion_en(ruta, defensor)
 }
 
 pub fn evaluar_y_preparar_consolidacion_ia(defensor: Option<&str>) -> Option<LoteConsolidacion> {

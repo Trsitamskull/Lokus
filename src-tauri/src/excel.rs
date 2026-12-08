@@ -293,6 +293,10 @@ pub fn crear_carpeta_con_color_en(
         return Err("Ya existe una carpeta con ese nombre.".to_string());
     }
     fs::create_dir_all(&ruta).map_err(|e| format!("No se pudo crear la carpeta: {}", e))?;
+    let mut reg = cargar_registro_estadisticas_en(base);
+    if limpiar_tombstones_carpetas_ancestros(&mut reg, &limpia) {
+        guardar_registro_estadisticas_en(base, &reg)?;
+    }
     if !color_limpio.is_empty() {
         guardar_color_carpeta_en(base, &limpia, &color_limpio)?;
     }
@@ -316,6 +320,10 @@ fn carpeta_esta_vacia_de_planillas(ruta: &Path) -> bool {
     recorrer_carpeta(ruta, ruta, &mut archivos, &mut carpetas).is_ok()
         && archivos.is_empty()
         && carpetas.is_empty()
+}
+
+pub(crate) fn carpeta_esta_vacia_de_planillas_en(ruta: &Path) -> bool {
+    carpeta_esta_vacia_de_planillas(ruta)
 }
 
 pub fn eliminar_carpeta_con_opciones_en(
@@ -342,9 +350,9 @@ pub fn eliminar_carpeta_con_opciones_en(
         );
     }
 
-    let archivos_internos = listar_archivos_en(&ruta)?;
+    let (archivos_internos, carpetas_internas) = explorar_carpeta_en(&ruta)?;
     let mut reg = cargar_registro_estadisticas_en(base);
-    let mut cambio_indice = false;
+    let ahora_iso = Local::now().to_rfc3339();
 
     for rel_interno in archivos_internos {
         let rel_completa = format!("{}/{}", rel_carpeta, rel_interno);
@@ -354,39 +362,34 @@ pub fn eliminar_carpeta_con_opciones_en(
             if let Ok((registros, _totales, defensor)) = leer_archivo_en(&archivo_abs) {
                 if !registros.is_empty() {
                     let resumen = construir_resumen_desde_lectura(
-                        id,
+                        id.clone(),
                         rel_completa.clone(),
                         &defensor,
                         &registros,
                     );
                     upsert_resumen_archivado(&mut reg, resumen);
-                    cambio_indice = true;
                 }
             }
         }
-    if reg.ids_por_ruta.remove(&rel_completa).is_some() {
-            cambio_indice = true;
-        }
+        reg.planillas_eliminadas.insert(id, ahora_iso.clone());
+        reg.ids_por_ruta.remove(&rel_completa);
         invalidar_cache(&archivo_abs);
     }
 
-    let prefijo_carpeta = format!("{}/", rel_carpeta);
-    let len_orden_antes = reg.orden_carpetas.len();
-    reg.orden_carpetas
-        .retain(|c| c != &rel_carpeta && !c.starts_with(&prefijo_carpeta));
-    if reg.orden_carpetas.len() != len_orden_antes {
-        cambio_indice = true;
-    }
-    let len_colores_antes = reg.colores_carpetas.len();
-    reg.colores_carpetas
-        .retain(|k, _| k != &rel_carpeta && !k.starts_with(&prefijo_carpeta));
-    if reg.colores_carpetas.len() != len_colores_antes {
-        cambio_indice = true;
+    reg.carpetas_eliminadas
+        .insert(rel_carpeta.clone(), ahora_iso.clone());
+    for sub in carpetas_internas {
+        reg.carpetas_eliminadas
+            .insert(format!("{}/{}", rel_carpeta, sub), ahora_iso.clone());
     }
 
-    if cambio_indice {
-        guardar_registro_estadisticas_en(base, &reg)?;
-    }
+    let prefijo_carpeta = format!("{}/", rel_carpeta);
+    reg.orden_carpetas
+        .retain(|c| c != &rel_carpeta && !c.starts_with(&prefijo_carpeta));
+    reg.colores_carpetas
+        .retain(|k, _| k != &rel_carpeta && !k.starts_with(&prefijo_carpeta));
+
+    guardar_registro_estadisticas_en(base, &reg)?;
     if let Ok(mut c) = cache_planillas().lock() {
         c.clear();
     }
@@ -686,7 +689,15 @@ pub fn crear_copia_plantilla(
     crear_copia_plantilla_en(&destino, defensor)?;
     let base = obtener_carpeta_archivos();
     let mut reg = cargar_registro_estadisticas_en(&base);
-    let (_, cambio) = asegurar_id_ruta(&mut reg, &relativa);
+    let (id_creado, mut cambio) = asegurar_id_ruta(&mut reg, &relativa);
+    if reg.planillas_eliminadas.remove(&id_creado).is_some() {
+        cambio = true;
+    }
+    if let Some((dir_rel, _)) = relativa.rsplit_once('/') {
+        if limpiar_tombstones_carpetas_ancestros(&mut reg, dir_rel) {
+            cambio = true;
+        }
+    }
     if cambio {
         let _ = guardar_registro_estadisticas_en(&base, &reg);
     }
@@ -731,6 +742,8 @@ pub fn eliminar_archivo_en(
     }
 
     reg.ids_por_ruta.remove(&rel_norm);
+    reg.planillas_eliminadas
+        .insert(id, Local::now().to_rfc3339());
     guardar_registro_estadisticas_en(carpeta, &reg)?;
 
     fs::remove_file(&ruta).map_err(|e| format!("No se pudo eliminar el archivo: {}", e))?;
@@ -1914,6 +1927,8 @@ pub struct RegistroEstadisticasLocal {
     pub archivadas: Vec<ResumenPlanillaArchivada>,
     pub orden_carpetas: Vec<String>,
     pub colores_carpetas: BTreeMap<String, String>,
+    pub planillas_eliminadas: BTreeMap<String, String>,
+    pub carpetas_eliminadas: BTreeMap<String, String>,
 }
 
 impl Default for RegistroEstadisticasLocal {
@@ -1924,6 +1939,8 @@ impl Default for RegistroEstadisticasLocal {
             archivadas: Vec::new(),
             orden_carpetas: Vec::new(),
             colores_carpetas: BTreeMap::new(),
+            planillas_eliminadas: BTreeMap::new(),
+            carpetas_eliminadas: BTreeMap::new(),
         }
     }
 }
@@ -2037,6 +2054,24 @@ pub fn guardar_registro_estadisticas_en(
     Ok(())
 }
 
+pub(crate) fn limpiar_tombstones_carpetas_ancestros(
+    reg: &mut RegistroEstadisticasLocal,
+    ruta_carpeta: &str,
+) -> bool {
+    let mut limpio = false;
+    let mut acum = String::new();
+    for seg in ruta_carpeta.split('/').filter(|s| !s.trim().is_empty()) {
+        if !acum.is_empty() {
+            acum.push('/');
+        }
+        acum.push_str(seg);
+        if reg.carpetas_eliminadas.remove(&acum).is_some() {
+            limpio = true;
+        }
+    }
+    limpio
+}
+
 pub fn asegurar_id_ruta(reg: &mut RegistroEstadisticasLocal, ruta_relativa: &str) -> (String, bool) {
     if let Some(id) = reg.ids_por_ruta.get(ruta_relativa) {
         if !id.trim().is_empty() {
@@ -2054,6 +2089,10 @@ fn actualizar_ruta_en_indice(carpeta: &Path, ruta_anterior: &str, ruta_nueva: &s
         .ids_por_ruta
         .remove(ruta_anterior)
         .unwrap_or_else(generar_id_planilla);
+    reg.planillas_eliminadas.remove(&id);
+    if let Some((dir_rel, _)) = ruta_nueva.rsplit_once('/') {
+        limpiar_tombstones_carpetas_ancestros(&mut reg, dir_rel);
+    }
     reg.ids_por_ruta.insert(ruta_nueva.to_string(), id);
     guardar_registro_estadisticas_en(carpeta, &reg)
 }
@@ -2065,8 +2104,13 @@ fn actualizar_prefijo_carpeta_indice(
 ) -> Result<(), String> {
     let mut reg = cargar_registro_estadisticas_en(carpeta);
     let prefijo_slash = format!("{}/", prefijo_anterior);
+    let ahora_iso = Local::now().to_rfc3339();
+    reg.carpetas_eliminadas
+        .insert(prefijo_anterior.to_string(), ahora_iso.clone());
+    limpiar_tombstones_carpetas_ancestros(&mut reg, prefijo_nuevo);
+
     let mut nuevas: BTreeMap<String, String> = BTreeMap::new();
-    let mut cambio = false;
+    let mut cambio = true;
     for (k, v) in std::mem::take(&mut reg.ids_por_ruta) {
         if let Some(resto) = k.strip_prefix(&prefijo_slash) {
             nuevas.insert(format!("{}/{}", prefijo_nuevo, resto), v);
@@ -2082,6 +2126,7 @@ fn actualizar_prefijo_carpeta_indice(
             *item = prefijo_nuevo.to_string();
             cambio = true;
         } else if let Some(resto) = item.strip_prefix(&prefijo_slash) {
+            reg.carpetas_eliminadas.insert(item.clone(), ahora_iso.clone());
             *item = format!("{}/{}", prefijo_nuevo, resto);
             cambio = true;
         }
@@ -2093,7 +2138,9 @@ fn actualizar_prefijo_carpeta_indice(
             nuevos_colores.insert(prefijo_nuevo.to_string(), v);
             cambio = true;
         } else if let Some(resto) = k.strip_prefix(&prefijo_slash) {
-            nuevos_colores.insert(format!("{}/{}", prefijo_nuevo, resto), v);
+            let nuevo_k = format!("{}/{}", prefijo_nuevo, resto);
+            reg.carpetas_eliminadas.insert(k, ahora_iso.clone());
+            nuevos_colores.insert(nuevo_k, v);
             cambio = true;
         } else {
             nuevos_colores.insert(k, v);
@@ -2104,6 +2151,93 @@ fn actualizar_prefijo_carpeta_indice(
     if cambio {
         guardar_registro_estadisticas_en(carpeta, &reg)?;
     }
+    Ok(())
+}
+
+pub(crate) fn reubicar_archivo_a_ruta_relativa_en(
+    base: &Path,
+    ruta_actual: &str,
+    ruta_destino: &str,
+) -> Result<String, String> {
+    let (carpeta_dest, nombre_dest) = match ruta_destino.rsplit_once('/') {
+        Some((dir, nombre)) => (dir, nombre),
+        None => ("", ruta_destino),
+    };
+    reubicar_archivo_en(base, ruta_actual, Some(nombre_dest), Some(carpeta_dest))
+}
+
+pub(crate) fn leer_planilla_desde_bytes(
+    bytes: &[u8],
+) -> Result<(String, Vec<RegistroAudiencia>), String> {
+    if !bytes.starts_with(b"PK") {
+        return Err("El archivo Excel no tiene formato .xlsx válido.".to_string());
+    }
+    let cursor = std::io::Cursor::new(bytes);
+    let book = reader::xlsx::read_reader(cursor, true)
+        .map_err(|e| format!("Error al leer planilla desde memoria: {}", e))?;
+    let ws = book
+        .get_sheet(&0)
+        .ok_or_else(|| "No se pudo acceder a la hoja principal del Excel".to_string())?;
+    Ok((leer_defensor_de_hoja(ws), extraer_registros_de_hoja(ws)))
+}
+
+fn norm_semantica_celda(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+pub(crate) fn huella_semantica_planilla(
+    defensor: &str,
+    registros: &[RegistroAudiencia],
+) -> String {
+    let mut filas: Vec<[String; 8]> = registros
+        .iter()
+        .map(|r| {
+            [
+                norm_semantica_celda(&r.radicado),
+                norm_semantica_celda(&r.tipo),
+                norm_semantica_celda(&r.fecha),
+                norm_semantica_celda(&r.hora),
+                norm_semantica_celda(&r.juzgado),
+                norm_semantica_celda(&r.realizada),
+                norm_semantica_celda(&r.motivo),
+                norm_semantica_celda(&r.observaciones),
+            ]
+        })
+        .collect();
+    filas.sort();
+    let payload = serde_json::to_vec(&(norm_semantica_celda(defensor), filas)).unwrap_or_default();
+    crate::ingesta::sha256_hex(&payload)
+}
+
+pub(crate) fn escribir_planilla_fusionada_en(
+    destino: &Path,
+    defensor: &str,
+    registros: &[AudienciaInput],
+) -> Result<(), String> {
+    let max_filas = (FILA_MAXIMA_DATOS - FILA_INICIO_DATOS + 1) as usize;
+    if registros.len() > max_filas {
+        return Err(format!(
+            "La planilla fusionada supera la capacidad máxima de {} filas.",
+            max_filas
+        ));
+    }
+    let cursor = std::io::Cursor::new(PLANTILLA_BYTES);
+    let mut book = reader::xlsx::read_reader(cursor, true)
+        .map_err(|e| format!("Error al preparar plantilla para fusión: {}", e))?;
+    let ws = book
+        .get_sheet_mut(&0)
+        .ok_or_else(|| "No se pudo acceder a la hoja principal de la plantilla".to_string())?;
+    escribir_defensor_en_hoja(ws, defensor);
+    for row in FILA_INICIO_DATOS..=FILA_MAXIMA_DATOS {
+        limpiar_fila(ws, row);
+    }
+    for (idx, datos) in registros.iter().enumerate() {
+        let fila = FILA_INICIO_DATOS + idx as u32;
+        escribir_registro_en_fila(ws, fila, (idx + 1) as u32, datos);
+    }
+    let _ = reordenar_y_recalcular(ws);
+    guardar_libro(&mut book, destino)?;
+    invalidar_cache(destino);
     Ok(())
 }
 
