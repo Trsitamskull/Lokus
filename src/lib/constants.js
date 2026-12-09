@@ -272,3 +272,84 @@ export const JUZGADOS_BASE = [
   "Juzgado Promiscuo del Circuito",
   "Juzgado Penal del Circuito Especializado",
 ];
+
+export function esFechaCalendarioValida(str = "") {
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(String(str || "").trim());
+  if (!m) return false;
+  const dia = Number(m[1]);
+  const mes = Number(m[2]);
+  const anio = Number(m[3]);
+  if (anio < 2018 || anio > 2050 || mes < 1 || mes > 12 || dia < 1 || dia > 31) {
+    return false;
+  }
+  const obj = new Date(anio, mes - 1, dia);
+  return (
+    obj.getFullYear() === anio &&
+    obj.getMonth() === mes - 1 &&
+    obj.getDate() === dia
+  );
+}
+
+export function obtenerFechaHoyStr() {
+  const hoy = new Date();
+  const d = String(hoy.getDate()).padStart(2, "0");
+  const m = String(hoy.getMonth() + 1).padStart(2, "0");
+  const y = hoy.getFullYear();
+  return `${d}/${m}/${y}`;
+}
+
+export function convertir24a12(h24Str) {
+  const limpio = String(h24Str || "").trim();
+  if (!limpio || !/^\d{1,2}$/.test(limpio)) return null;
+  const h = Number(limpio);
+  if (h < 0 || h > 23) return null;
+  if (h === 0) return { hora12: "12", periodo: "AM" };
+  if (h < 12) return { hora12: String(h).padStart(2, "0"), periodo: "AM" };
+  if (h === 12) return { hora12: "12", periodo: "PM" };
+  return { hora12: String(h - 12).padStart(2, "0"), periodo: "PM" };
+}
+
+export function convertir12a24(h12Str, per) {
+  const limpio = String(h12Str || "").trim();
+  if (!limpio || !/^\d{1,2}$/.test(limpio)) return "";
+  const h = Number(limpio);
+  if (h < 1 || h > 12) return "";
+  if (per === "AM") return String(h === 12 ? 0 : h).padStart(2, "0");
+  return String(h === 12 ? 12 : h + 12).padStart(2, "0");
+}
+
+export function validarHora12Partes(hora12Str, minutoStr) {
+  const h12 = String(hora12Str || "").trim();
+  const m = String(minutoStr || "").trim();
+  if (!h12 && !m) return "";
+  if (!h12 && m) return "Indica la hora (01 a 12) junto con los minutos.";
+  if (!/^\d{1,2}$/.test(h12) || Number(h12) < 1 || Number(h12) > 12) {
+    return "La hora debe estar entre 01 y 12.";
+  }
+  if (m && (!/^\d{1,2}$/.test(m) || Number(m) > 59)) {
+    return "Los minutos deben estar entre 00 y 59.";
+  }
+  return "";
+}
+
+export function parsearHoraHHMM(hhmmStr = "") {
+  const limpio = String(hhmmStr || "").trim();
+  const m = /^(\d{1,2}):(\d{1,2})$/.exec(limpio);
+  if (!m) return { hora: "", minuto: "" };
+  const hNum = Number(m[1]);
+  const minNum = Number(m[2]);
+  if (hNum < 0 || hNum > 23 || minNum < 0 || minNum > 59) {
+    return { hora: "", minuto: "" };
+  }
+  return {
+    hora: String(hNum).padStart(2, "0"),
+    minuto: String(minNum).padStart(2, "0"),
+  };
+}
+
+export function formatearHoraHHMM(hora24Str = "", minutoStr = "") {
+  const h = String(hora24Str || "").trim();
+  const m = String(minutoStr || "").trim();
+  if (!h && !m) return "";
+  return `${(h || "00").padStart(2, "0")}:${(m || "00").padStart(2, "0")}`;
+}

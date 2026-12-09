@@ -4,6 +4,19 @@
 
 ---
 
+## `2026-12-08` (noche) — Pestaña `Duplicados`, comparación lado a lado y paridad compacta en `MasivoEditModal.svelte`
+- **Botón `Configuración de IA` en barra superior (`App.svelte`, `AudienciaForm.svelte`):** Movido el acceso directo con icono de configuración (`Settings` de Lucide) desde el encabezado de `.extract-panel` en `AudienciaForm.svelte` hacia `.header-right` en `App.svelte` junto a Exportar/Importar (`Package`), Compartir (`Share2`) y Cuenta Google (`account-trigger-btn`).
+- **Pestaña `Duplicados`, comparación lado a lado y conservación limpia del otro caso (`masivo.rs`, `ProcesosMasivosView.svelte`, `App.svelte`, `MasivoEditModal.svelte`, `app.css`):**
+  - Añadida la 4.ª subpestaña **Duplicados** (filtrando `por_revisar` + `falta_info` con `posible_duplicado`, con contador cálido `.tab-count.is-warn` y distribución 2×2 en `< 660px`).
+  - Añadido snippet reutilizable `comparacionDuplicado` (`.masivo-dup-compare` de 2 paneles lado a lado en escritorio y apilado en `< 660px`, compartido también en *Por revisar* y *Falta información* vía `tarjetaPendiente`) que enfrenta `Este caso` vs la contraparte (`Caso #N (mismo lote)` con su texto original, enlace `Ir al Caso #N` y botón `Descartar #N (conservar este)`, o `Registro #N (planilla · fila M)` cruzado contra `registros` / `posible_duplicado`), destacando campos distintos con `.is-diff`.
+  - Corregido en `src-tauri/src/masivo.rs` (`detectar_duplicados_internos_lote`): al recalcular el lote tras descartar un caso (`Sí, duplicado` o `Falta info`), se limpian referencias `fila_excel == 0` ya obsoletas para que **cualquiera** de los dos casos conservado quede limpio (sin etiqueta ni bloqueo de duplicado) para editarse, enviarse o rechazarse (cubierto por `test_confirmar_duplicado_interno_conserva_el_otro_caso_limpio`).
+  - Aclarada la etiqueta del diálogo de duplicado en `MasivoEditModal.svelte` para distinguir `caso #N del lote` vs `registro #N en planilla`.
+- **DRY (`constants.js` + `TimePickerInput.svelte` + `AudienciaForm.svelte`):** Extraídos `convertir24a12`, `convertir12a24`, `validarHora12Partes`, `parsearHoraHHMM` y `formatearHoraHHMM` en `src/lib/constants.js` y el componente Svelte 5 reutilizable `src/lib/components/TimePickerInput.svelte` (12h `HH : MM` con acotado automático en vivo `01..12` y `00..59`, `AM/PM`, incremento/decremento cíclico `ArrowUp`/`ArrowDown`, `HORAS_RAPIDAS` opcional vía `showPresets` y `obtenerError()` síncrono), manteniendo `AudienciaForm.svelte` intacto en sus 6 accesos rápidos de hora (`-244` líneas netas).
+- **Edición masiva compacta (`MasivoEditModal.svelte` + `src/app.css`):** `MasivoEditModal.svelte` adopta `Fecha` (`DatePickerInput` + `Hoy` + `{registros}` + `#masivo-fecha-error-msg`), `<TimePickerInput idHora="masivo-hora" idMinuto="masivo-minuto" showPresets={false} />`, fila lado a lado `¿Se realizó?` (`SI` / `NO` de `38px`) + `Motivo` (`#masivo-motivo`) al seleccionar `NO`, y listas `CustomSelect` compactas (`max-height: 132px`, 3–4 opciones visibles + `asegurarPopoverVisibleEnModal()`).
+- **Verificación:** `audit_ui.py` (`18` hallazgos base, `0` nuevos), `npm run build` y `npm run test:ui` (`25` pruebas Playwright aprobadas incluyendo comparación lado a lado, pestaña `Duplicados`, salto `Ir al Caso #1`, validación móvil `360x780` sin desbordamiento, y modal compacto).
+
+---
+
 ## `2026-12-08` — Publicación Release `v6.1.0`
 - **Versión:** `6.0.0` → `6.1.0` en `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `CHANGELOG.md`, `AGENTS.md`, `docs/memory/PROJECT_CONTEXT.md` y `docs/DISTRIBUCION_Y_RELEASE.md`, incluyendo las mejoras de sincronización Drive sin duplicados y la calibración de confianza en 5 niveles + botón desplegable `Enviar`.
 

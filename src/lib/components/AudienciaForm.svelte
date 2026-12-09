@@ -4,7 +4,6 @@
     CheckCircle2,
     XCircle,
     Edit3,
-    SlidersHorizontal,
     HelpCircle,
     Plus,
     FilePlus2,
@@ -12,12 +11,14 @@
   } from "@lucide/svelte";
   import CustomSelect from "./CustomSelect.svelte";
   import DatePickerInput from "./DatePickerInput.svelte";
+  import TimePickerInput from "./TimePickerInput.svelte";
   import {
     TIPOS_AUDIENCIA,
     MOTIVOS_LABELS,
-    HORAS_RAPIDAS,
     JUZGADOS_BASE,
     normalizarClaveCatalogo,
+    esFechaCalendarioValida,
+    obtenerFechaHoyStr,
   } from "../constants.js";
 
   let {
@@ -67,10 +68,7 @@
   } = $props();
 
   let iaTextareaEl = $state(null);
-  let horaInputEl = $state(null);
-  let minutoInputEl = $state(null);
-  let amBtnEl = $state(null);
-  let pmBtnEl = $state(null);
+  let timePickerEl = $state(null);
   let notaAclaracion = $state("");
   let clarifyInputEl = $state(null);
   let guardandoJuzgadoOtra = $state(false);
@@ -80,9 +78,6 @@
   let fechaTouched = $state(false);
   let horaTouched = $state(false);
   let intentoEnviar = $state(false);
-  let hora12 = $state("");
-  let periodo = $state("AM");
-  let ultimoHora24Sync = "";
   let ultimoResetTick = 0;
   let ultimoAclaracionId = "";
 
@@ -192,60 +187,12 @@
     }
   }
 
-  function convertir24a12(h24Str) {
-    const limpio = (h24Str || "").trim();
-    if (!limpio || !/^\d{1,2}$/.test(limpio)) return null;
-    const h = Number(limpio);
-    if (h < 0 || h > 23) return null;
-    if (h === 0) return { hora12: "12", periodo: "AM" };
-    if (h < 12) return { hora12: String(h).padStart(2, "0"), periodo: "AM" };
-    if (h === 12) return { hora12: "12", periodo: "PM" };
-    return { hora12: String(h - 12).padStart(2, "0"), periodo: "PM" };
-  }
-
-  function convertir12a24(h12Str, per) {
-    const limpio = (h12Str || "").trim();
-    if (!limpio || !/^\d{1,2}$/.test(limpio)) return "";
-    const h = Number(limpio);
-    if (h < 1 || h > 12) return "";
-    if (per === "AM") return String(h === 12 ? 0 : h).padStart(2, "0");
-    return String(h === 12 ? 12 : h + 12).padStart(2, "0");
-  }
-
   $effect(() => {
     if (formResetTick !== ultimoResetTick) {
       ultimoResetTick = formResetTick;
-      const propHora = hora;
-      ultimoHora24Sync = propHora;
-      if (!propHora.trim()) {
-        hora12 = "";
-        periodo = "AM";
-      } else {
-        const conv = convertir24a12(propHora);
-        if (conv) {
-          hora12 = conv.hora12;
-          periodo = conv.periodo;
-        }
-      }
       fechaTouched = false;
       horaTouched = false;
       intentoEnviar = false;
-    }
-  });
-
-  $effect(() => {
-    const propHora = hora;
-    if (propHora === ultimoHora24Sync) return;
-    ultimoHora24Sync = propHora;
-    if (!propHora.trim()) {
-      hora12 = "";
-      periodo = "AM";
-      return;
-    }
-    const conv = convertir24a12(propHora);
-    if (conv) {
-      hora12 = conv.hora12;
-      periodo = conv.periodo;
     }
   });
 
@@ -257,44 +204,12 @@
     }
   });
 
-  function esFechaCalendarioValida(str) {
-    const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec((str || "").trim());
-    if (!m) return false;
-    const dia = Number(m[1]);
-    const mes = Number(m[2]);
-    const anio = Number(m[3]);
-    if (anio < 2018 || anio > 2050 || mes < 1 || mes > 12 || dia < 1 || dia > 31) {
-      return false;
-    }
-    const obj = new Date(anio, mes - 1, dia);
-    return (
-      obj.getFullYear() === anio &&
-      obj.getMonth() === mes - 1 &&
-      obj.getDate() === dia
-    );
-  }
-
   let errorFecha = $derived.by(() => {
     if (!(fechaTouched || intentoEnviar)) return "";
     if (!fecha.trim()) return "";
     return esFechaCalendarioValida(fecha)
       ? ""
       : "Ingresa una fecha válida en formato DD/MM/AAAA (2018–2050).";
-  });
-
-  let errorHora = $derived.by(() => {
-    if (!(horaTouched || intentoEnviar)) return "";
-    const h12 = hora12.trim();
-    const m = minuto.trim();
-    if (!h12 && !m) return "";
-    if (!h12 && m) return "Indica la hora (01 a 12) junto con los minutos.";
-    if (!/^\d{1,2}$/.test(h12) || Number(h12) < 1 || Number(h12) > 12) {
-      return "La hora debe estar entre 01 y 12.";
-    }
-    if (m && (!/^\d{1,2}$/.test(m) || Number(m) > 59)) {
-      return "Los minutos deben estar entre 00 y 59.";
-    }
-    return "";
   });
 
   let errorRealizada = $derived(
@@ -307,114 +222,6 @@
       : ""
   );
 
-  function sincronizarHora24Desde12(h12Str = hora12, per = periodo) {
-    const h24 = convertir12a24(h12Str, per);
-    ultimoHora24Sync = h24;
-    hora = h24;
-  }
-
-  function manejarHoraInput(e) {
-    const limpio = e.currentTarget.value.replace(/\D/g, "").slice(0, 2);
-    e.currentTarget.value = limpio;
-    hora12 = limpio;
-    sincronizarHora24Desde12(limpio, periodo);
-    if (
-      limpio.length === 2 &&
-      Number(limpio) >= 1 &&
-      Number(limpio) <= 12 &&
-      (e.inputType || "").startsWith("insert")
-    ) {
-      minutoInputEl?.focus();
-      minutoInputEl?.select();
-    }
-  }
-
-  function manejarMinutoInput(e) {
-    const limpio = e.currentTarget.value.replace(/\D/g, "").slice(0, 2);
-    e.currentTarget.value = limpio;
-    minuto = limpio;
-  }
-
-  function manejarTeclaHora(e) {
-    const el = e.currentTarget;
-    if (
-      e.key === "ArrowRight" &&
-      el.selectionStart === el.selectionEnd &&
-      el.selectionStart === el.value.length
-    ) {
-      e.preventDefault();
-      minutoInputEl?.focus();
-      minutoInputEl?.setSelectionRange(0, 0);
-    }
-  }
-
-  function manejarTeclaMinuto(e) {
-    const el = e.currentTarget;
-    if (
-      e.key === "ArrowLeft" &&
-      el.selectionStart === el.selectionEnd &&
-      el.selectionStart === 0
-    ) {
-      e.preventDefault();
-      horaInputEl?.focus();
-      const len = horaInputEl?.value.length || 0;
-      horaInputEl?.setSelectionRange(len, len);
-    } else if (
-      e.key === "ArrowRight" &&
-      el.selectionStart === el.selectionEnd &&
-      el.selectionStart === el.value.length
-    ) {
-      e.preventDefault();
-      (periodo === "PM" ? pmBtnEl : amBtnEl)?.focus();
-    } else if (e.key === "Backspace" && el.value === "") {
-      e.preventDefault();
-      horaInputEl?.focus();
-      const len = horaInputEl?.value.length || 0;
-      horaInputEl?.setSelectionRange(len, len);
-    }
-  }
-
-  function manejarTeclaMeridiem(e, actual) {
-    if (e.key === "ArrowLeft") {
-      e.preventDefault();
-      if (actual === "PM") {
-        amBtnEl?.focus();
-      } else {
-        minutoInputEl?.focus();
-        const len = minutoInputEl?.value.length || 0;
-        minutoInputEl?.setSelectionRange(len, len);
-      }
-    } else if (e.key === "ArrowRight" && actual === "AM") {
-      e.preventDefault();
-      pmBtnEl?.focus();
-    }
-  }
-
-  function seleccionarPeriodo(nuevoPeriodo) {
-    periodo = nuevoPeriodo;
-    sincronizarHora24Desde12(hora12, nuevoPeriodo);
-    if (hora12.trim() || minuto.trim()) horaTouched = true;
-  }
-
-  function aplicarHoraRapida(preset) {
-    hora12 = preset.h12;
-    minuto = preset.m;
-    periodo = preset.periodo;
-    ultimoHora24Sync = preset.h24;
-    hora = preset.h24;
-    horaTouched = true;
-  }
-
-  function manejarBlurCajaHora(e) {
-    if (e.currentTarget.contains(e.relatedTarget)) return;
-    if (hora12.trim().length === 1) {
-      hora12 = hora12.trim().padStart(2, "0");
-    }
-    sincronizarHora24Desde12(hora12, periodo);
-    if (minuto.trim().length === 1) minuto = minuto.trim().padStart(2, "0");
-    horaTouched = true;
-  }
-
   function manejarSubmitFormulario(e) {
     e.preventDefault();
     intentoEnviar = true;
@@ -422,8 +229,8 @@
       document.getElementById("fecha")?.focus();
       return;
     }
-    if (errorHora) {
-      horaInputEl?.focus();
+    if (timePickerEl?.obtenerError(true)) {
+      timePickerEl.focusHora();
       return;
     }
     if (errorRealizada || errorMotivo) {
@@ -487,11 +294,7 @@
   });
 
   function ponerFechaHoy() {
-    const hoy = new Date();
-    const d = String(hoy.getDate()).padStart(2, "0");
-    const m = String(hoy.getMonth() + 1).padStart(2, "0");
-    const y = hoy.getFullYear();
-    fecha = `${d}/${m}/${y}`;
+    fecha = obtenerFechaHoyStr();
   }
 
   async function manejarExtraer() {
@@ -581,15 +384,6 @@
               Pega la nota o el acta para rellenar el formulario
             </span>
           </div>
-          <button
-            type="button"
-            class="mini-icon-btn"
-            onclick={onAbrirConfigIa}
-            title="Configurar modelo ({aiStatus.model})"
-            aria-label="Configurar modelo de IA"
-          >
-            <SlidersHorizontal size={14} />
-          </button>
         </div>
 
         <textarea
@@ -893,84 +687,17 @@
         {/if}
       </div>
 
-      <div class="field-group time-field-group">
-        <div class="field-header">
-          <label class="field-label" for="hora">Hora</label>
-          <span class="shortcut-hint">12h · Opcional</span>
-        </div>
-        <div class="time-inline-box {errorHora ? 'is-invalid' : ''}" onfocusout={manejarBlurCajaHora}>
-          <input
-            id="hora"
-            type="text"
-            inputmode="numeric"
-            maxlength="2"
-            class="time-part-input"
-            bind:this={horaInputEl}
-            value={hora12}
-            oninput={manejarHoraInput}
-            onkeydown={manejarTeclaHora}
-            onclick={(e) => e.currentTarget.select()}
-            aria-invalid={errorHora ? "true" : "false"}
-            aria-describedby={errorHora ? "hora-error-msg" : undefined}
-            placeholder="HH"
-            aria-label="Hora (1 a 12)"
-          />
-          <span class="time-sep">:</span>
-          <input
-            id="minuto"
-            type="text"
-            inputmode="numeric"
-            maxlength="2"
-            class="time-part-input"
-            bind:this={minutoInputEl}
-            value={minuto}
-            oninput={manejarMinutoInput}
-            onkeydown={manejarTeclaMinuto}
-            onclick={(e) => e.currentTarget.select()}
-            aria-invalid={errorHora ? "true" : "false"}
-            aria-describedby={errorHora ? "hora-error-msg" : undefined}
-            placeholder="MM"
-            aria-label="Minutos"
-          />
-          <div class="time-meridiem-group" role="group" aria-label="Período AM o PM">
-            <button
-              type="button"
-              bind:this={amBtnEl}
-              class="time-meridiem-btn {periodo === 'AM' ? 'is-active' : ''}"
-              aria-pressed={periodo === "AM"}
-              onclick={() => seleccionarPeriodo("AM")}
-              onkeydown={(e) => manejarTeclaMeridiem(e, "AM")}
-            >
-              AM
-            </button>
-            <button
-              type="button"
-              bind:this={pmBtnEl}
-              class="time-meridiem-btn {periodo === 'PM' ? 'is-active' : ''}"
-              aria-pressed={periodo === "PM"}
-              onclick={() => seleccionarPeriodo("PM")}
-              onkeydown={(e) => manejarTeclaMeridiem(e, "PM")}
-            >
-              PM
-            </button>
-          </div>
-        </div>
-        <div class="time-presets" role="group" aria-label="Accesos rápidos de hora">
-          {#each HORAS_RAPIDAS as preset}
-            <button
-              type="button"
-              class="preset-btn {hora === preset.h24 && minuto === preset.m ? 'active' : ''}"
-              aria-pressed={hora === preset.h24 && minuto === preset.m}
-              onclick={() => aplicarHoraRapida(preset)}
-            >
-              {preset.label}
-            </button>
-          {/each}
-        </div>
-        {#if errorHora}
-          <span id="hora-error-msg" class="field-error-msg">{errorHora}</span>
-        {/if}
-      </div>
+      <TimePickerInput
+        bind:this={timePickerEl}
+        idHora="hora"
+        idMinuto="minuto"
+        errorId="hora-error-msg"
+        bind:hora
+        bind:minuto
+        bind:touched={horaTouched}
+        {intentoEnviar}
+        resetTick={formResetTick}
+      />
     </div>
 
     <div class="dossier-divider"></div>

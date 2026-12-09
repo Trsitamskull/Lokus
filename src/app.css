@@ -5513,6 +5513,12 @@ dialog.modal-overflow-visible .modal-footer {
   color: var(--text-primary);
 }
 
+.masivo-subtab .tab-count.is-warn {
+  background: var(--accent-warm-soft);
+  color: var(--accent-warm);
+  border-color: var(--accent-warm-border);
+}
+
 .masivo-batch-send-wrap {
   position: relative;
   display: inline-flex;
@@ -5637,6 +5643,110 @@ dialog.modal-overflow-visible .modal-footer {
 
 .masivo-case-card.is-missing {
   border-color: var(--accent-warm-border);
+}
+
+.masivo-case-card.is-dup {
+  border-color: var(--accent-warm-border);
+}
+
+.masivo-case-card.is-highlighted {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.masivo-dup-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.masivo-dup-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--radius-ctrl);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  min-width: 0;
+}
+
+.masivo-dup-pane.is-counterpart {
+  border-color: var(--accent-warm-border);
+  background: var(--accent-warm-soft);
+}
+
+.masivo-dup-pane-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.masivo-dup-pane-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.masivo-dup-pane-meta {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.masivo-dup-jump-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+}
+
+.masivo-dup-sheet-note {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: var(--radius-chip);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.masivo-dup-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.masivo-dup-field {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px 6px;
+  border-radius: var(--radius-chip);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  min-width: 0;
+}
+
+.masivo-dup-field.is-diff {
+  border-left: 3px solid var(--accent-warm);
+}
+
+.masivo-dup-compare .masivo-orig-text {
+  max-height: 110px;
+}
+
+.masivo-dup-pane-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 4px;
 }
 
 .masivo-case-card.is-sent {
@@ -5839,7 +5949,7 @@ dialog.modal-overflow-visible .modal-footer {
 .masivo-edit-form {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .masivo-edit-row {
@@ -5848,9 +5958,26 @@ dialog.modal-overflow-visible .modal-footer {
   gap: 10px;
 }
 
-.masivo-edit-row .field {
+.masivo-edit-row .field,
+.masivo-edit-row .field-group {
   flex: 1 1 190px;
   min-width: 0;
+}
+
+.masivo-edit-dialog .segmented-option {
+  height: 38px;
+}
+
+.masivo-edit-dialog .custom-select-search-box {
+  padding: 7px 10px;
+}
+
+.masivo-edit-dialog .custom-select-list {
+  max-height: 132px;
+}
+
+.masivo-edit-dialog .custom-select-option {
+  padding: 6px 10px;
 }
 
 .masivo-dup-confirm {
@@ -5904,17 +6031,22 @@ dialog.modal-overflow-visible .modal-footer {
   }
 
   .masivo-subtabs {
-    display: flex;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     width: 100%;
   }
 
   .masivo-subtab {
-    flex: 1 1 0%;
+    width: 100%;
     justify-content: center;
     min-height: 40px;
     padding: 6px;
     font-size: 12px;
     text-align: center;
+  }
+
+  .masivo-dup-compare {
+    grid-template-columns: 1fr;
   }
 
   .masivo-subtabs-bar > .btn {
@@ -5993,8 +6125,13 @@ dialog.modal-overflow-visible .modal-footer {
     max-height: 130px;
   }
 
-  .masivo-edit-row .field {
+  .masivo-edit-row .field,
+  .masivo-edit-row .field-group {
     flex: 1 1 100%;
+  }
+
+  .masivo-edit-dialog .segmented-option {
+    min-height: 38px;
   }
 
   .masivo-edit-dialog .modal-footer > .btn {

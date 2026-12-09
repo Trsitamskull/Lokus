@@ -1,4 +1,5 @@
 <script>
+  import { tick } from "svelte";
   import {
     Upload,
     Sparkles,
@@ -15,7 +16,9 @@
     CheckCheck,
     ChevronDown,
     Info,
+    ArrowRight,
   } from "@lucide/svelte";
+  import { normalizarClaveCatalogo } from "../constants.js";
   import MasivoEditModal from "./MasivoEditModal.svelte";
 
   let {
@@ -25,6 +28,7 @@
     aiStatus = { configured: false },
     juzgadosGuardados = [],
     tiposGuardados = [],
+    registros = [],
     lote = null,
     capacidadPlanilla = null,
     procesando = false,
@@ -45,7 +49,7 @@
     onEliminarTipo = null,
   } = $props();
 
-  let subTab = $state("por_revisar"); // "por_revisar" | "falta_info" | "enviados"
+  let subTab = $state("por_revisar"); // "por_revisar" | "duplicados" | "falta_info" | "enviados"
   let textoPegado = $state("");
   let archivosAdjuntos = $state([]); // Array<{ nombre: string, b64: string }>
   let dragActivo = $state(false);
@@ -61,6 +65,17 @@
   let menuEnviarAbierto = $state(false);
   let menuEnviarWrapEl = $state(null);
   let fileInputEl = $state(null);
+  let casoResaltadoId = $state("");
+  let resaltadoTimer = null;
+
+  $effect(() => {
+    return () => {
+      if (resaltadoTimer) {
+        clearTimeout(resaltadoTimer);
+        resaltadoTimer = null;
+      }
+    };
+  });
 
   $effect(() => {
     const fallback = lote?.archivo_destino || archivoActual || archivosDisponibles[0] || "";
@@ -168,6 +183,17 @@
       .sort((a, b) => (b.confianza_porcentaje ?? 0) - (a.confianza_porcentaje ?? 0))
   );
 
+  let casosDuplicados = $derived(
+    (lote?.casos ?? [])
+      .filter(
+        (c) =>
+          (c.estado === "por_revisar" || c.estado === "falta_info") &&
+          Boolean(c.posible_duplicado)
+      )
+      .slice()
+      .sort((a, b) => (b.confianza_porcentaje ?? 0) - (a.confianza_porcentaje ?? 0))
+  );
+
   let casosFaltaInfo = $derived(
     (lote?.casos ?? [])
       .filter((c) => c.estado === "falta_info")
@@ -257,6 +283,109 @@
     };
   }
 
+  function etiquetaEstadoCaso(estado) {
+    switch (estado) {
+      case "enviado":
+        return "Recién enviado";
+      case "falta_info":
+        return "Falta información";
+      case "error":
+        return "Con error";
+      case "descartado":
+        return "Descartado";
+      case "descartado_duplicado":
+        return "Duplicado confirmado";
+      default:
+        return "Por revisar";
+    }
+  }
+
+  function resolverReferenciaDuplicado(c) {
+    const dup = c?.posible_duplicado;
+    if (!dup) return null;
+    const numDup = Number(dup.numero || 0);
+    const filaExcel = Number(dup.fila_excel || 0);
+
+    if (filaExcel === 0) {
+      const casoRef =
+        (lote?.casos ?? []).find((x) => x.indice + 1 === numDup && x.id !== c.id) || null;
+      const pRef = casoRef?.prediccion;
+      return {
+        origen: "lote",
+        titulo: `Caso #${numDup} (mismo lote)`,
+        estadoEtiqueta: casoRef ? etiquetaEstadoCaso(casoRef.estado) : "En este lote",
+        casoRef,
+        textoOriginal: casoRef?.texto_original || "",
+        radicado: pRef?.radicado || dup.radicado || "",
+        tipo: pRef?.tipo || dup.tipo || "",
+        juzgado: pRef?.juzgado || dup.juzgado || "",
+        fecha: pRef?.fecha || dup.fecha || "",
+        hora: pRef?.hora || dup.hora || "",
+        realizada: pRef?.realizada || "",
+        motivo: pRef?.motivo || "",
+        observaciones: pRef?.observaciones || "",
+      };
+    }
+
+    const regRef =
+      (registros ?? []).find(
+        (r) =>
+          (filaExcel > 0 && Number(r.fila_excel || 0) === filaExcel) ||
+          (numDup > 0 && Number(r.numero || 0) === numDup)
+      ) || null;
+    return {
+      origen: "planilla",
+      titulo: `Registro #${numDup} (planilla · fila ${filaExcel})`,
+      estadoEtiqueta: "En planilla",
+      casoRef: null,
+      textoOriginal: "",
+      radicado: regRef?.radicado || dup.radicado || "",
+      tipo: regRef?.tipo || dup.tipo || "",
+      juzgado: regRef?.juzgado || dup.juzgado || "",
+      fecha: regRef?.fecha || dup.fecha || "",
+      hora: regRef?.hora || dup.hora || "",
+      realizada: regRef?.realizada || "",
+      motivo: regRef?.motivo || "",
+      observaciones: regRef?.observaciones || "",
+    };
+  }
+
+  function camposDifieren(a, b) {
+    const ka = normalizarClaveCatalogo(a || "");
+    const kb = normalizarClaveCatalogo(b || "");
+    if (!ka && !kb) return false;
+    return ka !== kb;
+  }
+
+  function formatearRealizada(realizada, motivo) {
+    const r = String(realizada || "").trim();
+    if (!r) return "—";
+    const m = String(motivo || "").trim();
+    return r === "NO" && m ? `${r} · ${m}` : r;
+  }
+
+  async function irACasoEnLote(casoRef) {
+    if (!casoRef) return;
+    if (casoRef.estado === "enviado") {
+      subTab = "enviados";
+    } else if (casoRef.estado === "falta_info") {
+      subTab = "falta_info";
+    } else {
+      subTab = "por_revisar";
+    }
+    await tick();
+    if (typeof document !== "undefined") {
+      const el = document.querySelector(`[data-caso-id="${casoRef.id}"]`);
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    casoResaltadoId = casoRef.id;
+    if (resaltadoTimer) clearTimeout(resaltadoTimer);
+    resaltadoTimer = setTimeout(() => {
+      casoResaltadoId = "";
+      resaltadoTimer = null;
+    }, 2200);
+  }
+
   async function manejarEnviarDirecto(c) {
     if (!c?.prediccion || bloqueoEnvio) return;
     if (c.posible_duplicado) {
@@ -327,7 +456,7 @@
     }
   }
 
-  async function manejarConfirmarDuplicado(c, comentarioOverride = null) {
+  async function manejarConfirmarDuplicado(c, comentarioOverride = null, casoConservado = null) {
     if (!c || bloqueoEnvio) return;
     enviandoId = c.id;
     try {
@@ -339,6 +468,7 @@
       await onConfirmarDuplicado?.({
         caso: c,
         comentarioUsuario: com || null,
+        casoConservado,
       });
       if (casoEnEdicion?.id === c.id) {
         casoEnEdicion = null;
@@ -584,6 +714,18 @@
         <button
           type="button"
           role="tab"
+          aria-selected={subTab === "duplicados"}
+          class="masivo-subtab {subTab === 'duplicados' ? 'active' : ''}"
+          onclick={() => (subTab = "duplicados")}
+        >
+          <span>Duplicados</span>
+          <span class="tab-count {casosDuplicados.length > 0 ? 'is-warn' : ''}">
+            {casosDuplicados.length}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={subTab === "falta_info"}
           class="masivo-subtab {subTab === 'falta_info' ? 'active' : ''}"
           onclick={() => (subTab = "falta_info")}
@@ -659,6 +801,360 @@
       {/if}
     </div>
 
+    {#snippet comparacionDuplicado(c, p, refDup)}
+      {@const diffRad = camposDifieren(p.radicado, refDup.radicado)}
+      {@const diffTipo = camposDifieren(p.tipo, refDup.tipo)}
+      {@const diffJuz = camposDifieren(p.juzgado, refDup.juzgado)}
+      {@const diffFechaHora = camposDifieren(`${p.fecha || ""} ${p.hora || ""}`, `${refDup.fecha || ""} ${refDup.hora || ""}`)}
+      {@const diffRealizada = Boolean(refDup.realizada) && camposDifieren(formatearRealizada(p.realizada, p.motivo), formatearRealizada(refDup.realizada, refDup.motivo))}
+      {@const diffObs = Boolean(refDup.observaciones) && camposDifieren(p.observaciones, refDup.observaciones)}
+      <div class="masivo-dup-compare" aria-label="Comparación de posible duplicado">
+        <div class="masivo-dup-pane">
+          <div class="masivo-dup-pane-head">
+            <span class="masivo-dup-pane-title">Este caso · Caso #{c.indice + 1}</span>
+            <span class="masivo-dup-pane-meta">{etiquetaEstadoCaso(c.estado)}</span>
+          </div>
+          <div class="masivo-orig-box">
+            <span class="masivo-orig-label">Texto original</span>
+            <p class="masivo-orig-text">{c.texto_original}</p>
+          </div>
+          <div class="masivo-dup-fields">
+            <div class="masivo-dup-field {diffRad ? 'is-diff' : ''}">
+              <span class="masivo-k">Radicado</span>
+              <span class="masivo-v">{p.radicado || "—"}</span>
+            </div>
+            <div class="masivo-dup-field {diffTipo ? 'is-diff' : ''}">
+              <span class="masivo-k">Tipo</span>
+              <span class="masivo-v">{p.tipo || "—"}</span>
+            </div>
+            <div class="masivo-dup-field {diffJuz ? 'is-diff' : ''}">
+              <span class="masivo-k">Juzgado</span>
+              <span class="masivo-v">{p.juzgado || "—"}</span>
+            </div>
+            <div class="masivo-dup-field {diffFechaHora ? 'is-diff' : ''}">
+              <span class="masivo-k">Fecha / Hora</span>
+              <span class="masivo-v">{p.fecha || "—"} {p.hora || ""}</span>
+            </div>
+            <div class="masivo-dup-field {diffRealizada ? 'is-diff' : ''}">
+              <span class="masivo-k">Realizada</span>
+              <span class="masivo-v">
+                <span class="badge {p.realizada === 'SI' ? 'badge-si' : 'badge-no'}">
+                  {p.realizada || "—"}
+                </span>
+                {#if p.realizada === "NO" && p.motivo}
+                  <span class="masivo-motivo-inline">· {p.motivo}</span>
+                {/if}
+              </span>
+            </div>
+            <div class="masivo-dup-field {diffObs ? 'is-diff' : ''}">
+              <span class="masivo-k">Observaciones</span>
+              <span class="masivo-v">{p.observaciones || "—"}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="masivo-dup-pane is-counterpart">
+          <div class="masivo-dup-pane-head">
+            <span class="masivo-dup-pane-title">{refDup.titulo}</span>
+            <span class="masivo-dup-pane-meta">{refDup.estadoEtiqueta}</span>
+            {#if refDup.casoRef}
+              <button
+                type="button"
+                class="inline-action-link masivo-dup-jump-btn"
+                onclick={() => irACasoEnLote(refDup.casoRef)}
+              >
+                <span>Ir al Caso #{refDup.casoRef.indice + 1}</span>
+                <ArrowRight size={12} />
+              </button>
+            {/if}
+          </div>
+          {#if refDup.textoOriginal}
+            <div class="masivo-orig-box">
+              <span class="masivo-orig-label">Texto original</span>
+              <p class="masivo-orig-text">{refDup.textoOriginal}</p>
+            </div>
+          {:else}
+            <p class="masivo-dup-sheet-note">
+              Registro ya guardado en la planilla Excel activa.
+            </p>
+          {/if}
+          <div class="masivo-dup-fields">
+            <div class="masivo-dup-field {diffRad ? 'is-diff' : ''}">
+              <span class="masivo-k">Radicado</span>
+              <span class="masivo-v">{refDup.radicado || "—"}</span>
+            </div>
+            <div class="masivo-dup-field {diffTipo ? 'is-diff' : ''}">
+              <span class="masivo-k">Tipo</span>
+              <span class="masivo-v">{refDup.tipo || "—"}</span>
+            </div>
+            <div class="masivo-dup-field {diffJuz ? 'is-diff' : ''}">
+              <span class="masivo-k">Juzgado</span>
+              <span class="masivo-v">{refDup.juzgado || "—"}</span>
+            </div>
+            <div class="masivo-dup-field {diffFechaHora ? 'is-diff' : ''}">
+              <span class="masivo-k">Fecha / Hora</span>
+              <span class="masivo-v">{refDup.fecha || "—"} {refDup.hora || ""}</span>
+            </div>
+            {#if refDup.realizada}
+              <div class="masivo-dup-field {diffRealizada ? 'is-diff' : ''}">
+                <span class="masivo-k">Realizada</span>
+                <span class="masivo-v">
+                  <span class="badge {refDup.realizada === 'SI' ? 'badge-si' : 'badge-no'}">
+                    {refDup.realizada}
+                  </span>
+                  {#if refDup.realizada === "NO" && refDup.motivo}
+                    <span class="masivo-motivo-inline">· {refDup.motivo}</span>
+                  {/if}
+                </span>
+              </div>
+            {/if}
+            {#if refDup.observaciones}
+              <div class="masivo-dup-field {diffObs ? 'is-diff' : ''}">
+                <span class="masivo-k">Observaciones</span>
+                <span class="masivo-v">{refDup.observaciones}</span>
+              </div>
+            {/if}
+          </div>
+          {#if refDup.casoRef && (refDup.casoRef.estado === "por_revisar" || refDup.casoRef.estado === "falta_info")}
+            <div class="masivo-dup-pane-actions">
+              <button
+                type="button"
+                class="btn btn-subtle masivo-dup-btn"
+                disabled={bloqueoEnvio}
+                title={`Descarta el Caso #${refDup.casoRef.indice + 1} como duplicado y deja el Caso #${c.indice + 1} disponible`}
+                onclick={() =>
+                  manejarConfirmarDuplicado(
+                    refDup.casoRef,
+                    comentariosTexto[c.id] || c.comentario_usuario || "",
+                    c
+                  )}
+              >
+                <CheckCheck size={13} />
+                <span>Descartar #{refDup.casoRef.indice + 1} (conservar este)</span>
+              </button>
+            </div>
+          {/if}
+        </div>
+      </div>
+    {/snippet}
+
+    {#snippet tarjetaPendiente(c)}
+      {@const p = c.prediccion}
+      {@const conf = infoConfianza(c.confianza_porcentaje)}
+      {@const esFaltaInfo = c.estado === "falta_info"}
+      {@const refDup = p ? resolverReferenciaDuplicado(c) : null}
+      <article
+        class="card masivo-case-card {esFaltaInfo ? 'is-missing' : ''} {c.posible_duplicado ? 'is-dup' : ''} {casoResaltadoId === c.id ? 'is-highlighted' : ''}"
+        data-caso-id={c.id}
+      >
+        <div class="masivo-case-head">
+          <div class="masivo-case-badges">
+            <span class="masivo-case-num">Caso #{c.indice + 1}</span>
+            {#if c.estado === "error"}
+              <span class="masivo-conf-pill is-low">Error IA</span>
+            {:else if esFaltaInfo}
+              <span class="masivo-conf-pill {conf.cls}">
+                {conf.label} · Información incompleta
+              </span>
+            {:else}
+              <span class="masivo-conf-pill {conf.cls}">
+                {conf.label}
+              </span>
+            {/if}
+            {#if c.posible_duplicado}
+              <span class="masivo-warn-pill">
+                Posible duplicado (#{c.posible_duplicado.numero})
+              </span>
+            {/if}
+            {#if !esFaltaInfo && c.campos_dudosos?.length > 0}
+              <span class="masivo-warn-pill">
+                Revisar: {c.campos_dudosos.join(", ")}
+              </span>
+            {/if}
+          </div>
+        </div>
+
+        {#if c.estado !== "error" && c.razones_incertidumbre?.length > 0 && (c.confianza_porcentaje ?? 0) < 100}
+          <p class="masivo-uncertainty-note">
+            <Info size={12} />
+            <span>{c.razones_incertidumbre.join(" · ")}</span>
+          </p>
+        {/if}
+
+        {#if c.error_msg}
+          <div class="masivo-orig-box">
+            <span class="masivo-orig-label">Texto original</span>
+            <p class="masivo-orig-text">{c.texto_original}</p>
+          </div>
+          <p class="form-error">{c.error_msg}</p>
+        {:else if p && refDup}
+          {@render comparacionDuplicado(c, p, refDup)}
+        {:else}
+          <div class="masivo-orig-box">
+            <span class="masivo-orig-label">Texto original</span>
+            <p class="masivo-orig-text">{c.texto_original}</p>
+          </div>
+
+          {#if p}
+            <div class="masivo-fields-wrap">
+              <div class="masivo-field-kv">
+                <span class="masivo-k">Radicado</span>
+                <span class="masivo-v">{p.radicado || "—"}</span>
+              </div>
+              <div class="masivo-field-kv">
+                <span class="masivo-k">Tipo</span>
+                <span class="masivo-v">{p.tipo || "—"}</span>
+              </div>
+              <div class="masivo-field-kv">
+                <span class="masivo-k">Juzgado</span>
+                <span class="masivo-v">{p.juzgado || "—"}</span>
+              </div>
+              <div class="masivo-field-kv">
+                <span class="masivo-k">Fecha / Hora</span>
+                <span class="masivo-v">{p.fecha || "—"} {p.hora || ""}</span>
+              </div>
+              {#if !esFaltaInfo}
+                <div class="masivo-field-kv">
+                  <span class="masivo-k">Realizada</span>
+                  <span class="masivo-v">
+                    <span class="badge {p.realizada === 'SI' ? 'badge-si' : 'badge-no'}">
+                      {p.realizada || "—"}
+                    </span>
+                    {#if p.realizada === "NO" && p.motivo}
+                      <span class="masivo-motivo-inline">· {p.motivo}</span>
+                    {/if}
+                  </span>
+                </div>
+                <div class="masivo-field-kv masivo-field-wide">
+                  <span class="masivo-k">Observaciones</span>
+                  <span class="masivo-v">{p.observaciones || "—"}</span>
+                </div>
+              {/if}
+            </div>
+          {/if}
+        {/if}
+
+        {#if esFaltaInfo}
+          <p class="masivo-missing-note">
+            <HelpCircle size={13} />
+            <span>
+              {c.pregunta_falta_info || "Faltan datos clave para registrar esta audiencia en la planilla."}
+            </span>
+          </p>
+        {/if}
+
+        {#if comentariosAbiertos[c.id]}
+          <div class="masivo-comment-row">
+            <input
+              type="text"
+              class="input"
+              aria-label={esFaltaInfo
+                ? `Motivo del descarte caso #${c.indice + 1}`
+                : `Comentario opcional para la IA caso #${c.indice + 1}`}
+              placeholder={esFaltaInfo
+                ? "Explica qué dato faltaba para enseñarle a la IA..."
+                : "Comentario opcional para la IA (se enviará junto con este caso)..."}
+              value={comentariosTexto[c.id] ?? c.comentario_usuario ?? ""}
+              oninput={(e) => {
+                comentariosTexto = {
+                  ...comentariosTexto,
+                  [c.id]: e.currentTarget.value,
+                };
+              }}
+            />
+          </div>
+        {/if}
+
+        <div class="masivo-case-actions">
+          <button
+            type="button"
+            class="btn btn-subtle"
+            onclick={() => toggleComentario(c.id)}
+          >
+            <MessageSquare size={13} />
+            <span>{!esFaltaInfo && comentariosAbiertos[c.id] ? "Ocultar comentario" : "Comentar"}</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-subtle"
+            disabled={bloqueoEnvio}
+            onclick={() => {
+              dupModalInicial = null;
+              modoEdicionModal = "enviar";
+              casoEnEdicion = c;
+            }}
+          >
+            <Pencil size={13} />
+            <span>{esFaltaInfo ? "Editar y enviar" : "Editar"}</span>
+          </button>
+          {#if esFaltaInfo}
+            <button
+              type="button"
+              class="btn btn-danger"
+              disabled={bloqueoEnvio}
+              onclick={() => manejarRechazar(c)}
+            >
+              <X size={13} />
+              <span>Confirmar falta de info</span>
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="btn btn-subtle masivo-reject-btn"
+              disabled={bloqueoEnvio}
+              onclick={() => manejarRechazar(c)}
+            >
+              <X size={13} />
+              <span>Falta info</span>
+            </button>
+          {/if}
+          {#if c.posible_duplicado}
+            {@const casoConservado =
+              refDup?.casoRef &&
+              (refDup.casoRef.estado === "por_revisar" || refDup.casoRef.estado === "falta_info")
+                ? refDup.casoRef
+                : null}
+            <button
+              type="button"
+              class="btn btn-subtle masivo-dup-btn"
+              disabled={bloqueoEnvio}
+              title={casoConservado
+                ? `Descarta el Caso #${c.indice + 1} como duplicado y deja el Caso #${casoConservado.indice + 1} disponible`
+                : "Descarta este caso como duplicado sin escribir en Excel"}
+              onclick={() => manejarConfirmarDuplicado(c, null, casoConservado)}
+            >
+              <CheckCheck size={13} />
+              <span>Sí, duplicado</span>
+            </button>
+          {/if}
+          {#if esFaltaInfo}
+            {#if p?.radicado?.trim()}
+              <button
+                type="button"
+                class="btn btn-solid"
+                disabled={bloqueoEnvio}
+                title="Guardar así y enseñar a la IA que este caso sí es válido sin el dato faltante"
+                onclick={() => manejarEnviarDirecto(c)}
+              >
+                <Check size={13} />
+                <span>Enviar así</span>
+              </button>
+            {/if}
+          {:else}
+            <button
+              type="button"
+              class="btn btn-solid"
+              disabled={!p || bloqueoEnvio}
+              onclick={() => manejarEnviarDirecto(c)}
+            >
+              <Check size={13} />
+              <span>{enviandoId === c.id ? "Enviando..." : "Enviar"}</span>
+            </button>
+          {/if}
+        </div>
+      </article>
+    {/snippet}
+
     <div class="masivo-cases-list">
       {#if subTab === "por_revisar"}
         {#if casosPorRevisar.length === 0}
@@ -667,153 +1163,17 @@
           </p>
         {:else}
           {#each casosPorRevisar as c (c.id)}
-            {@const p = c.prediccion}
-            {@const conf = infoConfianza(c.confianza_porcentaje)}
-            <article class="card masivo-case-card" data-caso-id={c.id}>
-              <div class="masivo-case-head">
-                <div class="masivo-case-badges">
-                  <span class="masivo-case-num">Caso #{c.indice + 1}</span>
-                  {#if c.estado === "error"}
-                    <span class="masivo-conf-pill is-low">Error IA</span>
-                  {:else}
-                    <span class="masivo-conf-pill {conf.cls}">
-                      {conf.label}
-                    </span>
-                  {/if}
-                  {#if c.posible_duplicado}
-                    <span class="masivo-warn-pill">
-                      Posible duplicado (#{c.posible_duplicado.numero})
-                    </span>
-                  {/if}
-                  {#if c.campos_dudosos?.length > 0}
-                    <span class="masivo-warn-pill">
-                      Revisar: {c.campos_dudosos.join(", ")}
-                    </span>
-                  {/if}
-                </div>
-              </div>
-
-              {#if c.estado !== "error" && c.razones_incertidumbre?.length > 0 && (c.confianza_porcentaje ?? 0) < 100}
-                <p class="masivo-uncertainty-note">
-                  <Info size={12} />
-                  <span>{c.razones_incertidumbre.join(" · ")}</span>
-                </p>
-              {/if}
-
-              <div class="masivo-orig-box">
-                <span class="masivo-orig-label">Texto original</span>
-                <p class="masivo-orig-text">{c.texto_original}</p>
-              </div>
-
-              {#if c.error_msg}
-                <p class="form-error">{c.error_msg}</p>
-              {:else if p}
-                <div class="masivo-fields-wrap">
-                  <div class="masivo-field-kv">
-                    <span class="masivo-k">Radicado</span>
-                    <span class="masivo-v">{p.radicado || "—"}</span>
-                  </div>
-                  <div class="masivo-field-kv">
-                    <span class="masivo-k">Tipo</span>
-                    <span class="masivo-v">{p.tipo || "—"}</span>
-                  </div>
-                  <div class="masivo-field-kv">
-                    <span class="masivo-k">Juzgado</span>
-                    <span class="masivo-v">{p.juzgado || "—"}</span>
-                  </div>
-                  <div class="masivo-field-kv">
-                    <span class="masivo-k">Fecha / Hora</span>
-                    <span class="masivo-v">{p.fecha || "—"} {p.hora || ""}</span>
-                  </div>
-                  <div class="masivo-field-kv">
-                    <span class="masivo-k">Realizada</span>
-                    <span class="masivo-v">
-                      <span class="badge {p.realizada === 'SI' ? 'badge-si' : 'badge-no'}">
-                        {p.realizada || "—"}
-                      </span>
-                      {#if p.realizada === "NO" && p.motivo}
-                        <span class="masivo-motivo-inline">· {p.motivo}</span>
-                      {/if}
-                    </span>
-                  </div>
-                  <div class="masivo-field-kv masivo-field-wide">
-                    <span class="masivo-k">Observaciones</span>
-                    <span class="masivo-v">{p.observaciones || "—"}</span>
-                  </div>
-                </div>
-              {/if}
-
-              {#if comentariosAbiertos[c.id]}
-                <div class="masivo-comment-row">
-                  <input
-                    type="text"
-                    class="input"
-                    aria-label="Comentario opcional para la IA caso #{c.indice + 1}"
-                    placeholder="Comentario opcional para la IA (se enviará junto con este caso)..."
-                    value={comentariosTexto[c.id] ?? c.comentario_usuario ?? ""}
-                    oninput={(e) => {
-                      comentariosTexto = {
-                        ...comentariosTexto,
-                        [c.id]: e.currentTarget.value,
-                      };
-                    }}
-                  />
-                </div>
-              {/if}
-
-              <div class="masivo-case-actions">
-                <button
-                  type="button"
-                  class="btn btn-subtle"
-                  onclick={() => toggleComentario(c.id)}
-                >
-                  <MessageSquare size={13} />
-                  <span>{comentariosAbiertos[c.id] ? "Ocultar comentario" : "Comentar"}</span>
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-subtle"
-                  disabled={bloqueoEnvio}
-                  onclick={() => {
-                    dupModalInicial = null;
-                    modoEdicionModal = "enviar";
-                    casoEnEdicion = c;
-                  }}
-                >
-                  <Pencil size={13} />
-                  <span>Editar</span>
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-subtle masivo-reject-btn"
-                  disabled={bloqueoEnvio}
-                  onclick={() => manejarRechazar(c)}
-                >
-                  <X size={13} />
-                  <span>Falta info</span>
-                </button>
-                {#if c.posible_duplicado}
-                  <button
-                    type="button"
-                    class="btn btn-subtle masivo-dup-btn"
-                    disabled={bloqueoEnvio}
-                    onclick={() => manejarConfirmarDuplicado(c)}
-                  >
-                    <CheckCheck size={13} />
-                    <span>Sí, duplicado</span>
-                  </button>
-                {/if}
-                <button
-                  type="button"
-                  class="btn btn-solid"
-                  disabled={!p || bloqueoEnvio}
-                  onclick={() => manejarEnviarDirecto(c)}
-                >
-                  <Check size={13} />
-                  <span>{enviandoId === c.id ? "Enviando..." : "Enviar"}</span>
-                </button>
-              </div>
-            </article>
+            {@render tarjetaPendiente(c)}
+          {/each}
+        {/if}
+      {:else if subTab === "duplicados"}
+        {#if casosDuplicados.length === 0}
+          <p class="masivo-empty-state">
+            No hay posibles duplicados pendientes en este lote.
+          </p>
+        {:else}
+          {#each casosDuplicados as c (c.id)}
+            {@render tarjetaPendiente(c)}
           {/each}
         {/if}
       {:else if subTab === "falta_info"}
@@ -823,121 +1183,7 @@
           </p>
         {:else}
           {#each casosFaltaInfo as c (c.id)}
-            {@const p = c.prediccion}
-            {@const conf = infoConfianza(c.confianza_porcentaje)}
-            <article class="card masivo-case-card is-missing" data-caso-id={c.id}>
-              <div class="masivo-case-head">
-                <div class="masivo-case-badges">
-                  <span class="masivo-case-num">Caso #{c.indice + 1}</span>
-                  <span class="masivo-conf-pill {conf.cls}">
-                    {conf.label} · Información incompleta
-                  </span>
-                </div>
-              </div>
-
-              {#if c.razones_incertidumbre?.length > 0 && (c.confianza_porcentaje ?? 0) < 100}
-                <p class="masivo-uncertainty-note">
-                  <Info size={12} />
-                  <span>{c.razones_incertidumbre.join(" · ")}</span>
-                </p>
-              {/if}
-
-              <div class="masivo-orig-box">
-                <span class="masivo-orig-label">Texto original</span>
-                <p class="masivo-orig-text">{c.texto_original}</p>
-              </div>
-
-              {#if p}
-                <div class="masivo-fields-wrap">
-                  <div class="masivo-field-kv">
-                    <span class="masivo-k">Radicado</span>
-                    <span class="masivo-v">{p.radicado || "—"}</span>
-                  </div>
-                  <div class="masivo-field-kv">
-                    <span class="masivo-k">Tipo</span>
-                    <span class="masivo-v">{p.tipo || "—"}</span>
-                  </div>
-                  <div class="masivo-field-kv">
-                    <span class="masivo-k">Juzgado</span>
-                    <span class="masivo-v">{p.juzgado || "—"}</span>
-                  </div>
-                  <div class="masivo-field-kv">
-                    <span class="masivo-k">Fecha / Hora</span>
-                    <span class="masivo-v">{p.fecha || "—"} {p.hora || ""}</span>
-                  </div>
-                </div>
-              {/if}
-
-              <p class="masivo-missing-note">
-                <HelpCircle size={13} />
-                <span>
-                  {c.pregunta_falta_info || "Faltan datos clave para registrar esta audiencia en la planilla."}
-                </span>
-              </p>
-
-              {#if comentariosAbiertos[c.id]}
-                <div class="masivo-comment-row">
-                  <input
-                    type="text"
-                    class="input"
-                    aria-label="Motivo del descarte caso #{c.indice + 1}"
-                    placeholder="Explica qué dato faltaba para enseñarle a la IA..."
-                    value={comentariosTexto[c.id] ?? c.comentario_usuario ?? ""}
-                    oninput={(e) => {
-                      comentariosTexto = {
-                        ...comentariosTexto,
-                        [c.id]: e.currentTarget.value,
-                      };
-                    }}
-                  />
-                </div>
-              {/if}
-
-              <div class="masivo-case-actions">
-                <button
-                  type="button"
-                  class="btn btn-subtle"
-                  onclick={() => toggleComentario(c.id)}
-                >
-                  <MessageSquare size={13} />
-                  <span>Comentar</span>
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-subtle"
-                  disabled={bloqueoEnvio}
-                  onclick={() => {
-                    dupModalInicial = null;
-                    modoEdicionModal = "enviar";
-                    casoEnEdicion = c;
-                  }}
-                >
-                  <Pencil size={13} />
-                  <span>Editar y enviar</span>
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-danger"
-                  disabled={bloqueoEnvio}
-                  onclick={() => manejarRechazar(c)}
-                >
-                  <X size={13} />
-                  <span>Confirmar falta de info</span>
-                </button>
-                {#if p?.radicado?.trim()}
-                  <button
-                    type="button"
-                    class="btn btn-solid"
-                    disabled={bloqueoEnvio}
-                    title="Guardar así y enseñar a la IA que este caso sí es válido sin el dato faltante"
-                    onclick={() => manejarEnviarDirecto(c)}
-                  >
-                    <Check size={13} />
-                    <span>Enviar así</span>
-                  </button>
-                {/if}
-              </div>
-            </article>
+            {@render tarjetaPendiente(c)}
           {/each}
         {/if}
       {:else}
@@ -948,7 +1194,10 @@
         {:else}
           {#each casosRecienEnviados as c (c.id)}
             {@const p = c.prediccion}
-            <article class="card masivo-case-card is-sent" data-caso-id={c.id}>
+            <article
+              class="card masivo-case-card is-sent {casoResaltadoId === c.id ? 'is-highlighted' : ''}"
+              data-caso-id={c.id}
+            >
               <div class="masivo-case-head">
                 <div class="masivo-case-badges">
                   <span class="masivo-case-num">Caso #{c.indice + 1}</span>
@@ -1016,6 +1265,7 @@
   duplicadoInicial={dupModalInicial}
   {juzgadosGuardados}
   {tiposGuardados}
+  {registros}
   guardando={bloqueoEnvio}
   onGuardar={manejarGuardarModal}
   onConfirmarDuplicado={(casoModal, com) => manejarConfirmarDuplicado(casoModal, com)}

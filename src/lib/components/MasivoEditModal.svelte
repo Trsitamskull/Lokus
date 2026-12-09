@@ -3,11 +3,16 @@
   import { X, Plus, CheckCircle2, XCircle, AlertTriangle, HelpCircle } from "@lucide/svelte";
   import CustomSelect from "./CustomSelect.svelte";
   import DatePickerInput from "./DatePickerInput.svelte";
+  import TimePickerInput from "./TimePickerInput.svelte";
   import {
     TIPOS_AUDIENCIA,
     MOTIVOS_LABELS,
     JUZGADOS_BASE,
     normalizarClaveCatalogo,
+    esFechaCalendarioValida,
+    obtenerFechaHoyStr,
+    parsearHoraHHMM,
+    formatearHoraHHMM,
   } from "../constants.js";
 
   let {
@@ -16,6 +21,7 @@
     duplicadoInicial = null,
     juzgadosGuardados = [],
     tiposGuardados = [],
+    registros = [],
     guardando = false,
     onGuardar = null,
     onConfirmarDuplicado = null,
@@ -33,7 +39,8 @@
   let juzgadoSeleccionado = $state("");
   let juzgadoOtra = $state("");
   let fecha = $state("");
-  let hora = $state("");
+  let hora24 = $state("");
+  let minuto = $state("");
   let realizada = $state("SI");
   let motivo = $state("");
   let observaciones = $state("");
@@ -42,6 +49,19 @@
   let dupPendiente = $state(null);
   let guardandoJuzgadoOtra = $state(false);
   let guardandoTipoOtra = $state(false);
+  let fechaTouched = $state(false);
+  let horaTouched = $state(false);
+  let horaResetTick = $state(0);
+  let timePickerEl = $state(null);
+  let intentoEnviar = $state(false);
+
+  let errorFecha = $derived.by(() => {
+    if (!(fechaTouched || intentoEnviar)) return "";
+    if (!fecha.trim()) return "";
+    return esFechaCalendarioValida(fecha)
+      ? ""
+      : "Ingresa una fecha válida en formato DD/MM/AAAA (2018–2050).";
+  });
 
   let opcionesTipo = $derived.by(() => {
     const baseSinOtra = TIPOS_AUDIENCIA.filter((t) => t !== "Otra");
@@ -114,13 +134,19 @@
       const p = casoRef.prediccion || {};
       radicado = p.radicado || "";
       fecha = p.fecha || "";
-      hora = p.hora || "";
+      const horaParsed = parsearHoraHHMM(p.hora || "");
+      hora24 = horaParsed.hora;
+      minuto = horaParsed.minuto;
       realizada = String(p.realizada || "SI").toUpperCase() === "NO" ? "NO" : "SI";
       motivo = p.motivo || "";
       observaciones = p.observaciones || "";
       comentarioUsuario = casoRef.comentario_usuario || "";
       errorLocal = "";
       dupPendiente = dupRef || casoRef.posible_duplicado || null;
+      fechaTouched = false;
+      horaTouched = false;
+      horaResetTick += 1;
+      intentoEnviar = false;
 
       const tipoRaw = String(p.tipo || "").trim();
       const tipoMatch = opcionesTipo.find(
@@ -195,7 +221,7 @@
       radicado: radicado.trim(),
       tipo: tipoFinal,
       fecha: fecha.trim(),
-      hora: hora.trim(),
+      hora: formatearHoraHHMM(hora24, minuto),
       juzgado: juzFinal,
       realizada,
       motivo: realizada === "NO" ? motivo.trim() : "",
@@ -206,6 +232,15 @@
   async function manejarSubmit(permitirDuplicado = false) {
     if (!caso || guardando) return;
     errorLocal = "";
+    intentoEnviar = true;
+    if (errorFecha) {
+      document.getElementById("masivo-fecha")?.focus();
+      return;
+    }
+    if (timePickerEl?.obtenerError(true)) {
+      timePickerEl.focusHora();
+      return;
+    }
     const datosFinales = construirDatosFinales();
     if (!datosFinales.radicado) {
       errorLocal = "El campo Radicado / Procesado es obligatorio.";
@@ -282,30 +317,66 @@
           manejarSubmit(false);
         }}
       >
-        <div class="field">
-          <label class="field-label" for="masivo-radicado">Radicado y procesado</label>
+        <div class="field-group">
+          <div class="field-header">
+            <label class="field-label" for="masivo-radicado">Radicado y procesado</label>
+            <span class="shortcut-hint">Obligatorio</span>
+          </div>
           <input id="masivo-radicado" type="text" class="input" bind:value={radicado} />
         </div>
 
         <div class="masivo-edit-row">
-          <div class="field">
-            <label class="field-label" for="masivo-fecha">Fecha</label>
-            <DatePickerInput id="masivo-fecha" bind:value={fecha} />
-          </div>
-          <div class="field">
-            <label class="field-label" for="masivo-hora">Hora (HH:MM)</label>
-            <input
-              id="masivo-hora"
-              type="text"
-              class="input"
-              placeholder="Ej: 09:30"
-              bind:value={hora}
+          <div class="field-group">
+            <div class="field-header">
+              <label class="field-label" for="masivo-fecha">Fecha</label>
+              <div class="field-header">
+                <span class="shortcut-hint">Opcional</span>
+                <button
+                  type="button"
+                  class="inline-action-link"
+                  onclick={() => {
+                    fecha = obtenerFechaHoyStr();
+                    fechaTouched = true;
+                  }}
+                >
+                  Hoy
+                </button>
+              </div>
+            </div>
+            <DatePickerInput
+              id="masivo-fecha"
+              name="masivo-fecha"
+              bind:value={fecha}
+              {registros}
+              invalid={Boolean(errorFecha)}
+              describedBy={errorFecha ? "masivo-fecha-error-msg" : undefined}
+              onBlur={() => (fechaTouched = true)}
+              placeholder="DD/MM/AAAA (opcional)"
             />
+            {#if errorFecha}
+              <span id="masivo-fecha-error-msg" class="field-error-msg">{errorFecha}</span>
+            {/if}
           </div>
+
+          <TimePickerInput
+            bind:this={timePickerEl}
+            idHora="masivo-hora"
+            idMinuto="masivo-minuto"
+            errorId="masivo-hora-error-msg"
+            bind:hora={hora24}
+            bind:minuto
+            bind:touched={horaTouched}
+            {intentoEnviar}
+            resetTick={horaResetTick}
+            showPresets={false}
+          />
         </div>
 
-        <div class="field">
-          <label class="field-label" for="masivo-tipo">Tipo de audiencia</label>
+        <div class="field-group">
+          <div class="field-header">
+            <label class="field-label" for="masivo-tipo">Tipo de audiencia</label>
+            <span class="shortcut-hint">Opcional</span>
+          </div>
           <CustomSelect
             id="masivo-tipo"
             bind:value={tipoSeleccionado}
@@ -349,8 +420,11 @@
           {/if}
         </div>
 
-        <div class="field">
-          <label class="field-label" for="masivo-juzgado">Juzgado</label>
+        <div class="field-group">
+          <div class="field-header">
+            <label class="field-label" for="masivo-juzgado">Juzgado</label>
+            <span class="shortcut-hint">Opcional</span>
+          </div>
           <CustomSelect
             id="masivo-juzgado"
             bind:value={juzgadoSeleccionado}
@@ -395,34 +469,45 @@
         </div>
 
         <div class="masivo-edit-row">
-          <div class="field">
+          <div class="field-group">
             <span class="field-label">¿Se realizó?</span>
-            <div class="segmented-control" role="group" aria-label="¿Se realizó la audiencia?">
+            <div
+              class="segmented-control"
+              role="radiogroup"
+              aria-label="¿Se realizó la audiencia?"
+            >
               <button
                 type="button"
-                class="seg-btn {realizada === 'SI' ? 'active is-si' : ''}"
+                role="radio"
+                aria-checked={realizada === "SI"}
+                class="segmented-option {realizada === 'SI' ? 'is-si' : ''}"
                 onclick={() => {
                   realizada = "SI";
                   motivo = "";
                 }}
               >
-                <CheckCircle2 size={13} />
+                <CheckCircle2 size={15} strokeWidth={2} />
                 <span>SI</span>
               </button>
               <button
                 type="button"
-                class="seg-btn {realizada === 'NO' ? 'active is-no' : ''}"
+                role="radio"
+                aria-checked={realizada === "NO"}
+                class="segmented-option {realizada === 'NO' ? 'is-no' : ''}"
                 onclick={() => (realizada = "NO")}
               >
-                <XCircle size={13} />
+                <XCircle size={15} strokeWidth={2} />
                 <span>NO</span>
               </button>
             </div>
           </div>
 
           {#if realizada === "NO"}
-            <div class="field">
-              <label class="field-label" for="masivo-motivo">Motivo</label>
+            <div class="field-group">
+              <div class="field-header">
+                <label class="field-label" for="masivo-motivo">Motivo</label>
+                <span class="shortcut-hint">Causal</span>
+              </div>
               <CustomSelect
                 id="masivo-motivo"
                 bind:value={motivo}
@@ -434,15 +519,21 @@
           {/if}
         </div>
 
-        <div class="field">
-          <label class="field-label" for="masivo-obs">Observaciones</label>
+        <div class="field-group">
+          <div class="field-header">
+            <label class="field-label" for="masivo-obs">Observaciones</label>
+            <span class="shortcut-hint">Opcional</span>
+          </div>
           <textarea id="masivo-obs" rows="2" class="input" bind:value={observaciones}></textarea>
         </div>
 
-        <div class="field">
-          <label class="field-label" for="masivo-comentario">
-            Comentario opcional para la IA (enseña tu criterio al guardar)
-          </label>
+        <div class="field-group">
+          <div class="field-header">
+            <label class="field-label" for="masivo-comentario">
+              Comentario para la IA (enseña tu criterio al guardar)
+            </label>
+            <span class="shortcut-hint">Opcional</span>
+          </div>
           <input
             id="masivo-comentario"
             type="text"
@@ -461,7 +552,13 @@
           <div class="duplicado-card" role="alert">
             <div class="masivo-dup-title">
               <AlertTriangle size={14} />
-              <strong>Posible audiencia duplicada (registro #{dupPendiente.numero})</strong>
+              <strong>
+                Posible audiencia duplicada (
+                {Number(dupPendiente.fila_excel || 0) === 0
+                  ? `caso #${dupPendiente.numero} del lote`
+                  : `registro #${dupPendiente.numero} en planilla`}
+                )
+              </strong>
             </div>
             <p class="duplicado-meta">
               {dupPendiente.radicado}

@@ -15,6 +15,7 @@
     UserCheck,
     User,
     Pencil,
+    Settings,
   } from "@lucide/svelte";
   import {
     TIPOS_AUDIENCIA,
@@ -2390,18 +2391,21 @@
     }
   }
 
-  async function confirmarDuplicadoCasoMasivo({ caso, comentarioUsuario = null }) {
+  async function confirmarDuplicadoCasoMasivo({
+    caso,
+    comentarioUsuario = null,
+    casoConservado = null,
+  }) {
     try {
       loteMasivo = await invoke("cmd_confirmar_duplicado_masivo", {
         casoId: caso.id,
         comentarioUsuario: comentarioUsuario || null,
       });
       await cargarResumenAprendizaje();
-      mostrarToast(
-        `Caso #${caso.indice + 1} descartado como duplicado (aprendizaje guardado)`,
-        "info",
-        2800
-      );
+      const msg = casoConservado
+        ? `Caso #${caso.indice + 1} descartado como duplicado. Caso #${casoConservado.indice + 1} queda disponible para revisar, enviar o rechazar.`
+        : `Caso #${caso.indice + 1} descartado como duplicado (aprendizaje guardado)`;
+      mostrarToast(msg, "info", 3200);
       programarAutoSyncDrive();
     } catch (e) {
       mostrarToast(`No se pudo marcar como duplicado: ${e}`, "error", 3600);
@@ -3200,6 +3204,18 @@
         <button
           type="button"
           class="mini-icon-btn share-learning-btn"
+          onclick={abrirConfiguracionIa}
+          title={aiStatus.configured
+            ? `Configuración de IA (${aiStatus.model})`
+            : "Configuración de IA"}
+          aria-label="Configuración de IA"
+        >
+          <Settings size={15} />
+        </button>
+
+        <button
+          type="button"
+          class="mini-icon-btn share-learning-btn"
           onclick={() => abrirModalPortabilidad("exportar")}
           title="Exportar o importar respaldos y estadísticas"
           aria-label="Exportar o importar datos"
@@ -3387,6 +3403,7 @@
           {aiStatus}
           {juzgadosGuardados}
           {tiposGuardados}
+          {registros}
           lote={loteMasivo}
           {capacidadPlanilla}
           procesando={procesandoMasivo}

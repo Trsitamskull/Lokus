@@ -1164,6 +1164,7 @@ function mockTauriInit(opts = {}) {
             defensor: defensoresPorArchivo[args.archivoDestino] || "Dra. Laura Gómez",
             fuente_nombre: args.archivoNombre || "Texto pegado",
             incluirDupBadge: String(args.textoDirecto || "").includes("DUPLICADO_CON_BADGE"),
+            incluirDupInterno: String(args.textoDirecto || "").includes("DUPLICADO_INTERNO_LOTE"),
             incluirFaltaConRadicado: String(args.textoDirecto || "").includes("FALTA_HORA_CON_RAD"),
             modoCincoBandas: String(args.textoDirecto || "").includes("CINCO_BANDAS"),
             modoSolo95Sin100: String(args.textoDirecto || "").includes("SOLO_95_SIN_100"),
@@ -1177,6 +1178,7 @@ function mockTauriInit(opts = {}) {
         case "cmd_procesar_lote_masivo": {
           const destino = loteMasivoMock?.archivo_destino || archivos[0];
           const conDupBadge = Boolean(loteMasivoMock?.incluirDupBadge);
+          const conDupInterno = Boolean(loteMasivoMock?.incluirDupInterno);
           const conFaltaRad = Boolean(loteMasivoMock?.incluirFaltaConRadicado);
           const modoCincoBandas = Boolean(loteMasivoMock?.modoCincoBandas);
           const modoSolo95Sin100 = Boolean(loteMasivoMock?.modoSolo95Sin100);
@@ -1481,17 +1483,27 @@ function mockTauriInit(opts = {}) {
                     campos_dudosos: ["juzgado"],
                     posible_falta_info: false,
                     pregunta_falta_info: "",
-                    posible_duplicado: conDupBadge
+                    posible_duplicado: conDupInterno
                       ? {
-                          numero: 18,
-                          fila_excel: 24,
-                          radicado: "200016001075202600222 MARIA PAZ",
+                          numero: 1,
+                          fila_excel: 0,
+                          radicado: "200016001075202600001 JUAN PEREZ",
                           fecha: "19/01/2026",
-                          hora: "14:00",
-                          tipo: "Audiencia preparatoria",
-                          juzgado: "Juzgado 2 Penal del Circuito de Valledupar",
+                          hora: "09:00",
+                          tipo: "Audiencia de juicio oral",
+                          juzgado: "Juzgado 1 Penal del Circuito de Valledupar",
                         }
-                      : null,
+                      : conDupBadge
+                        ? {
+                            numero: 18,
+                            fila_excel: 24,
+                            radicado: "200016001075202600222 MARIA PAZ",
+                            fecha: "19/01/2026",
+                            hora: "14:00",
+                            tipo: "Audiencia preparatoria",
+                            juzgado: "Juzgado 2 Penal del Circuito de Valledupar",
+                          }
+                        : null,
                     archivo_destino: destino,
                     prediccion: {
                       radicado: "200016001075202600222 MARIA PAZ",
@@ -1593,31 +1605,63 @@ function mockTauriInit(opts = {}) {
         }
         case "cmd_rechazar_caso_masivo": {
           window.__LOKUS_TEST_CALLS__.masivoRechazar.push(args);
+          const rechazado = loteMasivoMock.casos.find((c) => c.id === args.casoId);
+          const numRechazado = rechazado ? Number(rechazado.indice) + 1 : -1;
           loteMasivoMock = {
             ...loteMasivoMock,
             ediciones_desde_ultima_reevaluacion: loteMasivoMock.ediciones_desde_ultima_reevaluacion + 1,
-            casos: loteMasivoMock.casos.map((c) =>
-              c.id === args.casoId ? { ...c, estado: "descartado" } : c
-            ),
+            casos: loteMasivoMock.casos.map((c) => {
+              if (c.id === args.casoId) return { ...c, estado: "descartado" };
+              if (
+                c.posible_duplicado &&
+                Number(c.posible_duplicado.fila_excel || 0) === 0 &&
+                Number(c.posible_duplicado.numero || 0) === numRechazado
+              ) {
+                return {
+                  ...c,
+                  posible_duplicado: null,
+                  razones_incertidumbre: (c.razones_incertidumbre || []).filter(
+                    (r) => r !== "Posible duplicado detectado en la planilla o en el lote."
+                  ),
+                };
+              }
+              return c;
+            }),
           };
           return loteMasivoMock;
         }
         case "cmd_confirmar_duplicado_masivo": {
           window.__LOKUS_TEST_CALLS__.masivoConfirmarDuplicado.push(args);
           const com = String(args.comentarioUsuario || "").trim();
+          const confirmado = loteMasivoMock.casos.find((c) => c.id === args.casoId);
+          const numConfirmado = confirmado ? Number(confirmado.indice) + 1 : -1;
           loteMasivoMock = {
             ...loteMasivoMock,
             ediciones_desde_ultima_reevaluacion:
               loteMasivoMock.ediciones_desde_ultima_reevaluacion + (com ? 1 : 0),
-            casos: loteMasivoMock.casos.map((c) =>
-              c.id === args.casoId
-                ? {
-                    ...c,
-                    estado: "descartado_duplicado",
-                    comentario_usuario: com || c.comentario_usuario || "",
-                  }
-                : c
-            ),
+            casos: loteMasivoMock.casos.map((c) => {
+              if (c.id === args.casoId) {
+                return {
+                  ...c,
+                  estado: "descartado_duplicado",
+                  comentario_usuario: com || c.comentario_usuario || "",
+                };
+              }
+              if (
+                c.posible_duplicado &&
+                Number(c.posible_duplicado.fila_excel || 0) === 0 &&
+                Number(c.posible_duplicado.numero || 0) === numConfirmado
+              ) {
+                return {
+                  ...c,
+                  posible_duplicado: null,
+                  razones_incertidumbre: (c.razones_incertidumbre || []).filter(
+                    (r) => r !== "Posible duplicado detectado en la planilla o en el lote."
+                  ),
+                };
+              }
+              return c;
+            }),
           };
           return loteMasivoMock;
         }
@@ -1836,19 +1880,51 @@ test.describe("Lokus UI smoke checks", () => {
       .poll(async () => Math.abs((await medirTopbar()).navWidth - topbarAbierto.navWidth))
       .toBeLessThan(2);
 
-    // Acceso directo al defensor desde .active-doc-bar
+    // Acceso directo al defensor desde .active-doc-bar y botón Configuración de IA en .header-right
+    await expect(page.getByRole("button", { name: "Configurar modelo de IA" })).toHaveCount(0);
+    const configIaTopBtn = page.locator(".header-right").getByRole("button", { name: "Configuración de IA" });
+    await expect(configIaTopBtn).toBeVisible();
+    await configIaTopBtn.click();
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Inteligencia Artificial y Aprendizaje" })
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
+
     await page.locator(".active-doc-defensor-btn").click();
     await expect(page.getByRole("heading", { name: "Defensor Público de la planilla" })).toBeVisible();
     await page.keyboard.press("Escape");
 
-    // Validación 12h, AM/PM, flechas ←/→ y presets en Hora
+    // Validación 12h (límites 01..12 y 00..59), AM/PM, flechas ↑/↓/←/→ y presets en Hora
     const horaInput = page.locator("#hora");
     const minutoInput = page.locator("#minuto");
     await horaInput.fill("15");
-    await expect(page.locator("#hora-error-msg")).toHaveCount(0);
-    await minutoInput.blur();
+    await expect(horaInput).toHaveValue("12");
+    await horaInput.fill("00");
+    await expect(horaInput).toHaveValue("01");
+    await minutoInput.fill("75");
+    await expect(minutoInput).toHaveValue("59");
+    await minutoInput.fill("00");
+    await expect(minutoInput).toHaveValue("00");
+
+    // Flechas ↑/↓ envuelven 01↔12 en hora y 00↔59 en minutos
+    await horaInput.focus();
+    await page.keyboard.press("ArrowDown");
+    await expect(horaInput).toHaveValue("12");
+    await page.keyboard.press("ArrowUp");
+    await expect(horaInput).toHaveValue("01");
+    await minutoInput.focus();
+    await page.keyboard.press("ArrowDown");
+    await expect(minutoInput).toHaveValue("59");
+    await page.keyboard.press("ArrowUp");
+    await expect(minutoInput).toHaveValue("00");
+
+    // Minutos sin hora muestra error al perder foco de la caja
+    await horaInput.fill("");
+    await minutoInput.fill("30");
     await page.locator("#radicado").focus();
-    await expect(page.locator("#hora-error-msg")).toContainText("01 y 12");
+    await expect(page.locator("#hora-error-msg")).toContainText(
+      "Indica la hora (01 a 12) junto con los minutos."
+    );
     await horaInput.fill("02");
     await minutoInput.fill("30");
     await expect(page.locator("#hora-error-msg")).toHaveCount(0);
@@ -3318,6 +3394,86 @@ test.describe("Lokus UI smoke checks", () => {
     await page.getByRole("button", { name: "Editar en planilla" }).click();
     const editDialog = page.locator("dialog[open]");
     await expect(editDialog).toBeVisible();
+
+    const masivoFechaInput = editDialog.locator("#masivo-fecha");
+    await expect(masivoFechaInput).toHaveAttribute("placeholder", "DD/MM/AAAA (opcional)");
+    await masivoFechaInput.click();
+    await expect(editDialog.locator("#masivo-fecha-calendar-popover")).toBeVisible();
+    await editDialog.getByRole("button", { name: "Hoy", exact: true }).click();
+    const fechaHoyVal = await masivoFechaInput.inputValue();
+    expect(fechaHoyVal).toMatch(/^\d{2}\/\d{2}\/\d{4}$/);
+
+    await masivoFechaInput.fill("99992026");
+    await editDialog.getByRole("button", { name: "Guardar cambios" }).click();
+    await expect(editDialog.locator("#masivo-fecha-error-msg")).toContainText(
+      "Ingresa una fecha válida en formato DD/MM/AAAA (2018–2050)."
+    );
+    await expect(editDialog).toBeVisible();
+
+    await masivoFechaInput.fill(fechaHoyVal.replace(/\//g, ""));
+    await expect(editDialog.locator("#masivo-fecha-error-msg")).toHaveCount(0);
+    await editDialog.locator("#masivo-hora").click();
+    await expect(editDialog.locator("#masivo-fecha-calendar-popover")).toHaveCount(0);
+
+    // Paridad de Hora 12h + AM/PM + validación inline sin comodines largos en MasivoEditModal
+    await expect(editDialog.locator(".time-presets")).toHaveCount(0);
+    await expect(editDialog.locator("#masivo-hora")).toHaveValue("09");
+    await expect(editDialog.locator("#masivo-minuto")).toHaveValue("00");
+    await expect(editDialog.getByRole("button", { name: "AM", exact: true })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+
+    await editDialog.locator("#masivo-hora").fill("99");
+    await expect(editDialog.locator("#masivo-hora")).toHaveValue("12");
+    await editDialog.locator("#masivo-hora").fill("00");
+    await expect(editDialog.locator("#masivo-hora")).toHaveValue("01");
+    await editDialog.locator("#masivo-minuto").fill("80");
+    await expect(editDialog.locator("#masivo-minuto")).toHaveValue("59");
+
+    await editDialog.locator("#masivo-hora").fill("");
+    await editDialog.getByRole("button", { name: "Guardar cambios" }).click();
+    await expect(editDialog.locator("#masivo-hora-error-msg")).toContainText(
+      "Indica la hora (01 a 12) junto con los minutos."
+    );
+    await expect(editDialog).toBeVisible();
+
+    await editDialog.locator("#masivo-hora").fill("03");
+    await editDialog.locator("#masivo-minuto").fill("00");
+    await editDialog.getByRole("button", { name: "PM", exact: true }).click();
+    await expect(editDialog.getByRole("button", { name: "PM", exact: true })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    await expect(editDialog.locator("#masivo-hora-error-msg")).toHaveCount(0);
+
+    // Verificar SI / NO + Motivo al lado en escritorio y desplegable compacto
+    await editDialog.getByRole("radio", { name: "NO", exact: true }).click();
+    const radioBox = await editDialog.getByRole("radiogroup", { name: "¿Se realizó la audiencia?" }).boundingBox();
+    const motivoBox = await editDialog.locator("#masivo-motivo").boundingBox();
+    expect(radioBox && motivoBox).toBeTruthy();
+    expect(motivoBox.x).toBeGreaterThan(radioBox.x);
+    await editDialog.locator("#masivo-motivo").click();
+    await expect(editDialog.getByRole("option", { name: "Fiscalía", exact: true })).toBeVisible();
+    await editDialog.getByRole("option", { name: "Fiscalía", exact: true }).click();
+    await editDialog.getByRole("radio", { name: "SI", exact: true }).click();
+    await expect(editDialog.locator("#masivo-motivo")).toHaveCount(0);
+
+    // Verificar que los desplegables dentro de MasivoEditModal son compactos (3-4 opciones visibles)
+    await editDialog.locator("#masivo-tipo").click();
+    const masivoTipoList = editDialog.locator(".custom-select-list");
+    await expect(masivoTipoList).toBeVisible();
+    const dimsLista = await masivoTipoList.evaluate((el) => {
+      const style = window.getComputedStyle(el);
+      return {
+        maxHeight: style.maxHeight,
+        clientHeight: el.clientHeight,
+      };
+    });
+    expect(dimsLista.maxHeight).toBe("132px");
+    expect(dimsLista.clientHeight).toBeLessThanOrEqual(136);
+    await editDialog.locator("#masivo-tipo").click();
+
     await editDialog.getByLabel("Observaciones").fill("Editado desde Recién enviados.");
     await editDialog.getByRole("button", { name: "Guardar cambios" }).click();
     await expect(editDialog).toBeHidden();
@@ -3331,6 +3487,9 @@ test.describe("Lokus UI smoke checks", () => {
     expect(calls.masivoEnviar[0].comentarioUsuario).toBe("Excelente extracción");
     expect(calls.masivoRechazar).toHaveLength(1);
     expect(calls.masivoEditarEnviado).toHaveLength(1);
+    expect(calls.masivoEditarEnviado[0].datosFinales.hora).toBe("15:00");
+    expect(calls.masivoEditarEnviado[0].datosFinales.realizada).toBe("SI");
+    expect(calls.masivoEditarEnviado[0].datosFinales.motivo).toBe("");
     expect(calls.masivoDeshacer).toHaveLength(1);
 
     expect(errors).toEqual([]);
@@ -3629,17 +3788,39 @@ test.describe("Lokus UI smoke checks", () => {
     // Caso #1 (sin posible_duplicado) NO debe mostrar el botón "Sí, duplicado"
     await expect(tarjetas.nth(0).getByRole("button", { name: "Sí, duplicado" })).toHaveCount(0);
 
-    // Caso #2 (con posible_duplicado #18) SÍ debe mostrar la insignia y el botón "Sí, duplicado"
+    // Caso #2 (con posible_duplicado #18) SÍ debe mostrar la insignia, comparación lado a lado y botón "Sí, duplicado"
+    const tabDuplicados = page.getByRole("tab", { name: /Duplicados/i });
+    await expect(tabDuplicados).toBeVisible();
+    await expect(tabDuplicados).toContainText("1");
+
     const tarjetaDup = tarjetas.nth(1);
     await expect(tarjetaDup).toContainText("Posible duplicado (#18)");
+    await expect(tarjetaDup.locator(".masivo-dup-compare")).toBeVisible();
+    await expect(tarjetaDup.locator(".masivo-dup-pane")).toHaveCount(2);
+    const paneBoxes = await tarjetaDup.locator(".masivo-dup-pane").evaluateAll((els) =>
+      els.map((el) => {
+        const r = el.getBoundingClientRect();
+        return { x: r.x, y: r.y, width: r.width };
+      })
+    );
+    expect(paneBoxes[1].x).toBeGreaterThan(paneBoxes[0].x);
     await expect(tarjetaDup.getByRole("button", { name: "Sí, duplicado" })).toBeVisible();
 
-    await tarjetaDup.getByRole("button", { name: "Comentar" }).click();
-    await tarjetaDup
+    // Desde la pestaña Duplicados solo se muestran duplicados pendientes y se pueden confirmar directo
+    await tabDuplicados.click();
+    await expect(page.locator(".masivo-case-card")).toHaveCount(1);
+    const dupCardEnTab = page.locator(".masivo-case-card").first();
+    await expect(dupCardEnTab.locator(".masivo-dup-compare")).toContainText("Registro #18 (planilla · fila 24)");
+
+    await dupCardEnTab.getByRole("button", { name: "Comentar" }).click();
+    await dupCardEnTab
       .getByLabel(/Comentario opcional para la IA caso #2/i)
       .fill("Ya estaba anotada en el bloque anterior");
-    await tarjetaDup.getByRole("button", { name: "Sí, duplicado" }).click();
+    await dupCardEnTab.getByRole("button", { name: "Sí, duplicado" }).click();
 
+    await expect(page.getByText("No hay posibles duplicados pendientes en este lote.")).toBeVisible();
+    await expect(tabDuplicados).toContainText("0");
+    await page.getByRole("tab", { name: /Por revisar/i }).click();
     await expect(page.locator(".masivo-case-card")).toHaveCount(1);
     await expect(page.locator(".masivo-cap-pill")).toContainText("1/100");
     await expect(page.locator(".toast")).toContainText("descartado como duplicado");
@@ -4087,6 +4268,79 @@ test.describe("Lokus UI smoke checks", () => {
 
     const calls = await page.evaluate(() => window.__LOKUS_TEST_CALLS__);
     expect(calls.masivoEnviar.map((c) => c.casoId)).toEqual(["c-97", "c-95"]);
+
+    expect(errors).toEqual([]);
+  });
+
+  test("Procesos Masivos compara duplicados internos lado a lado, salta al caso origen y responde en móvil sin desbordar", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    await page.addInitScript(mockTauriInit, { configured: true });
+    await page.goto("/");
+
+    await page.getByRole("tab", { name: /Procesos Masivos/i }).click();
+    await page.getByLabel("Texto con múltiples audiencias").fill("DUPLICADO_INTERNO_LOTE");
+    await page.getByRole("button", { name: "Analizar lote" }).click();
+
+    const tabDuplicados = page.getByRole("tab", { name: /Duplicados/i });
+    await expect(tabDuplicados).toContainText("1");
+    await tabDuplicados.click();
+
+    const cardDup = page.locator('[data-caso-id="c-media"]');
+    await expect(cardDup).toBeVisible();
+    await expect(cardDup.locator(".masivo-dup-pane")).toHaveCount(2);
+    await expect(cardDup.locator(".masivo-dup-compare")).toContainText("Caso #1 (mismo lote)");
+    await expect(cardDup.locator(".masivo-dup-compare")).toContainText("Caso 1 completo: Juicio oral");
+    await expect(cardDup.locator(".masivo-dup-field.is-diff").first()).toBeVisible();
+
+    // Ir al Caso #1 desde Duplicados cambia a Por revisar y resalta la tarjeta origen
+    await cardDup.getByRole("button", { name: /Ir al Caso #1/i }).click();
+    await expect(page.getByRole("tab", { name: /Por revisar/i })).toHaveAttribute("aria-selected", "true");
+    await expect(page.locator('[data-caso-id="c-alta"]')).toHaveClass(/is-highlighted/);
+
+    // Verificar en móvil 360x780 que las 4 pestañas y la comparación apilada no desbordan horizontalmente
+    await page.setViewportSize({ width: 360, height: 780 });
+    await tabDuplicados.click();
+    await expect(cardDup.locator(".masivo-dup-compare")).toBeVisible();
+
+    const mobileMetrics = await page.evaluate(() => {
+      const panes = Array.from(document.querySelectorAll(".masivo-dup-pane")).map((el) =>
+        el.getBoundingClientRect()
+      );
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        panesStacked: panes.length === 2 && panes[1].y > panes[0].y,
+      };
+    });
+    expect(mobileMetrics.scrollWidth).toBeLessThanOrEqual(mobileMetrics.innerWidth);
+    expect(mobileMetrics.panesStacked).toBe(true);
+
+    // Descartar Caso #1 (contraparte) conserva el Caso #2 limpio y listo para editar, enviar o rechazar
+    await cardDup.getByRole("button", { name: /Descartar #1 \(conservar este\)/i }).click();
+    await expect(page.locator(".toast")).toContainText(
+      "Caso #1 descartado como duplicado. Caso #2 queda disponible"
+    );
+    await expect(page.getByText("No hay posibles duplicados pendientes en este lote.")).toBeVisible();
+    await expect(tabDuplicados).toContainText("0");
+
+    await page.getByRole("tab", { name: /Por revisar/i }).click();
+    const caso2Conservado = page.locator('[data-caso-id="c-media"]');
+    await expect(caso2Conservado).toBeVisible();
+    await expect(caso2Conservado.locator(".masivo-dup-compare")).toHaveCount(0);
+    await expect(caso2Conservado).not.toContainText("Posible duplicado");
+    await expect(caso2Conservado.getByRole("button", { name: "Editar" })).toBeVisible();
+    await expect(caso2Conservado.getByRole("button", { name: "Falta info" })).toBeVisible();
+    await expect(caso2Conservado.getByRole("button", { name: "Enviar" })).toBeVisible();
+
+    const callsDup = await page.evaluate(() => window.__LOKUS_TEST_CALLS__);
+    expect(callsDup.masivoConfirmarDuplicado.map((x) => x.casoId)).toEqual(["c-alta"]);
 
     expect(errors).toEqual([]);
   });

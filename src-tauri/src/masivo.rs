@@ -1341,6 +1341,16 @@ fn detectar_duplicados_internos_lote(lote: &mut LoteMasivo) {
         let Some(pred) = lote.casos[idx].prediccion.clone() else {
             continue;
         };
+        if lote.casos[idx]
+            .posible_duplicado
+            .as_ref()
+            .is_some_and(|d| d.fila_excel == 0)
+        {
+            lote.casos[idx].posible_duplicado = None;
+            lote.casos[idx]
+                .razones_incertidumbre
+                .retain(|r| r != "Posible duplicado detectado en la planilla o en el lote.");
+        }
         if lote.casos[idx].posible_duplicado.is_none() {
             if let Some(dup) = buscar_posible_duplicado(&previos, &pred, None) {
                 lote.casos[idx].posible_duplicado = Some(dup);
@@ -4094,5 +4104,108 @@ mod tests {
         assert_eq!(snap_settings, meta_snapshot(&cfg_settings), "config/settings.json no debe modificarse");
         assert_eq!(snap_memoria, meta_snapshot(&cfg_memoria), "config/ia_aprendizaje.json no debe modificarse");
         assert_eq!(snap_tpl, meta_snapshot(&tpl_path), "templates/plantilla_audiencias.xlsx no debe modificarse");
+    }
+
+    #[test]
+    fn test_confirmar_duplicado_interno_conserva_el_otro_caso_limpio() {
+        let dir = PathBuf::from(format!(
+            "/tmp/lokus_test_dup_interno_{}_{}",
+            std::process::id(),
+            MASIVO_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let ruta_mem = dir.join("ia_aprendizaje.json");
+        crate::aprendizaje::guardar_memoria_en(
+            &ruta_mem,
+            &crate::aprendizaje::MemoriaAprendizaje::default(),
+        )
+        .unwrap();
+
+        let crear_lote_par = || {
+            let pred = AudienciaInput {
+                radicado: "200116001232202200411-00 HECTOR CAMPO".to_string(),
+                tipo: "Audiencia de sentido de fallo".to_string(),
+                fecha: "12/11/2026".to_string(),
+                hora: "11:00".to_string(),
+                juzgado: "J2PCA".to_string(),
+                realizada: "NO".to_string(),
+                motivo: "Juez".to_string(),
+                observaciones: "No permitió conexión.".to_string(),
+            };
+            let mut lote = LoteMasivo {
+                id: "lote-dup-test".to_string(),
+                creado: "2026-12-08T22:00:00-05:00".to_string(),
+                archivo_destino: "test.xlsx".to_string(),
+                defensor: "Defensor Prueba".to_string(),
+                fuente_nombre: "Manual".to_string(),
+                total_casos: 2,
+                procesados: 2,
+                ediciones_desde_ultima_reevaluacion: 0,
+                casos: vec![
+                    CasoMasivo {
+                        id: "c-1".to_string(),
+                        indice: 0,
+                        texto_original: "Caso 1 texto".to_string(),
+                        estado: "por_revisar".to_string(),
+                        prediccion: Some(pred.clone()),
+                        confianza_porcentaje: 82,
+                        archivo_destino: "test.xlsx".to_string(),
+                        ..Default::default()
+                    },
+                    CasoMasivo {
+                        id: "c-2".to_string(),
+                        indice: 1,
+                        texto_original: "Caso 2 duplicado texto".to_string(),
+                        estado: "por_revisar".to_string(),
+                        prediccion: Some(pred),
+                        confianza_porcentaje: 80,
+                        archivo_destino: "test.xlsx".to_string(),
+                        ..Default::default()
+                    },
+                ],
+            };
+            ordenar_y_contar_lote(&mut lote);
+            lote
+        };
+
+        // Caso A: Descartar el segundo (#2) conserva intacto al primero (#1)
+        let ruta_a = dir.join("lote_a.json");
+        let lote_a_init = crear_lote_par();
+        assert!(lote_a_init
+            .casos
+            .iter()
+            .find(|c| c.id == "c-2")
+            .unwrap()
+            .posible_duplicado
+            .is_some());
+        guardar_lote_en(&ruta_a, &lote_a_init).unwrap();
+
+        let res_a = confirmar_duplicado_caso_masivo_en(&ruta_a, &ruta_mem, "c-2", None).unwrap();
+        let a_c1 = res_a.casos.iter().find(|c| c.id == "c-1").unwrap();
+        let a_c2 = res_a.casos.iter().find(|c| c.id == "c-2").unwrap();
+        assert_eq!(a_c2.estado, "descartado_duplicado");
+        assert_eq!(a_c1.estado, "por_revisar");
+        assert!(a_c1.posible_duplicado.is_none());
+
+        // Caso B: Descartar el primero (#1) limpia el aviso obsoleto en #2 para poder enviarlo o rechazarlo
+        let ruta_b = dir.join("lote_b.json");
+        let lote_b_init = crear_lote_par();
+        guardar_lote_en(&ruta_b, &lote_b_init).unwrap();
+
+        let res_b = confirmar_duplicado_caso_masivo_en(&ruta_b, &ruta_mem, "c-1", None).unwrap();
+        let b_c1 = res_b.casos.iter().find(|c| c.id == "c-1").unwrap();
+        let b_c2 = res_b.casos.iter().find(|c| c.id == "c-2").unwrap();
+        assert_eq!(b_c1.estado, "descartado_duplicado");
+        assert_eq!(b_c2.estado, "por_revisar");
+        assert!(b_c2.posible_duplicado.is_none());
+        assert!(
+            !b_c2
+                .razones_incertidumbre
+                .iter()
+                .any(|r| r == "Posible duplicado detectado en la planilla o en el lote."),
+            "No debe quedar razón obsoleta de duplicado en el caso conservado"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

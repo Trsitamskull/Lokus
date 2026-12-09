@@ -20,6 +20,7 @@
   let searchQuery = $state("");
   let highlightedIndex = $state(0);
   let containerEl = $state(null);
+  let popoverEl = $state(null);
   let searchInputEl = $state(null);
 
   function normalizarTexto(s) {
@@ -68,16 +69,38 @@
     selectedOption && selectedOption.value !== "" ? selectedOption.label : ""
   );
 
+  function asegurarPopoverVisibleEnModal() {
+    if (!open || !popoverEl || !containerEl) return;
+    const scroller = containerEl.closest(".modal-body");
+    if (!scroller) return;
+    const popRect = popoverEl.getBoundingClientRect();
+    const scrollerRect = scroller.getBoundingClientRect();
+    const exceso = popRect.bottom - (scrollerRect.bottom - 8);
+    if (exceso > 0) {
+      const prefersReduced =
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+      scroller.scrollBy({
+        top: Math.ceil(exceso + 12),
+        behavior: prefersReduced ? "auto" : "smooth",
+      });
+    }
+  }
+
   function toggleMenu() {
     open = !open;
     if (open) {
       searchQuery = "";
       const currentIdx = normalizedOptions.findIndex((o) => o.value === value);
       highlightedIndex = currentIdx >= 0 ? currentIdx : 0;
+      requestAnimationFrame(() => asegurarPopoverVisibleEnModal());
       if (searchable) {
         setTimeout(() => {
           searchInputEl?.focus();
         }, 15);
+        setTimeout(() => {
+          if (open) asegurarPopoverVisibleEnModal();
+        }, 170);
       }
     }
   }
@@ -176,6 +199,7 @@
 
   {#if open}
     <div
+      bind:this={popoverEl}
       class="custom-select-popover"
       role="listbox"
       tabindex="-1"
