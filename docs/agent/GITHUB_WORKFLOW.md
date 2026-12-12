@@ -54,5 +54,5 @@ Antes de pedir permiso, el agente presenta siempre:
 1. Abrir el PR en una rama aparte usando `.github/pull_request_template.md`.
 2. Leer las pruebas automáticas (`ci.yml`, `codeql.yml`) y los hilos abiertos por CodeRabbit y Greptile, priorizando errores reales de lógica/seguridad (`P0`/`P1`/`P2`).
 3. **Traducir al usuario en español claro:** resumir qué fallos reales encontraron los bots y qué avisos son falsas alarmas.
-4. **Corregir en la misma rama del PR** con commits pequeños, volver a verificar localmente (`npm run build`, `cargo test --offline`, `npm run test:ui`) y subir para que los bots marquen los hilos como resueltos.
-5. Cuando CI/CodeQL estén en verde y no queden hilos críticos sin resolver, pedir autorización final al usuario para fusionar (`merge`).
+4. **Corregir en la misma rama del PR** con commits pequeños, volver a verificar localmente (`npm run build`, `cargo test --manifest-path src-tauri/Cargo.toml --offline`, `npm run test:ui`) y subir para que los bots marquen los hilos como resueltos.
+5. Cuando CI/CodeQL estén en verde, **CodeRabbit y Greptile hayan terminado su revisión** del último cambio (si un PR solo modifica archivos excluidos por los bots como `package-lock.json` o `src-tauri/Cargo.lock`, indicarlo explícitamente al usuario) y no queden hilos críticos sin resolver, pedir autorización final al usuario para fusionar (`merge`).
