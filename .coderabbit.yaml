@@ -1,0 +1,53 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "es-ES"
+early_access: false
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  collapse_walkthrough: false
+  review_status: true
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "!dist/**"
+    - "!node_modules/**"
+    - "!src-tauri/target/**"
+    - "!package-lock.json"
+    - "!src-tauri/Cargo.lock"
+    - "!archivos_creados/**"
+    - "!config/settings.json"
+  path_instructions:
+    - path: "src-tauri/src/**"
+      instructions: |
+        Backend en Rust 2021 + Tauri v2 para Lokus.
+        - Todo comando Tauri en lib.rs debe devolver Result<T, String> con mensajes claros en español.
+        - Prohibido usar .unwrap() en entradas de usuario, archivos Excel, rutas o respuestas de red.
+        - No exponer API keys (sk-, AIza) ni PII real en logs o errores.
+        - En excel.rs/models.rs respetar coordenadas inmutables de plantilla_audiencias.xlsx (B8 defensor, filas 11..=110 registros, fila 111 totales, columnas I..P motivos).
+        - En ia/aprendizaje y masivo respetar el aislamiento por defensor y la invariante de confianza 100% (confianza_porcentaje == 100 <=> verificado_100 && banda_confianza == "verificado_100" && posible_duplicado.is_none()).
+    - path: "src/**"
+      instructions: |
+        Frontend en Svelte 5 (Runes exclusivamente) + Vite 6 + CSS Variables nativas en src/app.css.
+        - Prohibido introducir Tailwind CSS, emojis Unicode como iconos o sintaxis Svelte 3/4 (export let, $:).
+        - Usar tokens CSS var(--...) compatibles con Tema Oscuro y Tema Claro.
+        - Verificar que los cambios no rompan el diseño móvil Android (360x780) ni generen desbordamiento horizontal.
+    - path: "templates/**"
+      instructions: |
+        templates/plantilla_audiencias.xlsx es INMUTABLE. Marca cualquier modificación binaria o de estructura como error crítico.
+
+chat:
+  auto_reply: true
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+      - "DESIGN.md"
+      - "docs/AI_LEARNING_PHILOSOPHY.md"
+      - "docs/memory/PROJECT_CONTEXT.md"
