@@ -1,0 +1,6 @@
+{
+  "strictness": 2,
+  "commentTypes": ["logic", "syntax"],
+  "ignorePatterns": "dist/**\nnode_modules/**\nsrc-tauri/target/**\npackage-lock.json\nsrc-tauri/Cargo.lock\narchivos_creados/**\nconfig/settings.json\ntest-results/**\nplaywright-report/**",
+  "instructions": "Responde siempre en español claro y directo. Prioriza errores reales de lógica, concurrencia, pérdida de datos, seguridad o efectos colaterales entre módulos. Respeta estrictamente AGENTS.md y .greptile/rules.md."
+}

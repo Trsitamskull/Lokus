@@ -4,6 +4,17 @@
 
 ---
 
+## `2026-12-12` — Flujo claro de Commits/Pull Requests y Bots de GitHub (`Plantilla_para_modelos` + `Lokus`)
+- **Plantilla modelo (`/home/trsitamskull/Documentos/Personal/programas/Plantilla_para_modelos/`):**
+  - Creado/ampliado `docs/agent/GITHUB_WORKFLOW.md` con reglas para que el agente gestione ramas, commits y Pull Requests **preguntando antes al humano en lenguaje cotidiano sin tecnicismos**, el protocolo de 4 pasos para bots de GitHub, los modos **ligero** vs **doble filtro (CodeRabbit + Greptile)** y el ciclo iterativo de lectura y resolución de hilos en el PR.
+  - Actualizado `AGENTS.md` (`21,963` bytes, `< 24 KB`), `docs/agent/TESTING.md` (aislamiento obligatorio de datos reales y verificación móvil UI) y `docs/agent/TOOLING.md` (higiene de disco y cachés de compilación aprendida en Lokus).
+- **Adaptación y bots activados en Lokus:**
+  - Creados [`docs/agent/GITHUB_WORKFLOW.md`](../agent/GITHUB_WORKFLOW.md), [`.github/pull_request_template.md`](../../.github/pull_request_template.md), [`.coderabbit.yaml`](../../.coderabbit.yaml) (en español `es-ES`), [`.greptile/config.json`](../../.greptile/config.json) + [`.greptile/rules.md`](../../.greptile/rules.md) (lógica/sintaxis en español), [`.github/dependabot.yml`](../../.github/dependabot.yml) (`npm`, `cargo`, `github-actions` semanales) y [`.github/workflows/codeql.yml`](../../.github/workflows/codeql.yml) (CodeQL v4 para `javascript-typescript` y `rust`).
+  - Activadas en GitHub (`Trsitamskull/Lokus`) las alertas de vulnerabilidades y actualizaciones de seguridad automáticas de Dependabot (`dependabot_security_updates: enabled`, junto con `secret_scanning` y `secret_scanning_push_protection` ya activos).
+  - Actualizados [`AGENTS.md`](../../AGENTS.md) (§2.2, §3.4 y §8) y [`docs/memory/INDEX.md`](INDEX.md). Falta únicamente la autorización del usuario en navegador para instalar las apps de CodeRabbit y Greptile y confirmación para abrir el primer PR.
+
+---
+
 ## `2026-12-08` (noche) — Pestaña `Duplicados`, comparación lado a lado y paridad compacta en `MasivoEditModal.svelte`
 - **Botón `Configuración de IA` en barra superior (`App.svelte`, `AudienciaForm.svelte`):** Movido el acceso directo con icono de configuración (`Settings` de Lucide) desde el encabezado de `.extract-panel` en `AudienciaForm.svelte` hacia `.header-right` en `App.svelte` junto a Exportar/Importar (`Package`), Compartir (`Share2`) y Cuenta Google (`account-trigger-btn`).
 - **Pestaña `Duplicados`, comparación lado a lado y conservación limpia del otro caso (`masivo.rs`, `ProcesosMasivosView.svelte`, `App.svelte`, `MasivoEditModal.svelte`, `app.css`):**
