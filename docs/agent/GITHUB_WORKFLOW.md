@@ -55,4 +55,10 @@ Antes de pedir permiso, el agente presenta siempre:
 2. Leer las pruebas automáticas (`ci.yml`, `codeql.yml`) y los hilos abiertos por CodeRabbit y Greptile, priorizando errores reales de lógica/seguridad (`P0`/`P1`/`P2`).
 3. **Traducir al usuario en español claro:** resumir qué fallos reales encontraron los bots y qué avisos son falsas alarmas.
 4. **Corregir en la misma rama del PR** con commits pequeños, volver a verificar localmente (`npm run build`, `cargo test --manifest-path src-tauri/Cargo.toml --offline`, `npm run test:ui`) y subir para que los bots marquen los hilos como resueltos.
-5. Cuando CI/CodeQL estén en verde, **CodeRabbit y Greptile hayan terminado su revisión** del último cambio (si un PR solo modifica archivos excluidos por los bots como `package-lock.json` o `src-tauri/Cargo.lock`, indicarlo explícitamente al usuario) y no queden hilos críticos sin resolver, pedir autorización final al usuario para fusionar (`merge`).
+5. **Cierre estándar:** cuando CI/CodeQL estén en verde, **CodeRabbit y Greptile hayan terminado su revisión** del último cambio y no queden hilos críticos sin resolver, pedir autorización final al usuario para fusionar (`merge`).
+
+### Vía alternativa para PRs que solo tocan archivos excluidos (ej. `Cargo.lock` o `package-lock.json`)
+Si un Pull Request (como una actualización automática de Dependabot) modifica **únicamente** archivos excluidos por `.coderabbit.yaml` y `.greptile/config.json`:
+1. **Transparencia total:** no reportar el doble filtro de CodeRabbit + Greptile como completado; aclarar al usuario que los revisores IA no analizan esos archivos por exclusión configurada.
+2. **Revisión alternativa obligatoria:** el agente revisa manualmente el `diff` (qué librería sube, qué vulnerabilidad resuelve y que no aparezcan dependencias sospechosas) y comprueba que **CI completo** (`ci.yml`) pase en **verde** (y `codeql.yml` si aplica).
+3. **Autorización explícita:** pedir permiso al usuario en palabras sencillas indicando que se aprueba por esta vía alternativa.
