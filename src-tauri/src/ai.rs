@@ -2044,10 +2044,14 @@ async fn enviar_peticion_openai(
         body["temperature"] = json!(0.1);
     }
 
-    let resp = http_client()
+    let mut req = http_client()
         .post("https://api.openai.com/v1/chat/completions")
         .bearer_auth(api_key.trim())
-        .json(&body)
+        .json(&body);
+    if max_tokens.unwrap_or(0) >= 4000 {
+        req = req.timeout(Duration::from_secs(90));
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| formatear_error_red("OpenAI", e))?;
@@ -2262,10 +2266,14 @@ async fn enviar_peticion_gemini(
         });
     }
 
-    let resp = http_client()
+    let mut req = http_client()
         .post(&url)
         .header("x-goog-api-key", api_key.trim())
-        .json(&body)
+        .json(&body);
+    if max_tokens.unwrap_or(0) >= 4000 {
+        req = req.timeout(Duration::from_secs(90));
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| formatear_error_red("Gemini", e))?;
@@ -4085,6 +4093,150 @@ pub async fn extraer_datos_audiencia_con_contexto(
     ))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AudienciaPreorganizada {
+    pub fecha_orden: String,
+    pub hora_orden: String,
+    pub texto_normalizado: String,
+    pub fuente_literal: String,
+}
+
+fn esquema_preorganizacion_masivo_openai() -> Value {
+    json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "audiencias_preorganizadas",
+            "strict": true,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "audiencias": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "fecha_orden": {
+                                    "type": "string",
+                                    "description": "Fecha real de la audiencia en formato YYYY-MM-DD (o vacío si no aparece)."
+                                },
+                                "hora_orden": {
+                                    "type": "string",
+                                    "description": "Hora de la audiencia en formato 24h HH:MM (o vacío si dice Por Fijar o no aparece)."
+                                },
+                                "texto_normalizado": {
+                                    "type": "string",
+                                    "description": "Párrafo narrativo individual, fiel al documento, con los datos disponibles de esta audiencia."
+                                },
+                                "fuente_literal": {
+                                    "type": "string",
+                                    "description": "Extracto literal conciso del registro en el fragmento original (incluyendo encabezado de fecha si estaba arriba)."
+                                }
+                            },
+                            "required": ["fecha_orden", "hora_orden", "texto_normalizado", "fuente_literal"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["audiencias"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+fn esquema_preorganizacion_masivo_gemini() -> Value {
+    json!({
+        "type": "OBJECT",
+        "properties": {
+            "audiencias": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "fecha_orden": { "type": "STRING" },
+                        "hora_orden": { "type": "STRING" },
+                        "texto_normalizado": { "type": "STRING" },
+                        "fuente_literal": { "type": "STRING" }
+                    },
+                    "required": ["fecha_orden", "hora_orden", "texto_normalizado", "fuente_literal"]
+                }
+            }
+        },
+        "required": ["audiencias"]
+    })
+}
+
+const SYSTEM_PROMPT_PREORGANIZACION_MASIVO: &str = "\
+Eres un extractor y normalizador jurídico de audiencias penales de la Defensoría del Pueblo en Colombia.\n\
+Tu única misión es leer <FRAGMENTO_DOCUMENTO>, identificar TODAS las audiencias o diligencias judiciales reales que aparecen registradas en él (sin omitir ni duplicar ninguna) y devolver un JSON {\"audiencias\": [...]}.\n\n\
+REGLAS ESTRICTAS DE FIDELIDAD:\n\
+1. Extrae SOLO audiencias concretas de <FRAGMENTO_DOCUMENTO>. Ignora títulos generales, resúmenes ejecutivos, tablas de estadísticas/totales (ej. 'Total de Audiencias Agendadas', porcentajes), filas de encabezados de tabla y conclusiones.\n\
+2. Si existe <CONTEXTO_ENCABEZADOS_PREVIOS>, úsalo únicamente para conocer el año, fecha de sección o columnas que heredan las filas iniciales de <FRAGMENTO_DOCUMENTO>; NUNCA extraigas casos que solo pertenezcan al contexto previo.\n\
+3. Si el fragmento agrupa varias audiencias bajo una fecha o encabezado compartido (ej. 'Miércoles 18 de Noviembre de 2026'), asigna esa fecha completa a cada audiencia de ese grupo. Cuando el título del documento o encabezado compartido indique claramente el año vigente (ej. 2026) y el registro individual solo diga día y mes (ej. '30 octubre'), incluye ese año completo junto al día y mes tanto en 'fecha_orden' como en 'texto_normalizado' (sin inventar año si no aparece ni en el documento ni en el encabezado).\n\
+4. Redacta 'texto_normalizado' de manera narrativa en un único párrafo independiente respetando EXACTAMENTE este orden de información:\n\
+   (1) Número de radicado (y nombre/nombres del procesado y delito si aparecen),\n\
+   (2) Fecha,\n\
+   (3) Juzgado o despacho judicial,\n\
+   (4) Hora,\n\
+   (5) Tipo de audiencia e indicación de si fue realizada o no realizada,\n\
+   (6) Observaciones: motivo de la realización, inasistencia, suspensión o aplazamiento, circunstancias relevantes y nueva fecha, si está registrada.\n\
+   Forma de redacción:\n\
+   'Dentro del radicado [número] [nombre/nombres y/o delito], con fecha [fecha], ante el [juzgado o despacho], a las [hora], se llevó a cabo la audiencia de [tipo de audiencia], la cual fue [realizada/no realizada]. Como observación, [descripción narrativa de lo ocurrido, motivo, nueva fecha y demás información relevante].'\n\
+   Adapta la redacción a los datos realmente disponibles sin inventar ni completar información ausente, conservando todos los detalles relevantes de las observaciones.\n\
+5. PROHIBIDO expandir, adivinar o traducir siglas/abreviaciones de juzgados (ej. J2PCA, JPMSA, CTO, MPAL, FC, F.C., Promiscuo): cópialas LITERALMENTE tal como aparecen. Copia EXACTOS los números de radicado/CUI, nombres y horas.\n\
+6. 'fecha_orden': YYYY-MM-DD (vacío \"\" si falta). 'hora_orden': HH:MM 24h (vacío \"\" si falta o dice 'Por Fijar').\n\
+7. 'fuente_literal': copia fiel y concisa del registro original en <FRAGMENTO_DOCUMENTO> (con su fecha de encabezado si aplica) para auditoría humana.";
+
+pub(crate) async fn preorganizar_bloque_masivo_con_llm_con_settings(
+    bloque: &str,
+    contexto_encabezados: Option<&str>,
+    settings: &AppSettings,
+) -> Result<Vec<AudienciaPreorganizada>, String> {
+    let ctx_txt = contexto_encabezados
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("<CONTEXTO_ENCABEZADOS_PREVIOS>\n{}\n</CONTEXTO_ENCABEZADOS_PREVIOS>\n\n", s))
+        .unwrap_or_default();
+
+    let prompt = format!(
+        "{ctx_txt}<FRAGMENTO_DOCUMENTO>\n{bloque}\n</FRAGMENTO_DOCUMENTO>\n\n\
+         Extrae en JSON todas las audiencias reales que aparecen dentro de <FRAGMENTO_DOCUMENTO> en orden cronológico ascendente.",
+    );
+
+    let (val, _, _) = consultar_json_proveedor_con_opciones_y_settings(
+        &prompt,
+        SYSTEM_PROMPT_PREORGANIZACION_MASIVO,
+        Some(8192),
+        Some("low"),
+        Some(esquema_preorganizacion_masivo_openai()),
+        Some(esquema_preorganizacion_masivo_gemini()),
+        settings,
+        false,
+    )
+    .await?;
+
+    let audiencias: Vec<AudienciaPreorganizada> = val
+        .get("audiencias")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| serde_json::from_value::<AudienciaPreorganizada>(item.clone()).ok())
+                .map(|mut a| {
+                    a.fecha_orden = a.fecha_orden.trim().to_string();
+                    a.hora_orden = a.hora_orden.trim().to_string();
+                    a.texto_normalizado = a.texto_normalizado.trim().to_string();
+                    a.fuente_literal = a.fuente_literal.trim().to_string();
+                    a
+                })
+                .filter(|a| !a.texto_normalizado.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(audiencias)
+}
+
 pub(crate) async fn segmentar_texto_masivo_con_llm_con_settings(
     texto: &str,
     settings: Option<&AppSettings>,
@@ -4156,7 +4308,6 @@ pub async fn extraer_datos_audiencia_ia_con_defensor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aprendizaje::obtener_contexto_prompt;
 
     #[test]
     fn test_inferencia_motivos_primera_persona_y_jerarquia() {
@@ -4216,8 +4367,14 @@ mod tests {
         );
         assert_eq!(f, "26 de septiembre de 2025");
 
-        // 4) La base embebida (aprendizaje_base.json) ya inyecta las reglas de legacy-python
-        let ctx = obtener_contexto_prompt("Audiencia en Juzgado 3 Cto Penal fracasa fiscalía");
+        // 4) La base embebida (aprendizaje_base.json) ya inyecta las reglas de legacy-python (aislado de config/ia_aprendizaje.json local)
+        let (ctx, _, _) = crate::aprendizaje::formatear_contexto_prompt_con_detalle_para_defensor(
+            "Audiencia en Juzgado 3 Cto Penal fracasa fiscalía",
+            crate::aprendizaje::memoria_base_embebida(),
+            &crate::aprendizaje::MemoriaAprendizaje::default(),
+            None,
+            None,
+        );
         assert!(ctx.contains("CTO"));
         assert!(ctx.contains("Fiscalía"));
 

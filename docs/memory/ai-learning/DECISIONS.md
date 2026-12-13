@@ -38,3 +38,9 @@
 ## ADR-AI-006: Memoria Técnica Centralizada en `.md` (`AGENTS.md` + `docs/memory/`)
 - **Decisión:** Adoptar arquitectura de **Progressive Disclosure + Memory Bank** en `docs/memory/` vinculada obligatoriamente desde `AGENTS.md`, comenzando por el dominio `ai-learning/` y dejando reservada la estructura para `ui/` y otros módulos.
 - **Validación externa:** Práctica recomendada para agentes de programación (mantener un `AGENTS.md` claro y modular apoyado en memoria externa indexada por dominio) para reducir consumo innecesario de contexto y evitar regresiones entre sesiones.
+
+---
+
+## ADR-AI-007: Etapa 1 Siempre Activa de Pre-Organización Cronológica en Procesos Masivos (`ai.rs` + `masivo.rs`)
+- **Decisión:** Incorporar antes de la extracción por campo (Etapa 2) una Etapa 1 automática y sin interruptores de UI cuando hay proveedor LLM configurado (omitiendo actas únicas detectadas por `es_acta_judicial_unica`), que divide documentos extensos por ventanas con contexto heredado (`7,500` chars), normaliza cada audiencia en párrafo narrativo uniforme con orden fijo (`radicado → fecha → juzgado → hora → realización → observaciones`), ordena todo el lote cronológicamente y guarda en `CasoMasivo` tanto `texto_original` (redactado para Etapa 2 y aprendizaje) como `fuente_documento` (extracto literal auditable).
+- **Salvaguardas contra degradación del aprendizaje:** Prohibido expandir siglas de despachos (`J2PCA`, `JPMSA`, `CTO`, `MPAL`, `FC`) o inventar campos ausentes en Etapa 1; validación determinista post-LLM (`validar_y_sanear_preorganizadas`) descarta resúmenes ejecutivos/totales, verifica CUI contra el fragmento fuente (con recuperación hacia `fuente_literal` o respaldo híbrido por ventana) y mantiene el circuito 100% compatible sin API Key para pruebas deterministas.

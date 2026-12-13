@@ -8,7 +8,7 @@
 - **Stack:**
   - **Backend:** Rust 2021 + Tauri v2 (`umya-spreadsheet`, `reqwest` + `rustls-tls`, `tokio`, `serde`, `chrono`, `regex`, `pdf-extract`, `zip`, `quick-xml`, `base64`, `flate2`).
   - **Frontend:** Svelte 5 (Runes `$state`, `$derived`, `$effect`, `$props`, `$bindable`) + Vite 6 + CSS Variables nativas + `@container` + `@lucide/svelte` (escritorio Linux/Windows/macOS y Android).
-  - **Proveedores LLM:** OpenAI (`gpt-5-mini`, `gpt-4o-mini`, `gpt-4o`, etc.) y Google Gemini (`gemini-2.5-flash`, etc.).
+  - **Proveedores LLM:** OpenAI (`gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-4.1-mini`, `gpt-4o-mini`, etc.) y Google Gemini (`gemini-2.5-flash`, etc.).
 
 ## 2. Reglas e Invariantes Inmutables
 1. **Plantilla oficial inmutable:** `templates/plantilla_audiencias.xlsx` **nunca** se modifica.

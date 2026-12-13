@@ -120,13 +120,11 @@ export const MODELOS_GEMINI = [
 
 export const MODELOS_OPENAI = [
   "gpt-6-luna",
-  "gpt-5-mini",
-  "gpt-5",
-  "gpt-5-nano",
+  "gpt-6.1-terra",
+  "gpt-6.2-sol",
+  "gpt-6.3-astra",
   "gpt-4.1-mini",
   "gpt-4.1",
-  "gpt-4.1-nano",
-  "o4-mini",
   "gpt-4o-mini",
   "gpt-4o",
 ];

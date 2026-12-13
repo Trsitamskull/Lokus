@@ -4,6 +4,32 @@
 
 ---
 
+## `2026-12-13` — Etapa 1 Automática de Pre-Organización Cronológica en Procesamiento Masivo (rama `feat/preorganizacion-masivo-ia`)
+- **Pre-Organizador IA siempre activo (`src-tauri/src/ai.rs`):**
+  - Añadido `AudienciaPreorganizada`, esquemas JSON estrictos (OpenAI/Gemini), timeout extendido (`90s` cuando `max_tokens >= 4000`) y `preorganizar_bloque_masivo_con_llm_con_settings`.
+  - Redacta cada audiencia en formato narrativo independiente con el orden exacto solicitado (`radicado → fecha → juzgado → hora → realización → observaciones`, plantilla `"Dentro del radicado..."`), heredando fechas/encabezados de sección sin inventar datos ni expandir siglas (`J2PCA`, `JPMSA`, `CTO`, `MPAL`, `FC`, etc.).
+  - Aislado `test_base_legacy_python_integrada` contra `memoria_base_embebida()` + `MemoriaAprendizaje::default()` para no depender de reinicios manuales locales en `config/ia_aprendizaje.json`.
+- **Ventanas contextuales, validación anti-alucinación y orden cronológico (`src-tauri/src/masivo.rs`, `src-tauri/src/lib.rs`):**
+  - Implementados `dividir_documento_en_ventanas_contextuales` (`7,500` chars con propagación de encabezado general, fecha vigente y columnas de tabla), `validar_y_sanear_preorganizadas` (filtra resúmenes ejecutivos/totales y protege CUI contra alucinación usando `fuente_literal`), `recortar_antes_de_observacion` + `normalizar_fecha_iso` por posición más temprana (evita que fechas de reprogramación en `"Como observación"` desplacen la fecha real de la audiencia), `ordenar_items_cronologicamente`, `preorganizar_y_segmentar_casos_con_settings` (omitido en actas únicas y con fallback determinista/anclas) y eventos `masivo://preparacion` (`ProgresoPreparacionMasivoEvento`) conectados desde `cmd_preparar_lote_masivo`.
+  - Añadidos campos opcionales `CasoMasivo.fuente_documento` y `CasoMasivo.fecha_orden`.
+- **Migración automática de modelos OpenAI retirados (`src-tauri/src/config.rs`, `src/lib/constants.js`, `AGENTS.md`, `docs/memory/PROJECT_CONTEXT.md`):**
+  - Actualizado el modelo por defecto a `gpt-6-luna` y catálogo `MODELOS_OPENAI` vigente (`gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-4.1-mini`, `gpt-4.1`, `gpt-4o-mini`, `gpt-4o`).
+  - Implementada migración transparente en `normalizar_modelo_openai` para modelos retirados el `2026-12-11` y sus snapshots (`gpt-5-nano*` → `gpt-6-luna`; `gpt-5-mini*`/`o4-mini*`/`gpt-4.1-nano*` → `gpt-6.1-terra`; `gpt-5`/`gpt-5-202*`/`gpt-5-pro*`/`o3*` → `gpt-6.2-sol`), cubierta por `test_migracion_modelos_openai_retirados`.
+- **UI Masiva sin opciones extra (`src/App.svelte`, `src/lib/components/ProcesosMasivosView.svelte`, `src/lib/components/MasivoEditModal.svelte`, `src/app.css`):**
+  - Progreso en vivo durante la fase de pre-organización (con barra por bloque o animada indeterminada).
+  - Tarjetas y modal de edición muestran claramente `"Texto organizado por IA"` sobre la versión redactada y mantienen debajo un `<details class="masivo-raw-details">` (`"Ver extracto original del documento"`) cuando existe `fuente_documento` distinta.
+- **Verificación:**
+  - `cargo test --manifest-path src-tauri/Cargo.toml --offline`: `171` unitarias + `8` integración en verde, `0` fallos, `0` advertencias.
+  - Prueba en vivo `test_live_preorganizacion_todos_archivos_reales` con `gpt-6-luna` sobre los **16 archivos reales** de `Archivos_reales_para_entrenamiento_masivo/`: **`382` casos totales** detectados en orden cronológico (`6` PDFs como acta única `1/1`, `9` casos en WhatsApp `.txt`, `10`–`105` en `.docx`, `45/45` en `relacion_audiencias_cronologica.docx` vs `38` reportado por su resumen interno), más extracción Etapa 2 en verde sobre 4 muestras diversas.
+  - Frontend y suites auxiliares: `npm run build`, `audit_ui.py` (`18` excepciones base, `0` nuevas), `npm run test:ui` (`25/25`), `check_suite.mjs` (`84/84`) y `configure-android.mjs --check` (`OK`).
+
+---
+
+## `2026-12-13` (previo en `main`/`rust-tauri`) — Limpieza de PRs, Dependabot y CodeQL
+- Fusionados en `main` y sincronizados con `rust-tauri`: PR #25 (vía alternativa para PRs de solo lockfiles), PR #22 (`npm-minor-and-patch`), PR #17 (`actions/upload-artifact` v7), PR #18 (`actions/checkout` v7), PR #21 (`base64 0.23.1`), PR #20 (`zip 9.9.0`) y PR #19 (`cargo-minor-and-patch`). Cerrados #23 y #24 (Vite 8 acoplado). Descartadas 6 falsas alarmas CodeQL (`used in tests`); alertas Dependabot reducidas de 4 a 3 (exclusivas de `zip 2.6.1` transitivo en `umya-spreadsheet 2.3.3`, a espera de `umya-spreadsheet 4.0.0` estable).
+
+---
+
 ## `2026-12-12` — Flujo claro de Commits/Pull Requests y Bots de GitHub (`Plantilla_para_modelos` + `Lokus`)
 - **Plantilla modelo (`/home/trsitamskull/Documentos/Personal/programas/Plantilla_para_modelos/`):**
   - Creado/ampliado `docs/agent/GITHUB_WORKFLOW.md` con reglas para que el agente gestione ramas, commits y Pull Requests **preguntando antes al humano en lenguaje cotidiano sin tecnicismos**, el protocolo de 4 pasos para bots de GitHub, los modos **ligero** vs **doble filtro (CodeRabbit + Greptile)** y el ciclo iterativo de lectura y resolución de hilos en el PR.

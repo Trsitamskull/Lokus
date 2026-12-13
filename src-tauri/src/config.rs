@@ -35,7 +35,7 @@ impl Default for AppSettings {
         Self {
             provider: "openai".to_string(),
             openai_api_key: String::new(),
-            openai_model: "gpt-5-mini".to_string(),
+            openai_model: "gpt-6-luna".to_string(),
             gemini_api_key: String::new(),
             gemini_model: "gemini-2.5-flash".to_string(),
             theme: "dark".to_string(),
@@ -254,8 +254,27 @@ pub fn normalizar_modelo_gemini(modelo: &str) -> String {
 
 pub fn normalizar_modelo_openai(modelo: &str) -> String {
     let limpio = modelo.trim();
-    if limpio.is_empty() {
-        "gpt-5-mini".to_string()
+    let lower = limpio.to_lowercase();
+    if lower.is_empty() || lower == "gpt-5-nano" || lower.starts_with("gpt-5-nano-") {
+        "gpt-6-luna".to_string()
+    } else if lower == "gpt-5-mini"
+        || lower.starts_with("gpt-5-mini-")
+        || lower == "o4-mini"
+        || lower.starts_with("o4-mini-")
+        || lower == "gpt-4.1-nano"
+        || lower.starts_with("gpt-4.1-nano-")
+    {
+        "gpt-6.1-terra".to_string()
+    } else if lower == "gpt-5"
+        || lower.starts_with("gpt-5-202")
+        || lower == "gpt-5-pro"
+        || lower.starts_with("gpt-5-pro-")
+        || lower == "o3"
+        || lower.starts_with("o3-")
+        || lower == "o3-pro"
+        || lower.starts_with("o3-pro-")
+    {
+        "gpt-6.2-sol".to_string()
     } else {
         limpio.to_string()
     }
@@ -828,5 +847,45 @@ mod tests {
 
         s = s7;
         assert!(agregar_tipo_audiencia_en_memoria(s, "Otra").is_err());
+    }
+
+    #[test]
+    fn test_migracion_modelos_openai_retirados() {
+        assert_eq!(AppSettings::default().openai_model, "gpt-6-luna");
+        assert_eq!(normalizar_modelo_openai(""), "gpt-6-luna");
+        assert_eq!(normalizar_modelo_openai("gpt-5-nano"), "gpt-6-luna");
+        assert_eq!(
+            normalizar_modelo_openai("gpt-5-nano-2025-08-07"),
+            "gpt-6-luna"
+        );
+        assert_eq!(normalizar_modelo_openai("gpt-5-mini"), "gpt-6.1-terra");
+        assert_eq!(
+            normalizar_modelo_openai("gpt-5-mini-2025-08-07"),
+            "gpt-6.1-terra"
+        );
+        assert_eq!(normalizar_modelo_openai("o4-mini"), "gpt-6.1-terra");
+        assert_eq!(
+            normalizar_modelo_openai("o4-mini-2025-04-16"),
+            "gpt-6.1-terra"
+        );
+        assert_eq!(normalizar_modelo_openai("gpt-4.1-nano"), "gpt-6.1-terra");
+        assert_eq!(
+            normalizar_modelo_openai("gpt-4.1-nano-2025-04-14"),
+            "gpt-6.1-terra"
+        );
+        assert_eq!(normalizar_modelo_openai("gpt-5"), "gpt-6.2-sol");
+        assert_eq!(normalizar_modelo_openai("gpt-5-2025-08-07"), "gpt-6.2-sol");
+        assert_eq!(normalizar_modelo_openai("gpt-5-pro"), "gpt-6.2-sol");
+        assert_eq!(normalizar_modelo_openai("o3"), "gpt-6.2-sol");
+        assert_eq!(normalizar_modelo_openai("o3-2025-04-16"), "gpt-6.2-sol");
+        assert_eq!(normalizar_modelo_openai("o3-pro"), "gpt-6.2-sol");
+        // Modelos vigentes deben preservarse sin cambios
+        assert_eq!(normalizar_modelo_openai("gpt-6-luna"), "gpt-6-luna");
+        assert_eq!(normalizar_modelo_openai("gpt-6.1-terra"), "gpt-6.1-terra");
+        assert_eq!(normalizar_modelo_openai("gpt-6.2-sol"), "gpt-6.2-sol");
+        assert_eq!(normalizar_modelo_openai("gpt-6.3-astra"), "gpt-6.3-astra");
+        assert_eq!(normalizar_modelo_openai("gpt-5.4-mini"), "gpt-5.4-mini");
+        assert_eq!(normalizar_modelo_openai("gpt-4.1-mini"), "gpt-4.1-mini");
+        assert_eq!(normalizar_modelo_openai("gpt-4o-mini"), "gpt-4o-mini");
     }
 }
