@@ -28,6 +28,7 @@
   import AutocompleteInput from "./AutocompleteInput.svelte";
   import ConfigIaModal from "./ConfigIaModal.svelte";
   import CustomSelect from "./CustomSelect.svelte";
+  import UpdateModal from "./UpdateModal.svelte";
   import { COLORES_CARPETA, generarNombrePlanilla } from "../constants.js";
 
   let {
@@ -146,6 +147,10 @@
     onEliminarAliasIa = null,
     onConfigurarCompletitudCampoIa = null,
     onReiniciarMemoriaAmbito = null,
+    infoActualizacion = null,
+    abriendoTiendaLinux = false,
+    onAbrirTiendaLinux = () => {},
+    onCopiarComandoActualizacion = () => {},
   } = $props();
 
   let sugerenciaNombreCrear = $derived(generarNombrePlanilla(defensorNuevoArchivo));
@@ -1906,6 +1911,15 @@
           Cerrar
         </button>
       </div>
+
+    {:else if modalActivo === "actualizacion" && infoActualizacion}
+      <UpdateModal
+        {infoActualizacion}
+        {abriendoTiendaLinux}
+        {onAbrirTiendaLinux}
+        onCopiarComando={onCopiarComandoActualizacion}
+        onCerrar={() => (modalActivo = null)}
+      />
     {/if}
     {#if toast}
       <div class="toast" role="status" aria-live="polite">

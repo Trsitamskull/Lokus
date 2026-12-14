@@ -3607,6 +3607,15 @@ dialog.modal-overflow-visible .modal-footer {
     width: 40px;
     height: 40px;
   }
+  .update-trigger-btn {
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    justify-content: center;
+  }
+  .update-trigger-label {
+    display: none;
+  }
   .account-trigger-btn {
     height: 40px;
   }
@@ -3841,15 +3850,19 @@ dialog.modal-overflow-visible .modal-footer {
     padding: 8px 10px;
     gap: 7px;
   }
+  .header-right {
+    gap: 5px;
+  }
   .workspace-header .mini-icon-btn,
   .sidebar-toggle-btn,
-  .share-learning-btn {
-    width: 44px;
-    height: 44px;
+  .share-learning-btn,
+  .update-trigger-btn {
+    width: 40px;
+    height: 40px;
   }
   .account-trigger-btn {
-    width: 44px;
-    height: 44px;
+    width: 40px;
+    height: 40px;
     padding: 0;
     justify-content: center;
   }
@@ -6329,5 +6342,113 @@ dialog.modal-overflow-visible .modal-footer {
     justify-content: center;
     min-height: 40px;
   }
+}
+
+/* ============================================================================
+   AVISO Y MODAL DE ACTUALIZACIÓN
+   ============================================================================ */
+
+.update-trigger-btn {
+  position: relative;
+  height: 32px;
+  padding: 0 11px 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--ia-border);
+  background: var(--ia-bg);
+  color: var(--ia-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  box-shadow: none;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.update-trigger-btn:hover {
+  background: var(--ia-badge-bg);
+  border-color: var(--ia-accent);
+}
+
+.update-trigger-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--status-si);
+  flex-shrink: 0;
+}
+
+.update-version-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-ctrl);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  font-variant-numeric: tabular-nums;
+}
+
+.update-version-badge {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.update-version-badge strong {
+  color: var(--text-primary);
+}
+
+.update-version-badge.is-new strong {
+  color: var(--ia-text);
+}
+
+.update-notes-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-ctrl);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.update-hint {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.update-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-ctrl);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-input);
+}
+
+.update-cmd-code {
+  font-size: 12px;
+  color: var(--text-primary);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.update-copy-btn {
+  flex-shrink: 0;
+}
+
+.update-link-btn {
+  text-decoration: none;
 }
 
