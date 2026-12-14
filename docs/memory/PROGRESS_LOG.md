@@ -4,6 +4,17 @@
 
 ---
 
+## `2026-12-14` — Modo Demo Offline y Capturas Automáticas (`feat/modo-demo-offline`)
+- **Simulación aislada sin tocar planillas reales (`src/lib/demo/demoFixtures.js`, `src/lib/demo/demoRuntime.js`, `src/main.js`):**
+  - Añadido arranque offline activado únicamente en desarrollo (`import.meta.env.DEV` + `?demo=1`) mediante importación dinámica en `src/main.js`, de modo que `npm run build` excluye por completo el código del demo del paquete de producción `dist/`.
+  - Implementados `12` escenarios con datos `100 %` sintéticos (`formulario`, `onboarding`, `formulario-ia`, `listado`, `masivo`, `masivo-duplicados`, `masivo-falta-info`, `masivo-editar`, `estadisticas`, `config-ia`, `portabilidad`, `atajos`), soporte interactivo completo de comandos `cmd_*` en memoria, barra flotante `#lokus-demo-bar` con tokens `var(--...)` y bandera determinista `dataset.lokusDemoReady`.
+- **CLI de ejecución, capturas y privacidad (`scripts/demo.mjs`, `package.json`, `.github/workflows/ci.yml`, `docs/MODO_DEMO.md`):**
+  - Agregados `npm run demo`, `npm run demo:shot` (capturas automáticas multi-tema y desktop/mobile `360×780` con verificación de cero errores y cero desbordamiento horizontal) y `npm run demo:check` integrado en CI.
+  - Documentado uso y reglas de privacidad en [`docs/MODO_DEMO.md`](../MODO_DEMO.md), [`AGENTS.md`](../../AGENTS.md) y [`docs/memory/ui/README.md`](ui/README.md).
+- **Opción futura (PR 2 opcional):** añadir bandera `--demo` nativa en Rust (`src-tauri`) con directorio temporal y `.xlsx` reales generados al vuelo para probar el backend completo en paralelo a la app de escritorio.
+
+---
+
 ## `2026-12-14` — Reglas de criterio crítico, control de tamaño de PR, convergencia de revisiones e invariantes de datos en `AGENTS.md` (rama `docs/reglas-criterio-critico-y-control-alcance`)
 - **Contexto:** Tras fusionar en `main` PR #26 (`feat/preorganizacion-masivo-ia`) y PR #27 (`feat/masivo-falta-info-filtro`), se incorpora este cambio acotado y exclusivo de documentación operativa sin tocar código fuente.
 - **Cambios en [`AGENTS.md`](../../AGENTS.md):**

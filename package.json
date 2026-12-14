@@ -11,6 +11,9 @@
     "android:configure": "node scripts/configure-android.mjs",
     "android:init": "tauri android init --ci && node scripts/configure-android.mjs",
     "android:build": "node scripts/configure-android.mjs && tauri android build --target aarch64 --apk --ci",
+    "demo": "node scripts/demo.mjs",
+    "demo:shot": "node scripts/demo.mjs --shot",
+    "demo:check": "node scripts/demo.mjs --check",
     "test:ui": "playwright test",
     "clean:rust": "cargo clean --manifest-path src-tauri/Cargo.toml -p lokus-audiencias --profile dev"
   },
