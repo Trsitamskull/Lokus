@@ -6025,6 +6025,10 @@ dialog.modal-overflow-visible .modal-footer {
   color: var(--accent-warm);
 }
 
+.masivo-not-hearing-btn {
+  color: var(--text-muted);
+}
+
 .masivo-edit-dialog {
   width: min(640px, 95vw);
 }

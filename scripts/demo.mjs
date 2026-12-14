@@ -130,7 +130,7 @@ function runChecks() {
   });
   validarPrivacidadFixtures(estadoPoblado);
   assert.ok(estadoPoblado.archivos.length >= 2, "Debe haber al menos 2 planillas sintéticas");
-  assert.ok(estadoPoblado.loteMasivo?.casos?.length === 6, "El lote demo debe tener 6 casos");
+  assert.ok(estadoPoblado.loteMasivo?.casos?.length === 7, "El lote demo debe tener 7 casos");
   assert.ok(estadoPoblado.aclaracionPendiente?.campos?.length > 0);
 
   const novKey = estadoPoblado.archivos[0];

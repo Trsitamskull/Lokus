@@ -22,9 +22,12 @@ use crate::ai::{
     AiAudienciaOutput, AudienciaPreorganizada, ContextoExtraccionDefensor,
 };
 use crate::aprendizaje::{
+    cargar_ejemplos_no_audiencia, coincide_con_ejemplo_no_audiencia,
     registrar_confirmacion_duplicado, registrar_confirmacion_duplicado_en,
     registrar_descarte_falta_info, registrar_descarte_falta_info_en,
-    registrar_resultado_con_rl_en, registrar_resultado_ia_rl, ruta_memoria, PrediccionLocalResumen,
+    registrar_descarte_no_audiencia, registrar_descarte_no_audiencia_en,
+    registrar_resultado_con_rl_en, registrar_resultado_ia_rl, ruta_memoria, EjemploNoAudiencia,
+    PrediccionLocalResumen,
 };
 use crate::config::{estado_desde_settings, AppSettings};
 use crate::excel::{
@@ -54,7 +57,7 @@ pub struct CasoMasivo {
     pub fuente_documento: Option<String>,
     #[serde(default)]
     pub fecha_orden: Option<String>,
-    /// `"pendiente" | "procesando" | "por_revisar" | "falta_info" | "enviado" | "descartado" | "descartado_duplicado" | "error"`
+    /// `"pendiente" | "procesando" | "por_revisar" | "falta_info" | "enviado" | "descartado" | "descartado_duplicado" | "descartado_no_audiencia" | "error"`
     pub estado: String,
     pub prediccion: Option<AudienciaInput>,
     pub prediccion_original: Option<AudienciaInput>,
@@ -2330,6 +2333,111 @@ fn es_fila_resumen_sin_audiencia(texto: &str) -> bool {
             || low_raw.contains("porcentaje(%)"))
 }
 
+/// Detector positivo estricto para títulos de informe, introducciones metodológicas y
+/// conclusiones estadísticas agregadas que no representan una audiencia individual.
+/// Respeta la invariante de conservación: ante cualquier señal de audiencia real (CUI,
+/// radicado corto, juzgado numerado/sigla, parte procesada o resultado singular), retorna `false`.
+fn es_texto_narrativo_informe_sin_audiencia(texto: &str) -> bool {
+    let t = texto.trim();
+    if t.is_empty() || !extraer_numeros_radicado(t).is_empty() {
+        return false;
+    }
+    let norm = normalizar_texto_sin_tildes(t)
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let tiene_radicado_corto = Regex::new(
+        r"(?i)\b(?:19|20)\d{2}[-/]\d{3,6}\b|\bradicado\s*(?:no\.?|n°|n\.°|#|:)\s*\d",
+    )
+    .ok()
+    .is_some_and(|re| re.is_match(&norm));
+    if tiene_radicado_corto {
+        return false;
+    }
+
+    let tiene_despacho_concreto = Regex::new(
+        r"(?i)\bjuzgado\s+(?:\d{1,3}|primero|segundo|tercero|cuarto|quinto|sexto|septimo|octavo|noveno|decimo|promiscuo\s+municipal\s+de)\b|\bj(?:\d{1,3}|pm)[a-z]{1,8}\b|\btribunal\s+(?:superior|penal)\b",
+    )
+    .ok()
+    .is_some_and(|re| re.is_match(&norm));
+    if tiene_despacho_concreto {
+        return false;
+    }
+
+    let tiene_parte_procesada = Regex::new(
+        r"(?i)\b(?:procesado|imputado|acusado|indiciado|usuario)\s*[:\-]|\bseguido\s+contra\b|\ben\s+contra\s+de\b|\bcontra\s+(?:el|la)\s+(?:senor|senora)\b",
+    )
+    .ok()
+    .is_some_and(|re| re.is_match(&norm));
+    if tiene_parte_procesada {
+        return false;
+    }
+
+    let tiene_resultado_singular = [
+        "se realizo",
+        "no se realizo",
+        "fue realizada",
+        "no fue realizada",
+        "fracaso",
+        "se aplazo",
+        "se suspendio",
+        "se llevo a cabo",
+        "se instalo",
+        "reprogramada para el",
+        "reprogramado para el",
+        "nueva fecha para el",
+    ]
+    .iter()
+    .any(|kw| norm.contains(kw));
+    if tiene_resultado_singular {
+        return false;
+    }
+
+    const PATRONES_PROSA_INFORME: &[&str] = &[
+        "relacion cronologica completa de audiencias",
+        "seguimiento detallado de actuaciones penales",
+        "resumen ejecutivo de gestion",
+        "el presente informe consolida",
+        "metricas globales obtenidas",
+        "relacion detallada de audiencias en orden cronologico",
+        "cada registro especifica la hora de citacion",
+        "prevalencia de obstaculos tecnicos",
+        "conclusiones del informe",
+        "conclusion general",
+        "analisis consolidado",
+        "hallazgos principales",
+        "recomendaciones finales",
+    ];
+    if PATRONES_PROSA_INFORME.iter().any(|p| norm.contains(p)) {
+        return true;
+    }
+
+    let encabezado_analitico = Regex::new(
+        r"(?i)^(?:fecha\s*:[^|\n]+\|\s*)?(?:\d{1,2}\.\s+)?(?:prevalencia|analisis|conclusion|conclusiones|resumen|balance|estadisticas|indicadores|hallazgos|recomendaciones)\b",
+    )
+    .ok()
+    .is_some_and(|re| re.is_match(&norm));
+    encabezado_analitico
+        && (norm.contains('%')
+            || norm.contains("por ciento")
+            || norm.contains("totalidad de las diligencias")
+            || norm.contains("en terminos generales")
+            || norm.contains("presente informe"))
+}
+
+fn es_bloque_omitible_en_ventana(
+    seg: &str,
+    ejemplos_no_audiencia: &[EjemploNoAudiencia],
+) -> bool {
+    es_fila_resumen_sin_audiencia(seg)
+        || es_gestion_contacto_sin_audiencia(seg)
+        || es_texto_narrativo_informe_sin_audiencia(seg)
+        || (extraer_numeros_radicado(seg).is_empty()
+            && coincide_con_ejemplo_no_audiencia(seg, ejemplos_no_audiencia))
+}
+
 fn construir_lineas_digitos_ventana(texto_ventana: &str) -> (Vec<String>, Vec<String>) {
     let cuis_ventana = extraer_numeros_radicado(texto_ventana);
     let lineas_digitos: Vec<String> = texto_ventana
@@ -3440,10 +3548,20 @@ fn es_gestion_contacto_sin_audiencia(seg: &str) -> bool {
     .any(|kw| norm.contains(kw))
 }
 
+#[cfg(test)]
 fn recuperar_audiencias_omitidas_de_ventana(
     items: Vec<AudienciaPreorganizada>,
     ventana: &VentanaDocumento,
     hoy: NaiveDate,
+) -> Vec<AudienciaPreorganizada> {
+    recuperar_audiencias_omitidas_de_ventana_con_ejemplos(items, ventana, hoy, &[])
+}
+
+fn recuperar_audiencias_omitidas_de_ventana_con_ejemplos(
+    items: Vec<AudienciaPreorganizada>,
+    ventana: &VentanaDocumento,
+    hoy: NaiveDate,
+    ejemplos_no_audiencia: &[EjemploNoAudiencia],
 ) -> Vec<AudienciaPreorganizada> {
     let segs_ventana: Vec<String> = segmentar_ventana_determinista_con_fechas(ventana)
         .into_iter()
@@ -3783,8 +3901,7 @@ fn recuperar_audiencias_omitidas_de_ventana(
                 ordenados_doc.push((off, s_idx, k, it));
             }
         } else {
-            let es_audiencia_recuperable = !es_fila_resumen_sin_audiencia(seg)
-                && !es_gestion_contacto_sin_audiencia(seg)
+            let es_audiencia_recuperable = !es_bloque_omitible_en_ventana(seg, ejemplos_no_audiencia)
                 && ((!sm.cuis.is_empty()
                     && (es_linea_tabla_pipes(seg) || seg.chars().count() >= 35))
                     || (sm.cuis.is_empty()
@@ -3887,11 +4004,22 @@ fn clave_dedup_preorganizada(item: &AudienciaPreorganizada) -> String {
     format!("{}|{}|{}|{}", item.fecha_orden, item.hora_orden, base, fuente)
 }
 
+#[cfg(test)]
 async fn resolver_items_ventana_preorganizacion(
     res_llm: Result<Vec<AudienciaPreorganizada>, String>,
     ventana: &VentanaDocumento,
     cfg: &AppSettings,
     hoy: NaiveDate,
+) -> Vec<AudienciaPreorganizada> {
+    resolver_items_ventana_preorganizacion_con_ejemplos(res_llm, ventana, cfg, hoy, &[]).await
+}
+
+async fn resolver_items_ventana_preorganizacion_con_ejemplos(
+    res_llm: Result<Vec<AudienciaPreorganizada>, String>,
+    ventana: &VentanaDocumento,
+    cfg: &AppSettings,
+    hoy: NaiveDate,
+    ejemplos_no_audiencia: &[EjemploNoAudiencia],
 ) -> Vec<AudienciaPreorganizada> {
     let (mut items, fallo_proveedor, tuvo_descartados_sin_anclaje) = match res_llm {
         Ok(raw) => {
@@ -3918,9 +4046,7 @@ async fn resolver_items_ventana_preorganizacion(
             segs_ctx = segmentar_casos_hibrido_con_settings(&texto_respaldo, settings_fallback)
                 .await
                 .into_iter()
-                .filter(|s| {
-                    !es_fila_resumen_sin_audiencia(s) && !es_gestion_contacto_sin_audiencia(s)
-                })
+                .filter(|s| !es_bloque_omitible_en_ventana(s, ejemplos_no_audiencia))
                 .map(|frag| {
                     enriquecer_fragmento_con_contexto(
                         &frag,
@@ -3932,9 +4058,7 @@ async fn resolver_items_ventana_preorganizacion(
         }
         items = segs_ctx
             .into_iter()
-            .filter(|s| {
-                !es_fila_resumen_sin_audiencia(s) && !es_gestion_contacto_sin_audiencia(s)
-            })
+            .filter(|s| !es_bloque_omitible_en_ventana(s, ejemplos_no_audiencia))
             .map(|frag| {
                 let principal = recortar_antes_de_observacion(&frag);
                 let f = normalizar_fecha_iso_con_referencia(principal, hoy);
@@ -3951,7 +4075,12 @@ async fn resolver_items_ventana_preorganizacion(
             })
             .collect();
     } else if !items.is_empty() {
-        items = recuperar_audiencias_omitidas_de_ventana(items, ventana, hoy);
+        items = recuperar_audiencias_omitidas_de_ventana_con_ejemplos(
+            items,
+            ventana,
+            hoy,
+            ejemplos_no_audiencia,
+        );
     }
 
     items
@@ -3961,6 +4090,15 @@ pub async fn preorganizar_y_segmentar_casos_con_settings(
     texto: &str,
     settings: Option<&AppSettings>,
     app: Option<&tauri::AppHandle>,
+) -> Vec<AudienciaPreorganizada> {
+    preorganizar_y_segmentar_casos_con_settings_y_ejemplos(texto, settings, app, &[]).await
+}
+
+pub async fn preorganizar_y_segmentar_casos_con_settings_y_ejemplos(
+    texto: &str,
+    settings: Option<&AppSettings>,
+    app: Option<&tauri::AppHandle>,
+    ejemplos_no_audiencia: &[EjemploNoAudiencia],
 ) -> Vec<AudienciaPreorganizada> {
     let normalizado = texto.replace("\r\n", "\n").replace('\r', "\n");
     let trimmed = normalizado.trim();
@@ -3988,7 +4126,12 @@ pub async fn preorganizar_y_segmentar_casos_con_settings(
     let Some(cfg) = cfg_llm else {
         return segmentar_casos_determinista(trimmed)
             .into_iter()
-            .filter(|s| !es_fila_resumen_sin_audiencia(s))
+            .filter(|s| {
+                !es_fila_resumen_sin_audiencia(s)
+                    && !es_texto_narrativo_informe_sin_audiencia(s)
+                    && !(extraer_numeros_radicado(s).is_empty()
+                        && coincide_con_ejemplo_no_audiencia(s, ejemplos_no_audiencia))
+            })
             .map(|frag| {
                 let principal = recortar_antes_de_observacion(&frag);
                 let f = normalizar_fecha_iso_con_referencia(principal, hoy);
@@ -4039,14 +4182,21 @@ pub async fn preorganizar_y_segmentar_casos_con_settings(
         let res_c = resultados.clone();
         let cfg_c = cfg.clone();
         let app_c = app.cloned();
+        let ejemplos_c = ejemplos_no_audiencia.to_vec();
         handles.push(tokio::spawn(async move {
             let Ok(_permit) = sem_c.acquire().await else {
                 return;
             };
             let hoy_w = Local::now().date_naive();
             let res_llm = preorganizar_ventana_con_backoff(&ventana, &cfg_c).await;
-            let items =
-                resolver_items_ventana_preorganizacion(res_llm, &ventana, &cfg_c, hoy_w).await;
+            let items = resolver_items_ventana_preorganizacion_con_ejemplos(
+                res_llm,
+                &ventana,
+                &cfg_c,
+                hoy_w,
+                &ejemplos_c,
+            )
+            .await;
             {
                 let mut g = res_c.lock().await;
                 g.push((idx, items));
@@ -4268,7 +4418,7 @@ fn detectar_duplicados_internos_lote(lote: &mut LoteMasivo) {
     for idx in por_indice {
         if matches!(
             lote.casos[idx].estado.as_str(),
-            "descartado" | "descartado_duplicado" | "error"
+            "descartado" | "descartado_duplicado" | "descartado_no_audiencia" | "error"
         ) {
             continue;
         }
@@ -4348,7 +4498,7 @@ fn ordenar_y_contar_lote(lote: &mut LoteMasivo) -> (usize, usize, usize, usize) 
                 procesados += 1;
                 falta_info += 1;
             }
-            "enviado" | "descartado" | "descartado_duplicado" => {
+            "enviado" | "descartado" | "descartado_duplicado" | "descartado_no_audiencia" => {
                 procesados += 1;
             }
             "error" => {
@@ -4419,6 +4569,8 @@ async fn preparar_lote_masivo_con_app_en(
     }
     let _cap = obtener_capacidad_planilla_en(ruta_planilla)?;
     let (_, _, defensor) = leer_archivo_en(ruta_planilla)?;
+    let ejemplos_no_audiencia =
+        cargar_ejemplos_no_audiencia((!defensor.trim().is_empty()).then_some(defensor.as_str()));
 
     let lista_archivos: Vec<ArchivoMasivoInput> = archivos
         .unwrap_or_default()
@@ -4439,12 +4591,26 @@ async fn preparar_lote_masivo_con_app_en(
                 extraer_texto_fuente(None, Some(&nombre_item), Some(&item.contenido_b64))
                     .map_err(|e| format!("{}: {}", nombre_item, e))?;
             nombres.push(nombre_ok);
-            todos_items
-                .extend(preorganizar_y_segmentar_casos_con_settings(&texto_bruto, settings_llm, app).await);
+            todos_items.extend(
+                preorganizar_y_segmentar_casos_con_settings_y_ejemplos(
+                    &texto_bruto,
+                    settings_llm,
+                    app,
+                    &ejemplos_no_audiencia,
+                )
+                .await,
+            );
         }
         if let Some(txt) = texto_directo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            todos_items
-                .extend(preorganizar_y_segmentar_casos_con_settings(txt, settings_llm, app).await);
+            todos_items.extend(
+                preorganizar_y_segmentar_casos_con_settings_y_ejemplos(
+                    txt,
+                    settings_llm,
+                    app,
+                    &ejemplos_no_audiencia,
+                )
+                .await,
+            );
         }
         let etiqueta = if nombres.len() == 1 {
             nombres[0].clone()
@@ -4463,7 +4629,13 @@ async fn preparar_lote_masivo_con_app_en(
             archivo_nombre.as_deref(),
             archivo_b64.as_deref(),
         )?;
-        let items = preorganizar_y_segmentar_casos_con_settings(&texto_bruto, settings_llm, app).await;
+        let items = preorganizar_y_segmentar_casos_con_settings_y_ejemplos(
+            &texto_bruto,
+            settings_llm,
+            app,
+            &ejemplos_no_audiencia,
+        )
+        .await;
         (items, fuente_nombre)
     };
     let hoy = Local::now().date_naive();
@@ -4993,7 +5165,7 @@ fn rechazar_caso_masivo_interno(
         .ok_or_else(|| "No se encontró el caso dentro del lote activo.".to_string())?;
     if matches!(
         lote.casos[idx].estado.as_str(),
-        "enviado" | "descartado" | "descartado_duplicado"
+        "enviado" | "descartado" | "descartado_duplicado" | "descartado_no_audiencia"
     ) {
         return Err("Este caso ya fue resuelto y no puede descartarse por falta de información.".to_string());
     }
@@ -5062,11 +5234,18 @@ pub fn rechazar_caso_masivo(
     rechazar_caso_masivo_interno(&ruta_lote_activo(), None, caso_id, comentario_usuario)
 }
 
-fn confirmar_duplicado_caso_en(
+#[derive(Clone, Copy)]
+enum MotivoDescarteSimple {
+    Duplicado,
+    NoAudiencia,
+}
+
+fn descartar_caso_simple_en(
     ruta_lote: &Path,
     ruta_memoria_override: Option<&Path>,
     caso_id: &str,
     comentario_usuario: Option<String>,
+    motivo: MotivoDescarteSimple,
 ) -> Result<LoteMasivo, String> {
     let mut lote =
         cargar_lote_en(ruta_lote).ok_or_else(|| "No hay un lote masivo activo.".to_string())?;
@@ -5077,9 +5256,16 @@ fn confirmar_duplicado_caso_en(
         .ok_or_else(|| "No se encontró el caso dentro del lote activo.".to_string())?;
     if matches!(
         lote.casos[idx].estado.as_str(),
-        "enviado" | "descartado" | "descartado_duplicado"
+        "enviado" | "descartado" | "descartado_duplicado" | "descartado_no_audiencia"
     ) {
-        return Err("Este caso ya fue resuelto y no puede descartarse como duplicado.".to_string());
+        return Err(match motivo {
+            MotivoDescarteSimple::Duplicado => {
+                "Este caso ya fue resuelto y no puede descartarse como duplicado.".to_string()
+            }
+            MotivoDescarteSimple::NoAudiencia => {
+                "Este caso ya fue resuelto y no puede marcarse como no audiencia.".to_string()
+            }
+        });
     }
 
     let (texto, pred_opt, def_opt) = {
@@ -5101,27 +5287,52 @@ fn confirmar_duplicado_caso_en(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    // Guarda cualquier criterio escrito por el usuario en memoria_ia.json sin inflar aciertos,
-    // métricas ni calibrador, sin escribir fila duplicada en Excel y sin marcar falta_info.
-    if pred_opt.is_some() && !texto.trim().is_empty() {
-        if let Some(ruta_mem) = ruta_memoria_override {
-            let _ = registrar_confirmacion_duplicado_en(
-                ruta_mem,
-                &texto,
-                def_opt.as_deref(),
-                com_limpio.as_deref(),
-            );
-        } else {
-            let _ = registrar_confirmacion_duplicado(
-                &texto,
-                def_opt.as_deref(),
-                com_limpio.as_deref(),
-            );
+    match motivo {
+        MotivoDescarteSimple::Duplicado => {
+            // Guarda cualquier criterio escrito por el usuario en ia_aprendizaje.json sin inflar
+            // aciertos ni calibrador, sin escribir fila en Excel y sin marcar falta_info.
+            if pred_opt.is_some() && !texto.trim().is_empty() {
+                if let Some(ruta_mem) = ruta_memoria_override {
+                    let _ = registrar_confirmacion_duplicado_en(
+                        ruta_mem,
+                        &texto,
+                        def_opt.as_deref(),
+                        com_limpio.as_deref(),
+                    );
+                } else {
+                    let _ = registrar_confirmacion_duplicado(
+                        &texto,
+                        def_opt.as_deref(),
+                        com_limpio.as_deref(),
+                    );
+                }
+            }
+        }
+        MotivoDescarteSimple::NoAudiencia => {
+            if !texto.trim().is_empty() {
+                if let Some(ruta_mem) = ruta_memoria_override {
+                    let _ = registrar_descarte_no_audiencia_en(
+                        ruta_mem,
+                        &texto,
+                        def_opt.as_deref(),
+                        com_limpio.as_deref(),
+                    );
+                } else {
+                    let _ = registrar_descarte_no_audiencia(
+                        &texto,
+                        def_opt.as_deref(),
+                        com_limpio.as_deref(),
+                    );
+                }
+            }
         }
     }
 
     if let Some(c) = lote.casos.get_mut(idx) {
-        c.estado = "descartado_duplicado".to_string();
+        c.estado = match motivo {
+            MotivoDescarteSimple::Duplicado => "descartado_duplicado".to_string(),
+            MotivoDescarteSimple::NoAudiencia => "descartado_no_audiencia".to_string(),
+        };
         if let Some(t) = com_limpio.as_ref() {
             c.comentario_usuario = t.clone();
         }
@@ -5136,6 +5347,22 @@ fn confirmar_duplicado_caso_en(
     Ok(lote)
 }
 
+#[cfg(test)]
+fn confirmar_duplicado_caso_en(
+    ruta_lote: &Path,
+    ruta_memoria_override: Option<&Path>,
+    caso_id: &str,
+    comentario_usuario: Option<String>,
+) -> Result<LoteMasivo, String> {
+    descartar_caso_simple_en(
+        ruta_lote,
+        ruta_memoria_override,
+        caso_id,
+        comentario_usuario,
+        MotivoDescarteSimple::Duplicado,
+    )
+}
+
 pub fn confirmar_duplicado_caso_masivo_en(
     ruta_lote: &Path,
     ruta_memoria_path: &Path,
@@ -5143,7 +5370,13 @@ pub fn confirmar_duplicado_caso_masivo_en(
     comentario_usuario: Option<String>,
 ) -> Result<LoteMasivo, String> {
     let _guard = BLOQUEO_LOTE.lock().unwrap_or_else(|e| e.into_inner());
-    confirmar_duplicado_caso_en(ruta_lote, Some(ruta_memoria_path), caso_id, comentario_usuario)
+    descartar_caso_simple_en(
+        ruta_lote,
+        Some(ruta_memoria_path),
+        caso_id,
+        comentario_usuario,
+        MotivoDescarteSimple::Duplicado,
+    )
 }
 
 pub fn confirmar_duplicado_caso_masivo(
@@ -5151,7 +5384,43 @@ pub fn confirmar_duplicado_caso_masivo(
     comentario_usuario: Option<String>,
 ) -> Result<LoteMasivo, String> {
     let _guard = BLOQUEO_LOTE.lock().unwrap_or_else(|e| e.into_inner());
-    confirmar_duplicado_caso_en(&ruta_lote_activo(), None, caso_id, comentario_usuario)
+    descartar_caso_simple_en(
+        &ruta_lote_activo(),
+        None,
+        caso_id,
+        comentario_usuario,
+        MotivoDescarteSimple::Duplicado,
+    )
+}
+
+pub fn descartar_no_audiencia_caso_masivo_en(
+    ruta_lote: &Path,
+    ruta_memoria_path: &Path,
+    caso_id: &str,
+    comentario_usuario: Option<String>,
+) -> Result<LoteMasivo, String> {
+    let _guard = BLOQUEO_LOTE.lock().unwrap_or_else(|e| e.into_inner());
+    descartar_caso_simple_en(
+        ruta_lote,
+        Some(ruta_memoria_path),
+        caso_id,
+        comentario_usuario,
+        MotivoDescarteSimple::NoAudiencia,
+    )
+}
+
+pub fn descartar_no_audiencia_caso_masivo(
+    caso_id: &str,
+    comentario_usuario: Option<String>,
+) -> Result<LoteMasivo, String> {
+    let _guard = BLOQUEO_LOTE.lock().unwrap_or_else(|e| e.into_inner());
+    descartar_caso_simple_en(
+        &ruta_lote_activo(),
+        None,
+        caso_id,
+        comentario_usuario,
+        MotivoDescarteSimple::NoAudiencia,
+    )
 }
 
 fn editar_recien_enviado_masivo_interno(
@@ -9167,5 +9436,138 @@ Audiencia de juicio oral contra Persona Gamma el 20 de noviembre realizada";
         assert!(casos_sin_anio[0].fecha_orden.ends_with("-11-18"), "El contexto no debe reemplazar la fecha sin año: {casos_sin_anio:?}");
         assert_ne!(casos_sin_anio[0].fecha_orden, "2026-11-25");
         assert!(casos_sin_anio[0].texto_normalizado.contains("Informe elaborado el 25/11/2026"));
+    }
+
+    #[test]
+    fn test_filtro_positivo_informe_sin_audiencia_y_conservacion() {
+        let base_tmp = std::env::temp_dir().join(format!(
+            "lokus_test_masivo_no_aud_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&base_tmp);
+        let ruta_lote = base_tmp.join("lote.json");
+        let ruta_mem = base_tmp.join("ia_aprendizaje.json");
+        let hoy = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+
+        let doc_ventana = "\
+RELACIÓN CRONOLÓGICA COMPLETA DE AUDIENCIAS JUDICIALES
+Seguimiento Detallado de Actuaciones Penales: 18 de Noviembre a 9 de Diciembre de 2026
+1. Resumen Ejecutivo de Gestión y Control Procesal
+El presente informe consolida la totalidad de las diligencias judiciales agendadas y atendidas por la Defensoría Técnica Pública durante el periodo comprendido entre el 18 de noviembre y el 9 de diciembre de 2026. A continuación se presentan las métricas globales obtenidas a partir del seguimiento de la agenda judicial documental:
+
+2. Relación Detallada de Audiencias en Orden Cronológico Estricto
+Cada registro especifica la hora de citación, el juzgado de conocimiento, el número de radicación, el nombre del procesado, el delito imputado, el tipo de audiencia programada, el resultado del evento procesal (con indicación explícita de la causa de no realización cuando aplica) y la nueva fecha de reprogramación dispuesta por el despacho judicial:
+
+18 de noviembre de 2026, ante el Juzgado 2 Penal Municipal de Valledupar, procesado Persona Demo Uno, se llevó a cabo audiencia de acusación, realizada sin novedad.
+
+Fecha: Miércoles 9 de Diciembre de 2026 | 1. Prevalencia de Obstáculos Técnicos e Institucionales: Más del 70% de las audiencias programadas no se llevaron a cabo por fallas técnicas en la conectividad institucional.";
+
+        let ventana = VentanaDocumento {
+            texto: doc_ventana.to_string(),
+            contexto_encabezados: None,
+        };
+        // Simula que el LLM ya extrajo la única audiencia real y omitió intros/conclusión
+        let items_llm = vec![AudienciaPreorganizada {
+            fecha_orden: "2026-11-18".into(),
+            hora_orden: String::new(),
+            texto_normalizado: "18 de noviembre de 2026, ante el Juzgado 2 Penal Municipal de Valledupar, procesado Persona Demo Uno, se llevó a cabo audiencia de acusación, realizada sin novedad.".into(),
+            fuente_literal: String::new(),
+        }];
+
+        let recuperados = recuperar_audiencias_omitidas_de_ventana(items_llm, &ventana, hoy);
+        assert_eq!(
+            recuperados.len(),
+            1,
+            "Los encabezados/resúmenes/conclusiones no deben reinyectarse: {recuperados:?}"
+        );
+
+        // Invariante de conservación: audiencia real SIN CUI con porcentaje en observaciones sí se recupera
+        let doc_conservacion = "\
+18 de noviembre de 2026, Juzgado 1 Penal del Circuito, procesado Persona Demo Alfa, audiencia preparatoria realizada.
+19 de noviembre de 2026, Juzgado 2 Penal Municipal, procesado Persona Demo Beta, audiencia de verificación de allanamiento fracasó, con porcentaje de rebaja del 50% en debate.";
+        let win_cons = VentanaDocumento {
+            texto: doc_conservacion.to_string(),
+            contexto_encabezados: None,
+        };
+        let parcial_cons = vec![AudienciaPreorganizada {
+            fecha_orden: "2026-11-18".into(),
+            hora_orden: String::new(),
+            texto_normalizado: "18 de noviembre de 2026, Juzgado 1 Penal del Circuito, procesado Persona Demo Alfa, audiencia preparatoria realizada.".into(),
+            fuente_literal: String::new(),
+        }];
+        let res_cons = recuperar_audiencias_omitidas_de_ventana(parcial_cons, &win_cons, hoy);
+        assert_eq!(
+            res_cons.len(),
+            2,
+            "La audiencia real sin CUI debe conservarse aunque mencione porcentaje: {res_cons:?}"
+        );
+
+        // Flujo de usuario: descartar_no_audiencia_caso_masivo_en aísla métricas y entrena omisión
+        let lote = LoteMasivo {
+            id: "lote-noaud".into(),
+            creado: "2026-12-10T10:00:00Z".into(),
+            archivo_destino: "planilla.xlsx".into(),
+            defensor: "Dra. Elena Vargas".into(),
+            fuente_nombre: "doc.docx".into(),
+            total_casos: 1,
+            procesados: 1,
+            ediciones_desde_ultima_reevaluacion: 0,
+            casos: vec![CasoMasivo {
+                id: "c-intro".into(),
+                indice: 0,
+                texto_original: "Capítulo metodológico de cobertura anual de la defensoría sin diligencias.".into(),
+                fuente_documento: None,
+                fecha_orden: None,
+                estado: "falta_info".into(),
+                ..Default::default()
+            }],
+        };
+        guardar_lote_en(&ruta_lote, &lote).unwrap();
+
+        let lote_post = descartar_no_audiencia_caso_masivo_en(
+            &ruta_lote,
+            &ruta_mem,
+            "c-intro",
+            None,
+        )
+        .unwrap();
+        assert_eq!(lote_post.casos[0].estado, "descartado_no_audiencia");
+
+        let mem = crate::aprendizaje::cargar_memoria_en(&ruta_mem);
+        assert_eq!(mem.aciertos, 0);
+        assert!(mem.perfil_completitud_defensor.is_empty());
+
+        let ejemplos = crate::aprendizaje::cargar_ejemplos_no_audiencia_en(
+            &ruta_mem,
+            Some("Dra. Elena Vargas"),
+        );
+        let win_aprendido = VentanaDocumento {
+            texto: "\
+Capítulo metodológico de cobertura anual de la defensoría sin diligencias judiciales.
+
+20 de noviembre de 2026, Juzgado 1 Penal Municipal, procesado Persona Demo Gamma, juicio oral realizada.".into(),
+            contexto_encabezados: None,
+        };
+        let items_base = vec![AudienciaPreorganizada {
+            fecha_orden: "2026-11-20".into(),
+            hora_orden: String::new(),
+            texto_normalizado: "20 de noviembre de 2026, Juzgado 1 Penal Municipal, procesado Persona Demo Gamma, juicio oral realizada.".into(),
+            fuente_literal: String::new(),
+        }];
+        let res_aprendido = recuperar_audiencias_omitidas_de_ventana_con_ejemplos(
+            items_base,
+            &win_aprendido,
+            hoy,
+            &ejemplos,
+        );
+        assert_eq!(
+            res_aprendido.len(),
+            1,
+            "El bloque aprendido como no-audiencia no debe reinyectarse: {res_aprendido:?}"
+        );
+        let _ = fs::remove_dir_all(&base_tmp);
     }
 }

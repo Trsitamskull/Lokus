@@ -869,6 +869,17 @@ async fn cmd_confirmar_duplicado_masivo(
 }
 
 #[tauri::command]
+async fn cmd_descartar_no_audiencia_masivo(
+    caso_id: String,
+    comentario_usuario: Option<String>,
+) -> Result<masivo::LoteMasivo, String> {
+    ejecutar_en_hilo_io(move || {
+        masivo::descartar_no_audiencia_caso_masivo(&caso_id, comentario_usuario)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn cmd_reevaluar_pendientes_masivo(
     app: tauri::AppHandle,
 ) -> Result<masivo::LoteMasivo, String> {
@@ -1074,6 +1085,7 @@ pub fn run() {
             cmd_enviar_caso_masivo,
             cmd_rechazar_caso_masivo,
             cmd_confirmar_duplicado_masivo,
+            cmd_descartar_no_audiencia_masivo,
             cmd_reevaluar_pendientes_masivo,
             cmd_editar_recien_enviado_masivo,
             cmd_deshacer_envio_masivo,

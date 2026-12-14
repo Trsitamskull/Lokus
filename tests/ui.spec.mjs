@@ -381,6 +381,7 @@ function mockTauriInit(opts = {}) {
     masivoEnviar: [],
     masivoRechazar: [],
     masivoConfirmarDuplicado: [],
+    masivoNoAudiencia: [],
     masivoEditarEnviado: [],
     masivoDeshacer: [],
     masivoReevaluar: [],
@@ -1875,6 +1876,41 @@ function mockTauriInit(opts = {}) {
                 c.posible_duplicado &&
                 Number(c.posible_duplicado.fila_excel || 0) === 0 &&
                 Number(c.posible_duplicado.numero || 0) === numConfirmado
+              ) {
+                return {
+                  ...c,
+                  posible_duplicado: null,
+                  razones_incertidumbre: (c.razones_incertidumbre || []).filter(
+                    (r) => r !== "Posible duplicado detectado en la planilla o en el lote."
+                  ),
+                };
+              }
+              return c;
+            }),
+          };
+          return loteMasivoMock;
+        }
+        case "cmd_descartar_no_audiencia_masivo": {
+          window.__LOKUS_TEST_CALLS__.masivoNoAudiencia.push(args);
+          const com = String(args.comentarioUsuario || "").trim();
+          const descartado = loteMasivoMock.casos.find((c) => c.id === args.casoId);
+          const numDesc = descartado ? Number(descartado.indice) + 1 : -1;
+          loteMasivoMock = {
+            ...loteMasivoMock,
+            ediciones_desde_ultima_reevaluacion:
+              loteMasivoMock.ediciones_desde_ultima_reevaluacion + (com ? 1 : 0),
+            casos: loteMasivoMock.casos.map((c) => {
+              if (c.id === args.casoId) {
+                return {
+                  ...c,
+                  estado: "descartado_no_audiencia",
+                  comentario_usuario: com || c.comentario_usuario || "",
+                };
+              }
+              if (
+                c.posible_duplicado &&
+                Number(c.posible_duplicado.fila_excel || 0) === 0 &&
+                Number(c.posible_duplicado.numero || 0) === numDesc
               ) {
                 return {
                   ...c,
@@ -5034,7 +5070,7 @@ test.describe("Lokus UI smoke checks", () => {
     );
 
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
-    await expect(page.locator(".masivo-case-card")).toHaveCount(5);
+    await expect(page.locator(".masivo-case-card")).toHaveCount(6);
     await expect(page.locator('[data-caso-id="demo-c1"]')).toContainText(
       "CARLOS DEMO PRUEBA"
     );
@@ -5057,6 +5093,48 @@ test.describe("Lokus UI smoke checks", () => {
       () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1
     );
     expect(mobileOverflow).toBe(false);
+
+    expect(errors).toEqual([]);
+  });
+
+  test("Masivo: botón 'No es audiencia' descarta bloque sin invocar rechazo por falta de info ni desbordar en móvil", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    await page.setViewportSize({ width: 360, height: 780 });
+    await page.addInitScript(mockTauriInit, { configured: true });
+    await page.goto("/");
+    await expect(page.getByRole("tab", { name: /Procesos Masivos/i })).toBeVisible();
+
+    await page.getByRole("tab", { name: /Procesos Masivos/i }).click();
+    await page
+      .locator(".masivo-textarea")
+      .fill("1. Resumen Ejecutivo de Gestión\n\nAudiencia real 200016001075202600333");
+    await page.getByRole("button", { name: "Analizar lote" }).click();
+
+    await expect(page.locator(".masivo-case-card")).toHaveCount(3);
+    const mobileOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1
+    );
+    expect(mobileOverflow).toBe(false);
+
+    const card1 = page.locator('[data-caso-id="c-alta"]');
+    await card1.getByRole("button", { name: "No es audiencia" }).click();
+
+    await expect(page.locator('[data-caso-id="c-alta"]')).toHaveCount(0);
+    await expect(page.locator(".masivo-case-card")).toHaveCount(2);
+    await expect(page.locator(".toast")).toContainText("No es audiencia");
+
+    const calls = await page.evaluate(() => window.__LOKUS_TEST_CALLS__);
+    expect(calls.masivoNoAudiencia).toEqual([
+      { casoId: "c-alta", comentarioUsuario: null },
+    ]);
+    expect(calls.masivoRechazar).toHaveLength(0);
 
     expect(errors).toEqual([]);
   });

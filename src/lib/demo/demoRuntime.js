@@ -1555,6 +1555,33 @@ export function iniciarModoDemo(searchOrParams) {
           };
           return estado.loteMasivo;
         }
+        case "cmd_descartar_no_audiencia_masivo": {
+          if (!estado.loteMasivo) return null;
+          const desc = estado.loteMasivo.casos.find((c) => c.id === args.casoId);
+          const numDesc = desc ? Number(desc.indice) + 1 : -1;
+          estado.loteMasivo = {
+            ...estado.loteMasivo,
+            casos: estado.loteMasivo.casos.map((c) => {
+              if (c.id === args.casoId) {
+                return {
+                  ...c,
+                  estado: "descartado_no_audiencia",
+                  comentario_usuario:
+                    args.comentarioUsuario || c.comentario_usuario || "",
+                };
+              }
+              if (
+                c.posible_duplicado &&
+                Number(c.posible_duplicado.fila_excel || 0) === 0 &&
+                Number(c.posible_duplicado.numero || 0) === numDesc
+              ) {
+                return { ...c, posible_duplicado: null };
+              }
+              return c;
+            }),
+          };
+          return estado.loteMasivo;
+        }
         case "cmd_reevaluar_pendientes_masivo":
           if (!estado.loteMasivo) return null;
           estado.loteMasivo = {

@@ -2429,6 +2429,24 @@
     }
   }
 
+  async function descartarNoAudienciaCasoMasivo({ caso, comentarioUsuario = null }) {
+    try {
+      loteMasivo = await invoke("cmd_descartar_no_audiencia_masivo", {
+        casoId: caso.id,
+        comentarioUsuario: comentarioUsuario || null,
+      });
+      await cargarResumenAprendizaje();
+      mostrarToast(
+        `Caso #${caso.indice + 1} descartado como "No es audiencia" (aprendido para futuros lotes)`,
+        "info",
+        3000
+      );
+      programarAutoSyncDrive();
+    } catch (e) {
+      mostrarToast(`No se pudo marcar como no audiencia: ${e}`, "error", 3600);
+    }
+  }
+
   async function reevaluarPendientesMasivo() {
     if (procesandoMasivo) return;
     procesandoMasivo = true;
@@ -3630,6 +3648,7 @@
           onEnviarSeguros={enviarSegurosMasivo}
           onRechazarCaso={rechazarCasoMasivo}
           onConfirmarDuplicado={confirmarDuplicadoCasoMasivo}
+          onDescartarNoAudiencia={descartarNoAudienciaCasoMasivo}
           onReevaluarPendientes={reevaluarPendientesMasivo}
           onEditarRecienEnviado={editarRecienEnviadoMasivo}
           onDeshacerEnvio={deshacerEnvioMasivo}
