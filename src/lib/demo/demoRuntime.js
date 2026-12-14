@@ -1291,7 +1291,7 @@ export function iniciarModoDemo(searchOrParams) {
           return {
             tipo_paquete: "completo",
             exportado: "2026-11-15T12:00:00-05:00",
-            version_app: "6.1.0",
+            version_app: "7.0.0",
             total_carpetas: 2,
             total_planillas: 2,
             planillas_nuevas: 1,

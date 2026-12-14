@@ -1,5 +1,21 @@
 # Historial de Versiones (Lokus)
 
+## [7.0.0] - 2026-12-14
+
+### Actualizaciones automáticas multiplataforma (Linux Fedora y Android)
+- **Repositorio RPM automático para Fedora (GNOME Software, KDE Discover y `dnf`):** Cada release publica metadatos RPM en GitHub Pages (`lokus.repo`, `repo-manifest.json` y soporte GPG), conservando versiones recientes sin retrocesos.
+- **Aviso discreto de nuevas versiones en la app (`UpdateModal`):** Al iniciar verifica silenciosamente en GitHub Releases si existe una versión más reciente y muestra el botón de actualización en la barra superior sin bloquear el flujo de trabajo.
+- **Descarga verificada e instalación nativa en Android:** El botón **«Descargar e instalar»** descarga el `.apk` en streaming, comprueba su huella `SHA-256` y abre directamente el instalador del sistema (`FileProvider`).
+
+### Procesos Masivos e Inteligencia Artificial
+- **Pre-organización automática en orden del documento (`#1..N`):** Estandariza los párrafos narrativos en orden consecutivo antes de extraer campos, conserva el extracto original en acordeón desplegable (`Texto organizado por IA` vs `Ver extracto original`), añade inferencia dinámica del año actual y soporte de la familia de modelos **OpenAI GPT-6**.
+- **Bandeja unificada `Por revisar` y pestaña `Duplicados` lado a lado:** Muestra todos los casos pendientes sin saltos ni huecos, filtros rápidos **Duplicados** y **Falta información**, comparador paralelo entre casos parecidos con salto directo y opción de descartar cualquiera de los dos.
+- **Botón «No es audiencia» y filtro estricto de encabezados/conclusiones:** Evita que portadas, tablas de resumen KPI y párrafos de conclusiones sin audiencias entren como casos o contaminen las métricas de *Falta información*, guardando únicamente huellas irreversibles (`SHA-256`, sin nombres ni PII) aisladas por defensor y protegiendo siempre audiencias reales sin CUI.
+
+### Interfaz, Modo Demo offline y mantenimiento
+- **Pulido de formulario y edición masiva:** Horario `12h` acotado (`1..12` / `00..59`), acceso directo a *Configuración de IA* en la barra superior, desplegables compactos y selector de fecha unificado.
+- **Modo Demo offline y capturas visuales (`npm run demo`, `demo:shot`, `demo:check`):** Entorno completamente aislado para desarrollo y pruebas visuales en escritorio y móvil sin usar datos reales ni quedar incluido en producción.
+
 ## [6.1.0] - 2026-12-08
 
 ### Nuevas funciones

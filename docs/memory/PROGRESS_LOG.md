@@ -1,6 +1,12 @@
 # Bitácora de Progreso — Lokus (`docs/memory/`)
 
-> Registro cronológico inverso de cambios verificados (`v6.1.0`, cubriendo autoaprendizaje IA, sincronización Drive sin duplicados, UI/Android, seguridad, CI/release y pruebas).
+> Registro cronológico inverso de cambios verificados (`v7.0.0`, cubriendo autoaprendizaje IA, sincronización Drive sin duplicados, actualizaciones automáticas, UI/Android, seguridad, CI/release y pruebas).
+
+---
+
+## `2026-12-14` — Publicación Release `v7.0.0`
+- **Versión:** `6.1.0` → `7.0.0` en `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `src/lib/demo/demoRuntime.js`, `CHANGELOG.md`, `AGENTS.md`, `docs/memory/PROJECT_CONTEXT.md` y `docs/DISTRIBUCION_Y_RELEASE.md`.
+- **Contenido integrado en `v7.0.0`:** actualizaciones automáticas en Fedora (repositorio RPM en GitHub Pages) y Android (descarga verificada `SHA-256` + instalador nativo), aviso discreto `UpdateModal`, pre-organización IA en orden documental con modelos GPT-6 y año actual dinámico, bandeja `Por revisar` + comparador `Duplicados`, filtro de encabezados/conclusiones y botón **«No es audiencia»** (`SHA-256` aislado), Modo Demo offline y mejoras de flujo de revisión/PR.
 
 ---
 
