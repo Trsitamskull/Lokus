@@ -4,6 +4,11 @@
 
 ---
 
+## `2026-12-14` — Renovación profesional de `README.md` (`v7.0.0`)
+- Actualizado [`README.md`](../../README.md) al formato completo de presentación de proyecto para `v7.0.0`: insignias de estado, guía paso a paso de instalación y actualizaciones automáticas en **Fedora** (`lokus.repo` + GNOME Software / KDE Discover / `dnf`), **Android ARM64** (aviso en app → descarga en streaming verificada por `SHA-256` → instalador nativo vía `FileProvider`) y **Windows**, comandos de desarrollo/pruebas/`npm run demo`, atajos verificados contra `Modals.svelte` y enlaces comprobados a toda la documentación.
+
+---
+
 ## `2026-12-14` — Publicación Release `v7.0.0`
 - **Versión:** `6.1.0` → `7.0.0` en `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `src/lib/demo/demoRuntime.js`, `CHANGELOG.md`, `AGENTS.md`, `docs/memory/PROJECT_CONTEXT.md` y `docs/DISTRIBUCION_Y_RELEASE.md`.
 - **Contenido integrado en `v7.0.0`:** actualizaciones automáticas en Fedora (repositorio RPM en GitHub Pages) y Android (descarga verificada `SHA-256` + instalador nativo), aviso discreto `UpdateModal`, pre-organización IA en orden documental con modelos GPT-6 y año actual dinámico, bandeja `Por revisar` + comparador `Duplicados`, filtro de encabezados/conclusiones y botón **«No es audiencia»** (`SHA-256` aislado), Modo Demo offline y mejoras de flujo de revisión/PR.
