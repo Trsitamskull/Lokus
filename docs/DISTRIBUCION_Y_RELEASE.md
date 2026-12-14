@@ -59,6 +59,8 @@ Los workflows `.github/workflows/release-windows-linux.yml` y `.github/workflows
 | `ANDROID_KEYSTORE_PASSWORD` | Android | Si hay keystore | Contraseña del almacén de llaves (`storePassword`). |
 | `ANDROID_KEY_ALIAS` | Android | Si hay keystore | Alias de la llave de firma (`keyAlias`). |
 | `ANDROID_KEY_PASSWORD` | Android | Si hay keystore | Contraseña de la llave (`keyPassword`). |
+| `LOKUS_RPM_GPG_PRIVATE_KEY` | Linux / Fedora | Opcional | Llave privada GPG ASCII-armored para firmar el `.rpm` y `repomd.xml` en el repositorio DNF de GitHub Pages (si no existe, se publica sobre HTTPS con `gpgcheck=0`). |
+| `LOKUS_RPM_GPG_PASSPHRASE` | Linux / Fedora | Opcional | Contraseña de la llave GPG anterior, si está protegida. |
 
 > Consulta [`docs/GOOGLE_DRIVE_SYNC.md`](GOOGLE_DRIVE_SYNC.md) para el paso a paso de creación de credenciales OAuth en Google Cloud Console. Si los secretos de Android Keystore no están configurados, el workflow genera una firma PKCS12 ad-hoc temporal para que el APK siga siendo instalable en pruebas, pero **las actualizaciones posteriores sobre el mismo teléfono requieren firmar siempre con el mismo Keystore persistente**.
 
@@ -68,12 +70,13 @@ Los workflows `.github/workflows/release-windows-linux.yml` y `.github/workflows
 
 1. **Integración Continua (`.github/workflows/ci.yml`):**
    - Se dispara en `push` a `rust-tauri` o `main` y en cualquier `pull_request`.
-   - Ejecuta `npm ci`, `npm run build`, `audit_ui.py` (verificando `total_issues <= 18`), Playwright (`npm run test:ui`), `check_suite.mjs`, `configure-android.mjs --check` y `cargo test`.
+   - Ejecuta `npm ci`, `npm run build`, `audit_ui.py` (verificando `total_issues <= 18`), Playwright (`npm run test:ui`), `check_suite.mjs`, `configure-android.mjs --check`, `build-fedora-rpm-repo.mjs --check` y `cargo test`.
 2. **Release Escritorio (`.github/workflows/release-windows-linux.yml`):**
-   - Job previo `verify` (bloqueante) antes de compilar instaladores.
+   - Job previo `verify` (bloqueante) antes de compilar instaladores (incluye `build-fedora-rpm-repo.mjs --check`).
    - Matriz `build-tauri` (`max-parallel: 1`):
      - **Linux (`ubuntu-22.04`):** fijado en `ubuntu-22.04` para preservar compatibilidad de `glibc` en `.AppImage`, generando `.AppImage`, `.deb`, `.rpm` y `SHA256SUMS-linux.txt`.
      - **Windows (`windows-latest`):** genera `Lokus.exe` (ejecutable portable directo), instalador NSIS (`*-setup.exe` con WebView2 `embedBootstrapper` en español/inglés), `.msi` y `SHA256SUMS-windows.txt`.
+   - Job `publish-fedora-rpm-repo` (después de `build-tauri`, en `ubuntu-24.04`): descarga el paquete `.rpm`, ejecuta `scripts/build-fedora-rpm-repo.mjs` con `createrepo_c` (y firma GPG opcional) y publica el repositorio DNF (`lokus.repo`, `rpm/repodata/` e `index.html`) en GitHub Pages.
 3. **Release Android ARM64 (`.github/workflows/release-android.yml`):**
    - Job previo `verify` (bloqueante).
    - Inicializa el proyecto Android (`npx tauri android init --ci --skip-targets-install`) y aplica `node scripts/configure-android.mjs`, que endurece `MainActivity.kt` (`WebSettings` con `allowFileAccess = false`, `allowContentAccess = false`, `MIXED_CONTENT_NEVER_ALLOW`, `setGeolocationEnabled(false)`, guarda `isInBackground` contra doble disparo de `__lokusOnAppBackground` e insets IME no duplicados), `AndroidManifest.xml`, `file_paths.xml`, `proguard-lokus.pro` y firma Gradle.
@@ -147,3 +150,16 @@ Ambos workflows de release ejecutarán primero el gate `verify`, compilarán los
   ```bash
   sha256sum -c SHA256SUMS-android.txt --ignore-missing
   ```
+
+### Actualizaciones automáticas en Fedora (GNOME y KDE)
+
+1. **Activación única en GitHub (administrador del repositorio):**
+   - En el repositorio de GitHub, ir a **Settings → Pages** y seleccionar **Source: GitHub Actions**.
+   - A partir de ese momento, cada vez que finalice `release-windows-linux.yml`, el repositorio DNF quedará actualizado en `https://trsitamskull.github.io/Lokus/`.
+2. **Configuración única en Fedora (válida para GNOME, KDE, DNF4 y DNF5):**
+   ```bash
+   sudo curl -fsSL https://trsitamskull.github.io/Lokus/lokus.repo -o /etc/yum.repos.d/lokus.repo
+   sudo dnf install -y lokus
+   ```
+   *(El nombre exacto del paquete publicado aparece también en `https://trsitamskull.github.io/Lokus/`.)*
+   - Una vez ejecutado ese paso único, **GNOME Software**, **KDE Discover** y `sudo dnf upgrade` detectarán e instalarán automáticamente las nuevas versiones de Lokus junto con las actualizaciones normales del sistema.

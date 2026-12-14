@@ -10,7 +10,7 @@ on:
 
 concurrency:
   group: lokus-release-build
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -79,6 +79,9 @@ jobs:
 
       - name: Validate Android configurator script (--check)
         run: node scripts/configure-android.mjs --check
+
+      - name: Validate Fedora RPM repo builder script (--check)
+        run: node scripts/build-fedora-rpm-repo.mjs --check
 
       - name: Run Rust test suite
         run: cargo test --manifest-path src-tauri/Cargo.toml
@@ -211,3 +214,56 @@ jobs:
             src-tauri/target/release/Lokus.exe
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/msi/*.msi
+
+  publish-fedora-rpm-repo:
+    name: Publicar repositorio RPM para Fedora (GitHub Pages)
+    needs: build-tauri
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Descargar bundles Linux compilados
+        uses: actions/download-artifact@v7
+        with:
+          name: Lokus-Linux-bundles
+          path: dist-linux-bundles
+
+      - name: Instalar createrepo_c, rpm y gnupg2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y createrepo-c rpm gnupg2
+
+      - name: Configurar GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Construir repositorio DNF/RPM para Fedora
+        env:
+          LOKUS_RPM_GPG_PRIVATE_KEY: ${{ secrets.LOKUS_RPM_GPG_PRIVATE_KEY }}
+          LOKUS_RPM_GPG_PASSPHRASE: ${{ secrets.LOKUS_RPM_GPG_PASSPHRASE }}
+        run: |
+          node scripts/build-fedora-rpm-repo.mjs \
+            --rpm-dir dist-linux-bundles \
+            --output-dir _site-rpm-repo \
+            --base-url "${{ steps.pages.outputs.base_url }}"
+
+      - name: Subir artefacto de GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site-rpm-repo
+
+      - name: Desplegar repositorio RPM en GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
