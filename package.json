@@ -15,11 +15,11 @@
     "clean:rust": "cargo clean --manifest-path src-tauri/Cargo.toml -p lokus-audiencias --profile dev"
   },
   "dependencies": {
-    "@lucide/svelte": "^1.89.0",
+    "@lucide/svelte": "^1.90.0",
     "@tauri-apps/api": "^2.13.0"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.2",
+    "@playwright/test": "^1.66.0",
     "@sveltejs/vite-plugin-svelte": "^5.0.0",
     "@tauri-apps/cli": "^2.13.0",
     "svelte": "^5.60.2",
