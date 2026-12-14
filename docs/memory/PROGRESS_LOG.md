@@ -4,6 +4,16 @@
 
 ---
 
+## `2026-12-14` — `Por revisar` unificado con todos los pendientes y `Falta información` como filtro rápido (rama `feat/masivo-falta-info-filtro`)
+- **Vista unificada sin saltos numéricos (`src/lib/components/ProcesosMasivosView.svelte`, `src/App.svelte`, `src/lib/components/ConfigIaModal.svelte`):**
+  - `casosPorRevisar` en `ProcesosMasivosView.svelte` incluye todos los casos pendientes (`por_revisar`, `falta_info` y `error`) ordenados por `indice` ascendente del documento original (`Caso #1, #2, #3...` sin saltarse números cuando un caso tiene información incompleta), manteniendo los distintivos `.is-missing`, `"Información incompleta"`, pregunta orientadora y botones propios (`Editar y enviar`, `Confirmar falta de info`, `Enviar así`).
+  - `Falta información` se mantiene como pestaña de filtro rápido sobre esos mismos pendientes (con indicador `.tab-count.is-warn` igual que `Duplicados`), mientras `casosElegiblesLote` sigue exigiendo `c.estado === "por_revisar"` y `!c.posible_duplicado` para impedir que el envío automático en lote suba casos clasificados como `falta_info` o posibles duplicados.
+  - Corregido `mostrarBannerReevaluacion` y su texto para usar `casosPorRevisar.length` sin doble conteo de `casosFaltaInfo`, simplificado `irACasoEnLote` (`enviados` o `por_revisar`), incluido `error` en `loteMasivoPendientes` (`App.svelte`) para igualar el contador superior y ajustada la descripción de `"Exigir"` en `ConfigIaModal.svelte`.
+- **Verificación completa (`tests/ui.spec.mjs`, `docs/memory/ui/README.md`):**
+  - `npm run build`, `audit_ui.py` (`18` excepciones base, `0` hallazgos nuevos), `npm run test:ui` (**`28/28` aprobadas**, incluyendo las aserciones actualizadas y la nueva prueba de filtro rápido y orden consecutivo sin huecos en escritorio, más verificación de conteo de tarjetas y ausencia de desbordamiento en móvil `360x780`), `cargo test --manifest-path src-tauri/Cargo.toml --offline` (`204` unitarias + `8` integración = `212` aprobadas), `check_suite.mjs` (`84` pruebas) y `configure-android.mjs --check` (`OK`).
+
+---
+
 ## `2026-12-14` (sexta ronda PR #26) — Etiquetas repetidas completas, continuaciones en párrafos y protección de `Procesado:` con juzgado (`feat/preorganizacion-masivo-ia`)
 - **Segmentación determinista por párrafos (`src-tauri/src/masivo.rs`):**
   - Extraído `es_cuerpo_audiencia_completa` como criterio compartido entre `es_parrafo_independiente_para_segmentar` y `segmentar_por_parrafos_judiciales`.

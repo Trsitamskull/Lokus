@@ -111,7 +111,10 @@
   let progresoPreparacionMasivo = $state(null);
   let loteMasivoPendientes = $derived(
     (loteMasivo?.casos ?? []).filter(
-      (c) => c.estado === "por_revisar" || c.estado === "falta_info"
+      (c) =>
+        c.estado === "por_revisar" ||
+        c.estado === "falta_info" ||
+        c.estado === "error"
     ).length
   );
   let respondiendoAclaracion = $state(false);
