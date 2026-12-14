@@ -27,6 +27,30 @@
 
 ---
 
+## `2026-12-14` — Parte 1 de 3: Repositorio RPM automático para Fedora (GNOME y KDE) en GitHub Pages (`feat/fedora-rpm-repo-auto-update`)
+- **Constructor de repositorio DNF/RPM (`scripts/build-fedora-rpm-repo.mjs`):**
+  - Generador ESM con funciones puras verificables (`normalizarBaseUrl`, `escaparHtml`, `renderRepoFile`, `renderIndexHtml`) y bandera `--check` con pruebas unitarias integradas (`node:assert/strict`).
+  - Toma el paquete `.rpm` generado por Tauri, construye metadatos `repodata/` vía `createrepo_c --error-exit-val`, genera `lokus.repo`, `index.html`, `repo-manifest.json` y `.nojekyll`, y soporta firma GPG opcional mediante `LOKUS_RPM_GPG_PRIVATE_KEY` / `LOKUS_RPM_GPG_PASSPHRASE` (usando directorio temporal `0o700` limpiado siempre en `finally`, llave pública `RPM-GPG-KEY-lokus` y `repomd.xml.asc`; si no hay llave configurada, publica sobre HTTPS con `gpgcheck=0` y `repo_gpgcheck=0`).
+- **Pipelines CI y Release (`.github/workflows/ci.yml`, `.github/workflows/release-windows-linux.yml`, `docs/DISTRIBUCION_Y_RELEASE.md`):**
+  - Añadido `node scripts/build-fedora-rpm-repo.mjs --check` tanto en `ci.yml` como en el gate `verify` de `release-windows-linux.yml`.
+  - Añadido job `publish-fedora-rpm-repo` (`ubuntu-24.04`, `permissions: { pages: write, id-token: write }`) que publica el repositorio DNF en GitHub Pages para **GNOME Software**, **KDE Discover** y `dnf`, protegiendo rutas solapadas (`validarRutasNoSolapadas`), normalizando `.rpm` en minúsculas, ordenando y conservando hasta 3 RPMs previos más recientes (`repo-manifest.json` / semver descendente) sin alterar sus bytes, exigiendo descarga válida del manifiesto/RPMs (tolerando solo `404` de primer despliegue) y omitiendo despliegues si la versión es inferior o no comparable de forma estable (`--skip-if-older`), además de `concurrency.cancel-in-progress: false`.
+- **Pendiente (Partes 2 y 3 en PRs separados):**
+  - Parte 2: detector silencioso de actualizaciones en Rust (`src-tauri/src/actualizaciones.rs`), lanzador de tienda Linux (GNOME Software / KDE Discover) y aviso/botón discreto en la UI.
+  - Parte 3: descarga verificada por SHA-256 + instalador nativo Android en `scripts/configure-android.mjs`, `actualizaciones.rs` y `App.svelte`.
+
+---
+
+## `2026-12-14` — Modo Demo Offline y Capturas Automáticas (`feat/modo-demo-offline`)
+- **Simulación aislada sin tocar planillas reales (`src/lib/demo/demoFixtures.js`, `src/lib/demo/demoRuntime.js`, `src/main.js`):**
+  - Añadido arranque offline activado únicamente en desarrollo (`import.meta.env.DEV` + `?demo=1`) mediante importación dinámica en `src/main.js`, de modo que `npm run build` excluye por completo el código del demo del paquete de producción `dist/`.
+  - Implementados `12` escenarios con datos `100 %` sintéticos (`formulario`, `onboarding`, `formulario-ia`, `listado`, `masivo`, `masivo-duplicados`, `masivo-falta-info`, `masivo-editar`, `estadisticas`, `config-ia`, `portabilidad`, `atajos`), soporte interactivo completo de comandos `cmd_*` en memoria, barra flotante `#lokus-demo-bar` con tokens `var(--...)` y bandera determinista `dataset.lokusDemoReady`.
+- **CLI de ejecución, capturas y privacidad (`scripts/demo.mjs`, `package.json`, `.github/workflows/ci.yml`, `docs/MODO_DEMO.md`):**
+  - Agregados `npm run demo`, `npm run demo:shot` (capturas automáticas multi-tema y desktop/mobile `360×780` con verificación de cero errores y cero desbordamiento horizontal) y `npm run demo:check` integrado en CI.
+  - Documentado uso y reglas de privacidad en [`docs/MODO_DEMO.md`](../MODO_DEMO.md), [`AGENTS.md`](../../AGENTS.md) y [`docs/memory/ui/README.md`](ui/README.md).
+- **Opción futura (PR 2 opcional):** añadir bandera `--demo` nativa en Rust (`src-tauri`) con directorio temporal y `.xlsx` reales generados al vuelo para probar el backend completo en paralelo a la app de escritorio.
+
+---
+
 ## `2026-12-14` — Cierre diferido de PR #31 (`umya-spreadsheet` 3.x) y nota de borde de año (`main`)
 - **Cierre de PR #31 y migración pendiente (`umya-spreadsheet` `2.3.3` → `3.1.1`):**
   - Se cerró el PR #31 de Dependabot (`@dependabot ignore this major version`) para mantener estable `umya-spreadsheet = "2.3.3"` sin reabrir alertas por cambios mayores incompatibles.
