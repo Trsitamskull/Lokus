@@ -1036,6 +1036,21 @@ pub struct CompletitudCampoDiagnostico {
     pub modo_usuario: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct EjemploNoAudiencia {
+    #[serde(default = "alcance_todos")]
+    pub ambito: String,
+    #[serde(default)]
+    pub tokens_firma: Vec<String>,
+    #[serde(default)]
+    pub prefijo_norm: String,
+    #[serde(default)]
+    pub usos: u32,
+    #[serde(default)]
+    pub ultima_actualizacion: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemoriaAprendizaje {
@@ -1117,6 +1132,8 @@ pub struct MemoriaAprendizaje {
     pub calibrador_confianza: CalibradorOnline,
     #[serde(default)]
     pub calibradores_por_defensor: BTreeMap<String, CalibradorOnline>,
+    #[serde(default)]
+    pub ejemplos_no_audiencia: Vec<EjemploNoAudiencia>,
 }
 
 impl Default for MemoriaAprendizaje {
@@ -1163,6 +1180,7 @@ impl Default for MemoriaAprendizaje {
             perfil_completitud_defensor: BTreeMap::new(),
             calibrador_confianza: CalibradorOnline::default(),
             calibradores_por_defensor: BTreeMap::new(),
+            ejemplos_no_audiencia: Vec::new(),
         }
     }
 }
@@ -3279,6 +3297,13 @@ pub(crate) fn renombrar_defensor_en_memoria_struct(
             }
         }
         tocado = true;
+    }
+
+    for e in &mut memoria.ejemplos_no_audiencia {
+        if alcance_canonico(&e.ambito) == clave_vieja {
+            e.ambito = clave_nueva.clone();
+            tocado = true;
+        }
     }
 
     if tocado {
@@ -11928,6 +11953,7 @@ pub fn memoria_tiene_actividad(m: &MemoriaAprendizaje) -> bool {
         || !m.metricas_campos.is_empty()
         || !m.metricas_modelos.is_empty()
         || !m.preferencias_por_defensor.is_empty()
+        || !m.ejemplos_no_audiencia.is_empty()
         || m.preferencias_estilo != PreferenciasEstilo::default()
 }
 
@@ -13034,6 +13060,30 @@ pub fn fusionar_memoria_ia_structs(
             alcance_canonico(&e.defensor_clave) != *amb_r
                 || (!e.registrada.trim().is_empty() && e.registrada.as_str() > ts_r.as_str())
         });
+        dest.ejemplos_no_audiencia.retain(|e| {
+            alcance_canonico(&e.ambito) != *amb_r
+                || (!e.ultima_actualizacion.trim().is_empty()
+                    && e.ultima_actualizacion.as_str() > ts_r.as_str())
+        });
+    }
+
+    for ej_in in &remota.ejemplos_no_audiencia {
+        let amb_e = alcance_canonico(&ej_in.ambito);
+        if dest
+            .resets_por_ambito
+            .get(&amb_e)
+            .is_some_and(|ts_r| {
+                !ts_r.trim().is_empty()
+                    && (ej_in.ultima_actualizacion.trim().is_empty()
+                        || ts_r.as_str() >= ej_in.ultima_actualizacion.trim())
+            })
+        {
+            continue;
+        }
+        if fusionar_ejemplo_no_audiencia_en_vec(&mut dest.ejemplos_no_audiencia, ej_in.clone(), false)
+        {
+            estado_interno_cambio = true;
+        }
     }
 
     for c in &dest.correcciones {
@@ -13150,7 +13200,15 @@ pub fn preparar_snapshot_memoria_para_paquete_en(
     };
     let mut memoria = cargar_memoria_en(ruta);
     asegurar_instancia_y_contadores(&mut memoria);
-    if raw_sin_inst || (!existia_en_disco && memoria_tiene_actividad(&memoria)) {
+    let mut saneado_no_aud = false;
+    for ej in &mut memoria.ejemplos_no_audiencia {
+        let antes = ej.clone();
+        sanear_ejemplo_no_audiencia(ej);
+        if *ej != antes {
+            saneado_no_aud = true;
+        }
+    }
+    if raw_sin_inst || saneado_no_aud || (!existia_en_disco && memoria_tiene_actividad(&memoria)) {
         guardar_memoria_en(ruta, &memoria)?;
     }
     Ok(memoria)
@@ -13715,6 +13773,236 @@ pub fn registrar_confirmacion_duplicado(
     registrar_confirmacion_duplicado_en(&ruta_memoria(), texto, defensor, comentario_usuario)
 }
 
+const MAX_EJEMPLOS_NO_AUDIENCIA: usize = 40;
+
+fn es_hash_token_no_audiencia(tok: &str) -> bool {
+    let Some(hex) = tok.strip_prefix("h:") else {
+        return false;
+    };
+    hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn hash_token_no_audiencia(tok: &str) -> String {
+    if es_hash_token_no_audiencia(tok) {
+        return tok.to_string();
+    }
+    let dig = crate::ingesta::sha256_hex(format!("lokus:noaud:v1:{}", tok).as_bytes());
+    format!("h:{}", &dig[..16])
+}
+
+fn huella_firma_no_audiencia(tokens: &[String]) -> String {
+    let joined = tokens.join(",");
+    let dig = crate::ingesta::sha256_hex(format!("lokus:noaud_firma:v1:{}", joined).as_bytes());
+    format!("f:{}", &dig[..20])
+}
+
+fn construir_firma_tokens_no_audiencia(texto: &str) -> (Vec<String>, String) {
+    const STOPWORDS_ES: &[&str] = &[
+        "ante", "bajo", "cada", "como", "cual", "cuando", "contra", "cuya", "cuyo", "desde",
+        "donde", "durante", "ella", "ellas", "ello", "ellos", "entre", "esta", "estan", "estas",
+        "este", "esto", "estos", "fueron", "haber", "hacia", "hasta", "mediante", "mientras",
+        "misma", "mismo", "mismos", "para", "pero", "porque", "presente", "pues", "quien",
+        "quienes", "segun", "sera", "siendo", "sobre", "solo", "sus", "tambien", "tanto", "tener",
+        "tiene", "toda", "todas", "todo", "todos", "tras", "una", "unas", "uno", "unos",
+    ];
+    let mut unicos: BTreeSet<String> = BTreeSet::new();
+    for raw in quitar_tildes(&texto.to_lowercase()).split(|c: char| !c.is_ascii_alphabetic()) {
+        if raw.len() < 4 || STOPWORDS_ES.contains(&raw) {
+            continue;
+        }
+        unicos.insert(hash_token_no_audiencia(raw));
+    }
+    let tokens: Vec<String> = unicos.into_iter().take(24).collect();
+    let prefijo = if tokens.is_empty() {
+        String::new()
+    } else {
+        huella_firma_no_audiencia(&tokens)
+    };
+    (tokens, prefijo)
+}
+
+fn sanear_ejemplo_no_audiencia(ej: &mut EjemploNoAudiencia) {
+    ej.ambito = alcance_canonico(&ej.ambito);
+    let mut normalizados: BTreeSet<String> = BTreeSet::new();
+    for tok in &ej.tokens_firma {
+        if es_hash_token_no_audiencia(tok) {
+            normalizados.insert(tok.clone());
+        } else {
+            let (hashed, _) = construir_firma_tokens_no_audiencia(tok);
+            normalizados.extend(hashed);
+        }
+    }
+    ej.tokens_firma = normalizados.into_iter().take(24).collect();
+    ej.prefijo_norm = if ej.tokens_firma.is_empty() {
+        String::new()
+    } else {
+        huella_firma_no_audiencia(&ej.tokens_firma)
+    };
+}
+
+fn jaccard_tokens_no_audiencia(a: &[String], b: &[String]) -> (usize, f64, f64) {
+    if a.is_empty() || b.is_empty() {
+        return (0, 0.0, 0.0);
+    }
+    let set_b: BTreeSet<&str> = b.iter().map(String::as_str).collect();
+    let inter = a.iter().filter(|t| set_b.contains(t.as_str())).count();
+    let min_len = a.len().min(b.len()) as f64;
+    let union = (a.len() + b.len()).saturating_sub(inter) as f64;
+    let solape_min = if min_len > 0.0 { inter as f64 / min_len } else { 0.0 };
+    let jaccard = if union > 0.0 { inter as f64 / union } else { 0.0 };
+    (inter, solape_min, jaccard)
+}
+
+fn fusionar_ejemplo_no_audiencia_en_vec(
+    dest: &mut Vec<EjemploNoAudiencia>,
+    mut candidato: EjemploNoAudiencia,
+    incrementar_uso: bool,
+) -> bool {
+    sanear_ejemplo_no_audiencia(&mut candidato);
+    if candidato.tokens_firma.len() < 3 {
+        return false;
+    }
+
+    if let Some(pos) = dest.iter().position(|e| {
+        alcance_canonico(&e.ambito) == candidato.ambito
+            && ((!candidato.prefijo_norm.is_empty() && e.prefijo_norm == candidato.prefijo_norm)
+                || jaccard_tokens_no_audiencia(&e.tokens_firma, &candidato.tokens_firma).2 >= 0.72)
+    }) {
+        let e = &mut dest[pos];
+        let antes = e.clone();
+        if incrementar_uso {
+            e.usos = e.usos.saturating_add(1).max(candidato.usos);
+        } else {
+            e.usos = e.usos.max(candidato.usos.max(1));
+        }
+        if candidato.ultima_actualizacion > e.ultima_actualizacion {
+            e.ultima_actualizacion = candidato.ultima_actualizacion;
+        }
+        return *e != antes;
+    }
+
+    candidato.usos = candidato.usos.max(1);
+    dest.push(candidato);
+    if dest.len() > MAX_EJEMPLOS_NO_AUDIENCIA {
+        dest.sort_by(|a, b| {
+            b.usos
+                .cmp(&a.usos)
+                .then_with(|| b.ultima_actualizacion.cmp(&a.ultima_actualizacion))
+        });
+        dest.truncate(MAX_EJEMPLOS_NO_AUDIENCIA);
+    }
+    true
+}
+
+/// Registra un bloque descartado como "No es audiencia" de forma aislada respecto a
+/// `aciertos`, `perfil_completitud_defensor` y `CalibradorOnline`.
+pub fn registrar_descarte_no_audiencia_en(
+    ruta: &Path,
+    texto: &str,
+    defensor: Option<&str>,
+    comentario_usuario: Option<&str>,
+) -> Result<ResumenAprendizaje, String> {
+    let _guard = BLOQUEO_MEMORIA.lock().unwrap_or_else(|e| e.into_inner());
+    let mut memoria = cargar_memoria_en(ruta);
+    let ahora = Local::now().to_rfc3339();
+    let def_clave = defensor.map(normalizar_clave_defensor).unwrap_or_default();
+    if let Some(def_raw) = defensor {
+        registrar_nombre_defensor(&mut memoria.nombres_defensores, def_raw);
+    }
+    let ambito = if def_clave.is_empty() {
+        "*".to_string()
+    } else {
+        def_clave.clone()
+    };
+    let (tokens_firma, prefijo_norm) = construir_firma_tokens_no_audiencia(texto);
+    if tokens_firma.len() >= 3 {
+        let ej = EjemploNoAudiencia {
+            ambito: ambito.clone(),
+            tokens_firma,
+            prefijo_norm,
+            usos: 1,
+            ultima_actualizacion: ahora.clone(),
+        };
+        fusionar_ejemplo_no_audiencia_en_vec(&mut memoria.ejemplos_no_audiencia, ej, true);
+    }
+    if let Some(com) = comentario_usuario.map(colapsar_espacios).filter(|s| !s.is_empty()) {
+        if promover_comentario_usuario_en_memoria(&mut memoria, &def_clave, &com, &[], None, &ahora) {
+            let est_nota = memoria
+                .estados_consolidacion
+                .entry(ambito)
+                .or_default();
+            est_nota.notas_sin_consolidar = est_nota.notas_sin_consolidar.saturating_add(1);
+        }
+    }
+    guardar_memoria_en(ruta, &memoria)?;
+    Ok(resumen_de(&memoria, false))
+}
+
+pub fn registrar_descarte_no_audiencia(
+    texto: &str,
+    defensor: Option<&str>,
+    comentario_usuario: Option<&str>,
+) -> Result<ResumenAprendizaje, String> {
+    registrar_descarte_no_audiencia_en(&ruta_memoria(), texto, defensor, comentario_usuario)
+}
+
+pub fn cargar_ejemplos_no_audiencia_en(
+    ruta: &Path,
+    defensor: Option<&str>,
+) -> Vec<EjemploNoAudiencia> {
+    let _guard = BLOQUEO_MEMORIA.lock().unwrap_or_else(|e| e.into_inner());
+    let memoria = cargar_memoria_en(ruta);
+    let def_clave = defensor.map(normalizar_clave_defensor).unwrap_or_default();
+    memoria
+        .ejemplos_no_audiencia
+        .into_iter()
+        .filter(|e| {
+            let amb = alcance_canonico(&e.ambito);
+            amb == "*" || (!def_clave.is_empty() && amb == def_clave)
+        })
+        .map(|mut e| {
+            sanear_ejemplo_no_audiencia(&mut e);
+            e
+        })
+        .collect()
+}
+
+pub fn cargar_ejemplos_no_audiencia(defensor: Option<&str>) -> Vec<EjemploNoAudiencia> {
+    cargar_ejemplos_no_audiencia_en(&ruta_memoria(), defensor)
+}
+
+pub fn coincide_con_ejemplo_no_audiencia(
+    texto: &str,
+    ejemplos: &[EjemploNoAudiencia],
+) -> bool {
+    if ejemplos.is_empty() {
+        return false;
+    }
+    let mut dig_run = 0usize;
+    for ch in texto.chars() {
+        if ch.is_ascii_digit() {
+            dig_run += 1;
+            if dig_run >= 10 {
+                return false;
+            }
+        } else if !matches!(ch, '-' | ' ') {
+            dig_run = 0;
+        }
+    }
+    let (tokens_cand, _) = construir_firma_tokens_no_audiencia(texto);
+    if tokens_cand.len() < 3 {
+        return false;
+    }
+    ejemplos.iter().any(|ej| {
+        if ej.tokens_firma.len() < 3 {
+            return false;
+        }
+        let (inter, solape_min, jaccard) =
+            jaccard_tokens_no_audiencia(&tokens_cand, &ej.tokens_firma);
+        inter >= 3 && solape_min >= 0.75 && jaccard >= 0.55
+    })
+}
+
 pub fn obtener_diagnostico_aprendizaje_ambito(ambito: Option<&str>) -> DiagnosticoAprendizaje {
     obtener_diagnostico_aprendizaje_para_ambito_en(&ruta_memoria(), ambito)
 }
@@ -14113,6 +14401,9 @@ pub fn reiniciar_memoria_ambito_en(
         memoria.politica_heuristicas.remove(&amb);
         memoria.perfil_completitud_defensor.remove(&amb);
         memoria.estados_consolidacion.remove(&amb);
+        memoria
+            .ejemplos_no_audiencia
+            .retain(|e| alcance_canonico(&e.ambito) != amb);
 
         if amb == "*" {
             memoria.preferencias_estilo = PreferenciasEstilo::default();
@@ -20266,5 +20557,72 @@ mod tests {
         assert!((diag.confianza_media_predicha - (2.4 / 3.0)).abs() < 1e-6);
         let json = serde_json::to_string(&diag).unwrap();
         assert!(!json.contains("null"), "Telemetría no debe serializar null: {}", json);
+    }
+
+    #[test]
+    fn test_registrar_descarte_no_audiencia_aislado_y_coincidencia() {
+        let base_tmp = std::env::temp_dir().join(format!(
+            "lokus_test_no_aud_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&base_tmp);
+        let ruta = base_tmp.join("ia_aprendizaje.json");
+
+        let resumen = registrar_descarte_no_audiencia_en(
+            &ruta,
+            "1. Resumen Ejecutivo de Gestión y Control Procesal\nCARLOS MENDOZA\nEl presente informe consolida la totalidad de las diligencias judiciales.",
+            Some("Dra. Elena Vargas"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resumen.aciertos, 0);
+        assert_eq!(resumen.total_correcciones, 0);
+
+        let raw_disco = fs::read_to_string(&ruta).unwrap().to_lowercase();
+        assert!(!raw_disco.contains("carlos") && !raw_disco.contains("mendoza"));
+
+        let mem = cargar_memoria_en(&ruta);
+        assert!(mem.perfil_completitud_defensor.is_empty());
+        assert_eq!(mem.calibrador_confianza.muestras_confianza, 0);
+        assert_eq!(mem.ejemplos_no_audiencia.len(), 1);
+        assert_eq!(mem.ejemplos_no_audiencia[0].ambito, "elena vargas");
+        assert!(mem.ejemplos_no_audiencia[0].prefijo_norm.starts_with("f:"));
+        assert!(
+            mem.ejemplos_no_audiencia[0]
+                .tokens_firma
+                .iter()
+                .all(|t| es_hash_token_no_audiencia(t))
+        );
+
+        let snap = preparar_snapshot_memoria_para_paquete_en(&ruta).unwrap();
+        let snap_json = serde_json::to_string(&snap).unwrap().to_lowercase();
+        assert!(!snap_json.contains("carlos") && !snap_json.contains("mendoza"));
+
+        let ejs_elena = cargar_ejemplos_no_audiencia_en(&ruta, Some("Elena Vargas"));
+        assert_eq!(ejs_elena.len(), 1);
+        assert!(coincide_con_ejemplo_no_audiencia(
+            "Resumen Ejecutivo de Gestión y Control Procesal. El presente informe consolida las diligencias judiciales.",
+            &ejs_elena
+        ));
+        assert!(!coincide_con_ejemplo_no_audiencia(
+            "Resumen Ejecutivo de Gestión 200116001232202600101 diligencias judiciales.",
+            &ejs_elena
+        ));
+        assert!(!coincide_con_ejemplo_no_audiencia(
+            "Audiencia de juicio oral realizada en el Juzgado 1 Penal del Circuito.",
+            &ejs_elena
+        ));
+
+        // Aislamiento estricto por defensor
+        let ejs_otro = cargar_ejemplos_no_audiencia_en(&ruta, Some("Mateo Ríos"));
+        assert!(ejs_otro.is_empty());
+
+        // Reiniciar ámbito limpia ejemplos_no_audiencia de ese defensor
+        reiniciar_memoria_ambito_en(&ruta, Some("Elena Vargas")).unwrap();
+        assert!(cargar_ejemplos_no_audiencia_en(&ruta, Some("Elena Vargas")).is_empty());
+        let _ = fs::remove_dir_all(&base_tmp);
     }
 }

@@ -4,6 +4,22 @@
 
 ---
 
+## `2026-12-14` — Botón `"No es audiencia"`, filtro positivo en Masivos y estreno visual en Modo Demo (`feat/masivo-no-es-audiencia`)
+- **Aprendizaje aislado de bloques no-audiencia (`src-tauri/src/aprendizaje.rs`):**
+  - Añadida estructura `EjemploNoAudiencia` y campo `ejemplos_no_audiencia` (`<= 40` entradas con tokens alfabeticos normalizados sin dígitos/PII, ámbito `*` o defensor) en `MemoriaAprendizaje`.
+  - Añadidos `registrar_descarte_no_audiencia[_en]`, `cargar_ejemplos_no_audiencia[_en]` y `coincide_con_ejemplo_no_audiencia`, integrados en `fusionar_memoria_ia_structs`, `reiniciar_memoria_ambito_en` y `renombrar_defensor_en_memoria_struct` sin contaminar `aciertos`, `perfil_completitud_defensor` ni `CalibradorOnline`.
+- **Filtro positivo en recuperación masiva y nuevo descarte (`src-tauri/src/masivo.rs`, `src-tauri/src/lib.rs`):**
+  - Añadido `es_texto_narrativo_informe_sin_audiencia` con guardias estrictas de conservación (nunca descarta textos con CUI, radicado corto, juzgado concreto numerado/sigla, parte procesada o resultado singular de diligencia) junto con `es_bloque_omitible_en_ventana`, conectado en `recuperar_audiencias_omitidas_de_ventana_con_ejemplos`, `resolver_items_ventana_preorganizacion_con_ejemplos` y `preorganizar_y_segmentar_casos_con_settings_y_ejemplos` desde `preparar_lote_masivo_con_app_en`.
+  - Unificado `descartar_caso_simple_en` (`Duplicado` / `NoAudiencia`) exponiendo `descartar_no_audiencia_caso_masivo[_en]` y `cmd_descartar_no_audiencia_masivo` (`estado = "descartado_no_audiencia"`).
+- **Interfaz Svelte 5 y estreno del Modo Demo (`ProcesosMasivosView.svelte`, `App.svelte`, `app.css`, `demoFixtures.js`, `demoRuntime.js`, `scripts/demo.mjs`, `tests/ui.spec.mjs`):**
+  - Agregado botón sutil `No es audiencia` (`Ban` de Lucide + `.masivo-not-hearing-btn`) en cada tarjeta pendiente y soporte IPC/demo completo (`demo-c7` en `crearLoteMasivoDemo`).
+  - **Ajustes tras revisión de bots (PR #40):**
+  - Hasheadas de forma irreversible (`SHA-256`, `h:<16hex>` / `f:<20hex>`) las firmas de `ejemplos_no_audiencia` (con saneamiento automático al exportar `.lokus.json` en `preparar_snapshot_memoria_para_paquete_en`) para no persistir ni exportar nombres en texto plano (`CWE-359`).
+  - Unificado `texto_tiene_senales_audiencia_real` (preservando puntuación `:`, `-`, `/`, `%` y detectando pares tipo+estado y `procesado Nombre`) como guardia común antes de aplicar `es_texto_narrativo_informe_sin_audiencia` o `coincide_con_ejemplo_no_audiencia`, evitando ocultar audiencias reales sin CUI aunque compartan vocabulario o estén pegadas a introducciones.
+- **Verificación local completa:** `cargo test --manifest-path src-tauri/Cargo.toml --offline` (`219` unitarias + `8` integración en verde, incluidas las nuevas pruebas de aislamiento/conservación/hash), `npm run build` (`dist/` sin código demo), `audit_ui.py` (`18` excepciones base), `npm run demo:check`, `npm run test:ui` (`34/34` en verde) e inspección visual directa con `npm run demo:shot` en escritorio `1280×800` y móvil `360×780` (temas oscuro y claro).
+
+---
+
 ## `2026-12-14` — Ajuste de revisores de GitHub a modo tranquilo (`chore/relajar-bots-revision`)
 - **Configuración anti-ruido (`/.coderabbit.yaml`, `/.greptile/config.json`):**
   - Configurado CodeRabbit en `profile: "quiet"` con `collapse_walkthrough: true`, `changed_files_summary: false`, `sequence_diagrams: false`, `related_issues: false`, `auto_pause_after_reviewed_commits: 2` y exclusión de `docs/**`, `*.md` y `src/lib/demo/**`.

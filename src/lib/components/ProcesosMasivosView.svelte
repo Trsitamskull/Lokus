@@ -17,6 +17,7 @@
     ChevronDown,
     Info,
     ArrowRight,
+    Ban,
   } from "@lucide/svelte";
   import { normalizarClaveCatalogo } from "../constants.js";
   import MasivoEditModal from "./MasivoEditModal.svelte";
@@ -40,6 +41,7 @@
     onEnviarSeguros = null,
     onRechazarCaso = null,
     onConfirmarDuplicado = null,
+    onDescartarNoAudiencia = null,
     onReevaluarPendientes = null,
     onEditarRecienEnviado = null,
     onDeshacerEnvio = null,
@@ -305,6 +307,8 @@
         return "Descartado";
       case "descartado_duplicado":
         return "Duplicado confirmado";
+      case "descartado_no_audiencia":
+        return "No es audiencia";
       default:
         return "Por revisar";
     }
@@ -477,6 +481,24 @@
         caso: c,
         comentarioUsuario: com || null,
         casoConservado,
+      });
+      if (casoEnEdicion?.id === c.id) {
+        casoEnEdicion = null;
+        dupModalInicial = null;
+      }
+    } finally {
+      enviandoId = "";
+    }
+  }
+
+  async function manejarDescartarNoAudiencia(c) {
+    if (!c || bloqueoEnvio) return;
+    enviandoId = c.id;
+    try {
+      const com = String(comentariosTexto[c.id] || c.comentario_usuario || "").trim();
+      await onDescartarNoAudiencia?.({
+        caso: c,
+        comentarioUsuario: com || null,
       });
       if (casoEnEdicion?.id === c.id) {
         casoEnEdicion = null;
@@ -1143,6 +1165,16 @@
               <span>Falta info</span>
             </button>
           {/if}
+          <button
+            type="button"
+            class="btn btn-subtle masivo-not-hearing-btn"
+            disabled={bloqueoEnvio}
+            title="Descarta este bloque porque no es una audiencia (título, resumen o conclusión) y enseña a la IA a omitirlo"
+            onclick={() => manejarDescartarNoAudiencia(c)}
+          >
+            <Ban size={13} />
+            <span>No es audiencia</span>
+          </button>
           {#if c.posible_duplicado}
             {@const casoConservado =
               refDup?.casoRef &&

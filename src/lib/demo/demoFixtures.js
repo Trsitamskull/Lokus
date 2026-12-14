@@ -535,8 +535,42 @@ export function crearLoteMasivoDemo(
           observaciones: "Instalada y surtida en su totalidad sin novedades.",
         },
       },
+      {
+        id: "demo-c7",
+        indice: 6,
+        fuente_documento: "relacion_audiencias_demo.docx",
+        texto_original:
+          "RELACIÓN CRONOLÓGICA DE DILIGENCIAS JUDICIALES · 1. Resumen Ejecutivo de Gestión y Control Procesal: El presente informe consolida la cobertura del período seleccionado.",
+        texto_organizado: "",
+        estado: "falta_info",
+        confianza_porcentaje: 42,
+        verificado_100: false,
+        banda_confianza: "baja_seguridad",
+        razones_incertidumbre: [
+          "Falta radicado.",
+          "Falta fecha.",
+          "Bloque informativo o encabezado sin diligencia concreta.",
+        ],
+        campos_dudosos: ["radicado", "tipo", "juzgado", "fecha"],
+        posible_falta_info: true,
+        pregunta_falta_info:
+          "Este bloque parece un título o resumen del informe; si no corresponde a una audiencia, pulsa «No es audiencia».",
+        archivo_destino: destino,
+        prediccion: {
+          radicado: "",
+          tipo: "",
+          fecha: "",
+          hora: "",
+          juzgado: "",
+          realizada: "",
+          motivo: "",
+          observaciones: "",
+        },
+      },
   ];
-  const casos = incluirEnviado ? casosBase : casosBase.slice(0, 5);
+  const casos = incluirEnviado
+    ? casosBase
+    : casosBase.filter((c) => c.estado !== "enviado");
   return {
     id: loteId,
     creado: "2026-11-18T08:30:00-05:00",
