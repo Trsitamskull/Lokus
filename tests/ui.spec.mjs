@@ -4919,4 +4919,48 @@ test.describe("Lokus UI smoke checks", () => {
 
     expect(errors).toEqual([]);
   });
+
+  test("Modo demo offline carga escenarios sintéticos en escritorio y móvil sin errores ni desbordamiento", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    await page.goto("/?demo=1&page=masivo&theme=dark&bar=0");
+    await page.waitForFunction(
+      () => document.documentElement.dataset.lokusDemoReady === "masivo",
+      null,
+      { timeout: 15000 }
+    );
+
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await expect(page.locator(".masivo-case-card")).toHaveCount(5);
+    await expect(page.locator('[data-caso-id="demo-c1"]')).toContainText(
+      "CARLOS DEMO PRUEBA"
+    );
+    const desktopOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1
+    );
+    expect(desktopOverflow).toBe(false);
+
+    await page.setViewportSize({ width: 360, height: 780 });
+    await page.goto("/?demo=1&page=masivo-duplicados&theme=light&bar=0");
+    await page.waitForFunction(
+      () => document.documentElement.dataset.lokusDemoReady === "masivo-duplicados",
+      null,
+      { timeout: 15000 }
+    );
+
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+    await expect(page.locator(".masivo-dup-compare")).toBeVisible();
+    const mobileOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1
+    );
+    expect(mobileOverflow).toBe(false);
+
+    expect(errors).toEqual([]);
+  });
 });

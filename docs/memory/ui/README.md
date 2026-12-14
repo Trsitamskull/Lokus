@@ -45,4 +45,5 @@
 
 ## 4. Validación UI / E2E
 - **Auditoría estática:** `python3 .agents/skills/lokus-ui-craft/scripts/audit_ui.py --root src --format json` (`<= 18`).
-- **E2E Playwright (`tests/ui.spec.mjs`):** `npm run test:ui` (Desktop + móvil `360x780` con mock IPC Tauri, cubriendo onboarding sin planillas, `<h1>` en las 4 vistas, `Ctrl+K`, confirmación de edición sucia al cancelar/cambiar archivo, retorno de foco en modales y cero desbordamiento horizontal móvil).
+- **E2E Playwright (`tests/ui.spec.mjs`):** `npm run test:ui` (Desktop + móvil `360x780` con mock IPC Tauri, cubriendo onboarding sin planillas, `<h1>` en las 4 vistas, `Ctrl+K`, confirmación de edición sucia al cancelar/cambiar archivo, retorno de foco en modales, modo demo offline y cero desbordamiento horizontal móvil).
+- **Modo Demo Offline y Capturas (`src/lib/demo/`, `scripts/demo.mjs`, [`docs/MODO_DEMO.md`](../../MODO_DEMO.md)):** arranque aislado solo en desarrollo (`import.meta.env.DEV` + `?demo=1`) con 12 escenarios sintéticos sin red, cuenta ni planillas reales (`npm run demo`, `npm run demo:shot`, `npm run demo:check`), totalmente excluido de `dist/` en `npm run build`.
