@@ -4,10 +4,21 @@
 
 ---
 
+## `2026-12-14` (quinta ronda PR #26) — Fichas etiquetadas, encabezado compartido y desambiguación documental de fuentes (`feat/preorganizacion-masivo-ia`)
+- **Segmentación de fichas vs encabezados compartidos (`src-tauri/src/masivo.rs`):**
+  - Añadidos `etiqueta_campo_ficha` (evalúa el prefijo antes de `:` sin perder el separador al normalizar), `es_encabezado_fecha_etiquetado`, `es_campo_ficha_etiquetado`, `es_cabecera_sujeto_solo` y `es_cabecera_radicado_ficha` (protege cabeceras `Radicado:` o `Procesado:` incluso con juzgado acompañante cuando no contienen audiencia+resultado, sin bloquear párrafos narrativos completos que inician con `Procesado:` o `J2PCA, usuario:`).
+  - `es_parrafo_independiente_para_segmentar` admite también párrafos completos sin radicado ni despacho cuando combinan tipo de audiencia y resultado (`(tiene_audiencia && tiene_resultado)`).
+  - `segmentar_por_parrafos_judiciales` distingue encabezados compartidos `Fecha:`/`Día:` seguidos de audiencias independientes respecto de fichas con campos internos, manteniendo además intacto `test_segmentacion_archivos_reales_carpeta_masivo` sobre `INFORME OCT - NOV 2026.docx`.
+- **Desambiguación de fuentes con mismo CUI y fecha sin hora (`src-tauri/src/masivo.rs`):**
+  - Añadido `desambiguar_candidatos_fuente` dentro de `buscar_segmento_fuente_para_item`: cuando existen múltiples filas compatibles (mismo CUI y fecha sin hora), prioriza coincidencia única de `fuente_literal` o desempate único por tokens del texto normalizado, y devuelve `None` si persiste empate para no sobreescribir la cita documental de una segunda audiencia.
+- **Verificación y pruebas de regresión:** `cargo test --manifest-path src-tauri/Cargo.toml --offline`: **`204` unitarias + `8` integración = `212` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]`).
+
+---
+
 ## `2026-12-14` (cuarta ronda PR #26) — Preservación de fichas multilínea en `segmentar_por_parrafos_judiciales` (`feat/preorganizacion-masivo-ia`)
 - **Segmentación determinista sin fragmentación de fichas (`src-tauri/src/masivo.rs`):**
-  - Extraídos los helpers `es_campo_ficha_etiquetado`, `es_cabecera_radicado_solo` y `es_parrafo_independiente_para_segmentar` (compartidos con `es_linea_inicio_caso_independiente`).
-  - `segmentar_por_parrafos_judiciales` evita dividir bloques que contienen campos de ficha etiquetados (`Radicado:`, `Fecha:`, `Realizada:`, etc.) o líneas de solo radicado/observación, preservando la ficha completa como un único caso y delegando los listados multificha a `segmentar_por_encabezados_o_radicados`, mientras `parece_parrafo_caso_judicial` mantiene intacto el reconocimiento de notas breves para recuperación y resumen.
+  - Extraídos los helpers de detección de campos de ficha y cabeceras de radicado (compartidos con `es_linea_inicio_caso_independiente`).
+  - `segmentar_por_parrafos_judiciales` evita dividir bloques con campos de ficha o cabeceras de radicado sin resultado en líneas sueltas, delegando los listados multificha a `segmentar_por_encabezados_o_radicados`, mientras `parece_parrafo_caso_judicial` mantiene el reconocimiento de notas breves para recuperación y resumen.
   - Añadida prueba de regresión `test_ficha_multilinea_no_se_divide_en_multiples_casos`.
 - **Verificación:** `cargo test --manifest-path src-tauri/Cargo.toml --offline`: **`203` unitarias + `8` integración = `211` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]`).
 
@@ -15,7 +26,7 @@
 
 ## `2026-12-14` (tercera ronda PR #26) — Anonimización de pruebas, filtro de comunicaciones con estado explícito y desambiguación estricta (`feat/preorganizacion-masivo-ia`)
 - **Privacidad y filtro de comunicaciones (`src-tauri/src/masivo.rs`):**
-  - Anonimizados todos los nombres, CUIs, cédulas, teléfonos y frases sensibles en las pruebas unitarias de `masivo.rs` (conservando las pruebas reales únicamente en los tests manuales `#[ignore]` sobre carpetas locales ignoradas).
+  - Anonimizados todos los nombres, CUIs, cédulas, teléfonos y frases sensibles en las pruebas unitarias con texto en línea de `masivo.rs`; las pruebas en vivo con API usan `#[ignore]` y las pruebas de segmentación local solo leen `Archivos_reales_para_entrenamiento_masivo/` condicionalmente si la carpeta existe en el equipo.
   - `es_gestion_contacto_sin_audiencia` prioriza estados explícitos (`Estado: SI/NO`, `Realizada: SI/NO` o `clasificar_realizacion_texto`) antes de palabras de comunicación (`WhatsApp`, `teléfono`, `apagado`), evitando descartar audiencias reales con observaciones de contacto.
   - `es_fila_resumen_sin_audiencia` excluye falsos positivos por `%` en notas breves con señales judiciales (`parece_parrafo_caso_judicial` / `clasificar_realizacion_texto`), manteniendo la vía sin credenciales intacta para notas de audiencias con porcentaje.
 - **Parser, fechas/horas, concurrencia y recuperación (`ai.rs`, `config.rs`, `masivo.rs`):**

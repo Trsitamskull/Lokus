@@ -778,31 +778,124 @@ fn parece_parrafo_caso_judicial(linea: &str) -> bool {
             .is_some_and(|re| re.is_match(t))
 }
 
-fn es_campo_ficha_etiquetado(norm: &str) -> bool {
-    Regex::new(
-        r"^(?:fecha|hora|lugar|delito|procesado|acusado|victima|tipo(?:\s+de\s+audiencia)?|audiencia|juzgado|despacho|realizada|se\s+realizo|estado|motivo|observaciones?|notas?|resultado|comentarios?|proxima\s+audiencia)\s*:",
-    )
-    .ok()
-    .is_some_and(|re| re.is_match(norm))
+fn etiqueta_campo_ficha(linea: &str) -> Option<String> {
+    let (antes, _) = linea.trim().split_once(':')?;
+    let norm = normalizar_texto_sin_tildes(antes).to_lowercase();
+    let colapsado = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+    if colapsado.is_empty() {
+        None
+    } else {
+        Some(colapsado)
+    }
 }
 
-fn es_cabecera_radicado_solo(norm: &str) -> bool {
-    Regex::new(
-        r"^(?:(?:radicado|rad\.?|cui|nunc)\s*[:#]?\s*)?[0-9][0-9\-\s]{5,32}\.?$",
+fn es_encabezado_fecha_etiquetado(linea: &str) -> bool {
+    matches!(etiqueta_campo_ficha(linea).as_deref(), Some("fecha" | "dia"))
+}
+
+fn es_campo_ficha_etiquetado(linea: &str) -> bool {
+    etiqueta_campo_ficha(linea).is_some_and(|e| {
+        matches!(
+            e.as_str(),
+            "fecha"
+                | "dia"
+                | "hora"
+                | "lugar"
+                | "delito"
+                | "tipo"
+                | "tipo de audiencia"
+                | "clase de audiencia"
+                | "audiencia"
+                | "juzgado"
+                | "despacho"
+                | "despacho judicial"
+                | "realizada"
+                | "se realizo"
+                | "estado"
+                | "motivo"
+                | "observacion"
+                | "observaciones"
+                | "nota"
+                | "notas"
+                | "resultado"
+                | "comentario"
+                | "comentarios"
+                | "proxima audiencia"
+        )
+    })
+}
+
+fn es_cabecera_sujeto_solo(linea: &str) -> bool {
+    let t = linea.trim();
+    let Some((_, despues)) = t.split_once(':') else {
+        return false;
+    };
+    if !matches!(
+        etiqueta_campo_ficha(t).as_deref(),
+        Some("procesado" | "acusado" | "victima")
+    ) {
+        return false;
+    }
+    let resto_norm = normalizar_texto_sin_tildes(despues).to_lowercase();
+    let tiene_detalle_caso = resto_norm.contains("radicado")
+        || resto_norm.contains("cui")
+        || resto_norm.contains("nunc")
+        || resto_norm.contains("delito")
+        || resto_norm.contains("juzgado")
+        || resto_norm.contains("despacho")
+        || resto_norm.contains("audiencia")
+        || resto_norm.contains("juicio")
+        || resto_norm.contains("acusacion")
+        || resto_norm.contains("imputacion")
+        || resto_norm.contains("preparatoria")
+        || clasificar_realizacion_texto(despues, &resto_norm).is_some()
+        || Regex::new(r"\b\d{10,23}\b")
+            .ok()
+            .is_some_and(|re| re.is_match(despues));
+    !tiene_detalle_caso
+}
+
+fn es_cabecera_radicado_ficha(linea: &str) -> bool {
+    let t = linea.trim();
+    if Regex::new(
+        r"(?i)^(?:(?:radicado|rad\.?|cui|nunc)\s*[:#]?\s*)?[0-9][0-9\-\s]{5,32}\.?$",
     )
     .ok()
-    .is_some_and(|re| re.is_match(norm.trim()))
+    .is_some_and(|re| re.is_match(t))
+    {
+        return true;
+    }
+    let Some((_, despues)) = t.split_once(':') else {
+        return false;
+    };
+    if !matches!(
+        etiqueta_campo_ficha(t).as_deref(),
+        Some("radicado" | "rad" | "rad." | "cui" | "nunc")
+    ) {
+        return false;
+    }
+    let resto_norm = normalizar_texto_sin_tildes(despues).to_lowercase();
+    let tiene_tipo_en_resto = resto_norm.contains("audiencia")
+        || resto_norm.contains("acompanamiento")
+        || resto_norm.contains("legalizacion")
+        || resto_norm.contains("imputacion")
+        || resto_norm.contains("acusacion")
+        || resto_norm.contains("juicio oral")
+        || resto_norm.contains("preparatoria");
+    !tiene_tipo_en_resto && clasificar_realizacion_texto(despues, &resto_norm).is_none()
 }
 
 fn es_parrafo_independiente_para_segmentar(linea: &str) -> bool {
     let t = linea.trim();
-    if t.chars().count() < 16 || es_encabezado_documento_puro(t) {
+    if t.chars().count() < 16
+        || es_encabezado_documento_puro(t)
+        || es_campo_ficha_etiquetado(t)
+        || es_cabecera_sujeto_solo(t)
+        || es_cabecera_radicado_ficha(t)
+    {
         return false;
     }
     let norm = normalizar_texto_sin_tildes(t).to_lowercase();
-    if es_campo_ficha_etiquetado(&norm) || es_cabecera_radicado_solo(&norm) {
-        return false;
-    }
     let tiene_ancla_proceso = norm.contains("radicado")
         || norm.contains("cui")
         || norm.contains("nunc")
@@ -820,24 +913,28 @@ fn es_parrafo_independiente_para_segmentar(linea: &str) -> bool {
         || norm.contains("legalizacion")
         || norm.contains("imputacion")
         || norm.contains("acusacion")
-        || norm.contains("juicio oral")
-        || norm.contains("preparatoria");
-    tiene_ancla_proceso && tiene_audiencia
-        || (tiene_ancla_proceso && (norm.contains("el dia ") || clasificar_realizacion_texto(t, &norm).is_some()))
+        || norm.contains("juicio")
+        || norm.contains("preparatoria")
+        || norm.contains("preacuerdo")
+        || norm.contains("principio de oportunidad");
+    let tiene_resultado = clasificar_realizacion_texto(t, &norm).is_some();
+    (tiene_ancla_proceso
+        && (tiene_audiencia
+            || norm.contains("el dia ")
+            || norm.contains("delito")
+            || tiene_resultado))
+        || (tiene_audiencia && tiene_resultado)
 }
 
 fn es_linea_inicio_caso_independiente(linea: &str) -> bool {
     let t = linea.trim();
-    if !parece_parrafo_caso_judicial(t) {
+    if !parece_parrafo_caso_judicial(t) || es_campo_ficha_etiquetado(t) {
         return false;
     }
     let norm = normalizar_texto_sin_tildes(t).to_lowercase();
-    if es_campo_ficha_etiquetado(&norm) {
-        return false;
-    }
     Regex::new(r"(?i)^(?:j(?:\d{1,3}|pm)[a-z]{0,8}\b|juzgado\b|tribunal\b|procesado\s*:)")
         .ok()
-        .is_some_and(|re| re.is_match(&norm))
+        .is_some_and(|re| re.is_match(&t.to_lowercase()))
         || norm.contains("radicado")
         || norm.contains("cui")
         || norm.contains("nunc")
@@ -856,14 +953,17 @@ fn segmentar_por_parrafos_judiciales(texto: &str) -> Vec<String> {
     if lineas_no_vacias.len() < 3 {
         return Vec::new();
     }
-    // Si cualquier línea es un campo de ficha etiquetado (`Fecha:`, `Realizada:`, etc.)
-    // o un encabezado de solo radicado/CUI (`Radicado: 20001...`), el bloque pertenece a fichas
-    // multilínea y no debe partirse línea a línea.
-    let hay_estructura_ficha = lineas_no_vacias.iter().any(|l| {
-        let norm = normalizar_texto_sin_tildes(l).to_lowercase();
-        es_campo_ficha_etiquetado(&norm) || es_cabecera_radicado_solo(&norm)
-    });
-    if hay_estructura_ficha {
+    if lineas_no_vacias
+        .iter()
+        .any(|l| es_cabecera_radicado_ficha(l) || es_cabecera_sujeto_solo(l))
+    {
+        return Vec::new();
+    }
+    let otros_campos_ficha = lineas_no_vacias
+        .iter()
+        .filter(|l| es_campo_ficha_etiquetado(l) && !es_encabezado_fecha_etiquetado(l))
+        .count();
+    if otros_campos_ficha > 0 {
         return Vec::new();
     }
     let casos: Vec<String> = lineas_no_vacias
@@ -872,11 +972,22 @@ fn segmentar_por_parrafos_judiciales(texto: &str) -> Vec<String> {
         .filter(|l| es_parrafo_independiente_para_segmentar(l))
         .map(str::to_string)
         .collect();
-    if casos.len() >= 3 && casos.len() * 2 >= lineas_no_vacias.len() {
-        casos
-    } else {
-        Vec::new()
+    if casos.len() < 3 || casos.len() * 2 < lineas_no_vacias.len() {
+        return Vec::new();
     }
+    let fecha_headers = lineas_no_vacias
+        .iter()
+        .filter(|l| es_encabezado_fecha_etiquetado(l))
+        .count();
+    if fecha_headers > 0
+        && (fecha_headers >= casos.len()
+            || lineas_no_vacias
+                .last()
+                .is_some_and(|ultima| es_encabezado_fecha_etiquetado(ultima)))
+    {
+        return Vec::new();
+    }
+    casos
 }
 
 pub fn es_acta_judicial_unica(texto: &str) -> bool {
@@ -2382,6 +2493,64 @@ fn cuis_principales_de_item(item: &AudienciaPreorganizada) -> Vec<String> {
     cuis
 }
 
+fn desambiguar_candidatos_fuente<'a>(
+    cands: &[&'a str],
+    item: &AudienciaPreorganizada,
+) -> Option<&'a str> {
+    if cands.is_empty() {
+        return None;
+    }
+    if cands.len() == 1 {
+        return Some(cands[0]);
+    }
+    let norm_fuente = normalizar_texto_sin_tildes(&item.fuente_literal)
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if norm_fuente.chars().count() >= 12 {
+        let por_fuente: Vec<&'a str> = cands
+            .iter()
+            .copied()
+            .filter(|c| {
+                let nc = normalizar_texto_sin_tildes(c)
+                    .to_lowercase()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                nc.contains(&norm_fuente) || norm_fuente.contains(&nc)
+            })
+            .collect();
+        if por_fuente.len() == 1 {
+            return Some(por_fuente[0]);
+        }
+    }
+
+    let toks_item = tokens_significativos_comparacion(&item.texto_normalizado);
+    if toks_item.len() < 2 {
+        return None;
+    }
+    let mut mejor_score = 0usize;
+    let mut segundo_score = 0usize;
+    let mut mejor_cand: Option<&'a str> = None;
+    for &c in cands {
+        let toks_c = tokens_significativos_comparacion(c);
+        let score = toks_item.intersection(&toks_c).count();
+        if score > mejor_score {
+            segundo_score = mejor_score;
+            mejor_score = score;
+            mejor_cand = Some(c);
+        } else if score > segundo_score {
+            segundo_score = score;
+        }
+    }
+    if mejor_score >= 2 && mejor_score > segundo_score {
+        mejor_cand
+    } else {
+        None
+    }
+}
+
 fn buscar_segmento_fuente_para_item<'a>(
     item: &AudienciaPreorganizada,
     segs_ventana: &'a [String],
@@ -2423,41 +2592,49 @@ fn buscar_segmento_fuente_para_item<'a>(
         if !candidatos_cui.is_empty() {
             // 1) Coincidencia exacta CUI + fecha + hora
             if !fecha_item.is_empty() && !hora_item.is_empty() {
-                if let Some((s, _, _)) = candidatos_cui
+                let compat_fh: Vec<&'a str> = candidatos_cui
                     .iter()
-                    .find(|(_, f_seg, h_seg)| f_seg.contains(&fecha_item) && h_seg.contains(&hora_item))
-                {
-                    return Some(*s);
+                    .filter(|(_, f_seg, h_seg)| f_seg.contains(&fecha_item) && h_seg.contains(&hora_item))
+                    .map(|(s, _, _)| *s)
+                    .collect();
+                if !compat_fh.is_empty() {
+                    return desambiguar_candidatos_fuente(&compat_fh, item);
                 }
             }
             // 2) Coincidencia exacta CUI + fecha
             if !fecha_item.is_empty() {
-                if let Some((s, _, _)) = candidatos_cui
+                let compat_f: Vec<&'a str> = candidatos_cui
                     .iter()
-                    .find(|(_, f_seg, _)| f_seg.contains(&fecha_item))
-                {
-                    return Some(*s);
+                    .filter(|(_, f_seg, _)| f_seg.contains(&fecha_item))
+                    .map(|(s, _, _)| *s)
+                    .collect();
+                if !compat_f.is_empty() {
+                    return desambiguar_candidatos_fuente(&compat_f, item);
                 }
                 // 3) Si el segmento no trae fecha, o si solo existe 1 registro con ese CUI
                 // en toda la ventana (permite atrapar alucinación de fecha en un CUI único)
-                if let Some((s, _, _)) = candidatos_cui
+                let compat_sin_fecha: Vec<&'a str> = candidatos_cui
                     .iter()
-                    .find(|(_, f_seg, _)| f_seg.is_empty())
-                {
-                    return Some(*s);
+                    .filter(|(_, f_seg, _)| f_seg.is_empty())
+                    .map(|(s, _, _)| *s)
+                    .collect();
+                if !compat_sin_fecha.is_empty() {
+                    return desambiguar_candidatos_fuente(&compat_sin_fecha, item);
                 }
                 if candidatos_cui.len() == 1 {
                     return Some(candidatos_cui[0].0);
                 }
                 return None;
             }
-            // Sin fecha en el item: usar hora si coincide o primer segmento con ese CUI
+            // Sin fecha en el item: usar hora si coincide o candidato único con ese CUI
             if !hora_item.is_empty() {
-                if let Some((s, _, _)) = candidatos_cui
+                let compat_h: Vec<&'a str> = candidatos_cui
                     .iter()
-                    .find(|(_, _, h_seg)| h_seg.contains(&hora_item))
-                {
-                    return Some(*s);
+                    .filter(|(_, _, h_seg)| h_seg.contains(&hora_item))
+                    .map(|(s, _, _)| *s)
+                    .collect();
+                if !compat_h.is_empty() {
+                    return desambiguar_candidatos_fuente(&compat_h, item);
                 }
             }
             if candidatos_cui.len() == 1 {
@@ -8561,5 +8738,82 @@ JPMSA, Audiencia preparatoria contra Persona B radicado 200016001000202600012 el
 J3PCA, Juicio oral contra Persona C radicado 200016001000202600013 el 20/11/2026 realizada sin novedad.";
         let segs_tres = segmentar_casos_determinista(tres_parrafos);
         assert_eq!(segs_tres.len(), 3, "Tres párrafos independientes deben dar 3 casos: {segs_tres:?}");
+
+        let ficha_etiquetada = "\
+Audiencia: Juicio oral ante el Juzgado 1 Penal del Circuito
+Juzgado: Juzgado 1 Penal para audiencia de juicio oral
+Observaciones: audiencia no realizada porque el juzgado estaba cerrado";
+        let segs_etq = segmentar_casos_determinista(ficha_etiquetada);
+        assert_eq!(segs_etq.len(), 1, "Ficha con etiquetas debe mantenerse como 1 caso: {segs_etq:?}");
+
+        let ficha_radicado_con_juzgado = "\
+Radicado: 200016001000202600011 - Juzgado 1 Penal
+Audiencia de acusación contra Persona Alfa el 18/11/2026
+Realizada sin novedades a las 09:00.";
+        let segs_rad_juz = segmentar_casos_determinista(ficha_radicado_con_juzgado);
+        assert_eq!(segs_rad_juz.len(), 1, "Ficha con Radicado + juzgado sin resultado debe dar 1 caso: {segs_rad_juz:?}");
+
+        let ficha_procesado_solo = "\
+Procesado: Persona Ejemplo
+Audiencia de acusación el 18/11/2026
+Realizada sin novedades a las 09:00.";
+        let segs_proc = segmentar_casos_determinista(ficha_procesado_solo);
+        assert_eq!(segs_proc.len(), 1, "Ficha con cabecera Procesado sin detalle de caso debe dar 1 caso: {segs_proc:?}");
+
+        let encabezado_fecha_compartido = "\
+Fecha: 18/11/2026
+J2PCA Audiencia de acusación contra Persona A el 18/11/2026 realizada sin novedad.
+JPMSA Audiencia preparatoria contra Persona B el 18/11/2026 no realizada por fiscalía.
+J3PCA Juicio oral contra Persona C el 18/11/2026 realizada sin novedad.";
+        let segs_comp = segmentar_casos_determinista(encabezado_fecha_compartido);
+        assert_eq!(segs_comp.len(), 3, "Encabezado compartido Fecha: no debe impedir separar 3 casos: {segs_comp:?}");
+
+        let tres_sin_radicado = "\
+Audiencia de acusación contra Persona Alfa el 18/11/2026 realizada sin novedad.
+Audiencia preparatoria contra Persona Beta el 19/11/2026 no realizada por fiscalía.
+Audiencia de juicio oral contra Persona Gamma el 20/11/2026 realizada sin novedad.";
+        let segs_sin_rad = segmentar_casos_determinista(tres_sin_radicado);
+        assert_eq!(segs_sin_rad.len(), 3, "Tres audiencias completas sin radicado deben separarse en 3 casos: {segs_sin_rad:?}");
+    }
+
+    #[test]
+    fn test_desambiguacion_mismo_cui_y_fecha_sin_hora_conserva_segunda_fila() {
+        let hoy = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let ventana = VentanaDocumento {
+            texto: "\
+24 de noviembre de 2026 | Radicado 200016001000202400555 | PROCESADO TEST | Audiencia de acusación | Realizada
+24 de noviembre de 2026 | Radicado 200016001000202400555 | PROCESADO TEST | Audiencia preparatoria | Realizada"
+                .to_string(),
+            contexto_encabezados: None,
+        };
+
+        // Caso A: el LLM devuelve solo la segunda fila con cita literal exacta
+        let solo_segunda_con_cita = vec![AudienciaPreorganizada {
+            fecha_orden: "2026-11-24".into(),
+            hora_orden: String::new(),
+            texto_normalizado: "Dentro del radicado 200016001000202400555 PROCESADO TEST, el 24 de noviembre de 2026, audiencia preparatoria, realizada.".into(),
+            fuente_literal: "24 de noviembre de 2026 | Radicado 200016001000202400555 | PROCESADO TEST | Audiencia preparatoria | Realizada".into(),
+        }];
+        let san_a = validar_y_sanear_preorganizadas(solo_segunda_con_cita, &ventana, hoy);
+        let rec_a = recuperar_audiencias_omitidas_de_ventana(san_a, &ventana, hoy);
+        assert_eq!(rec_a.len(), 2, "Debe recuperar ambas sin duplicar preparatoria: {rec_a:?}");
+        assert!(rec_a[0].texto_normalizado.contains("acusación"));
+        assert!(rec_a[0].fuente_literal.contains("acusación"));
+        assert!(rec_a[1].texto_normalizado.contains("preparatoria"));
+        assert!(rec_a[1].fuente_literal.contains("preparatoria"));
+
+        // Caso B: el LLM devuelve solo la segunda fila sin cita literal (desempate por contenido)
+        let solo_segunda_sin_cita = vec![AudienciaPreorganizada {
+            fecha_orden: "2026-11-24".into(),
+            hora_orden: String::new(),
+            texto_normalizado: "Dentro del radicado 200016001000202400555 PROCESADO TEST, el 24 de noviembre de 2026, audiencia preparatoria, realizada.".into(),
+            fuente_literal: String::new(),
+        }];
+        let san_b = validar_y_sanear_preorganizadas(solo_segunda_sin_cita, &ventana, hoy);
+        let rec_b = recuperar_audiencias_omitidas_de_ventana(san_b, &ventana, hoy);
+        assert_eq!(rec_b.len(), 2);
+        assert!(rec_b[0].texto_normalizado.contains("acusación"));
+        assert!(rec_b[1].texto_normalizado.contains("preparatoria"));
+        assert!(rec_b[1].fuente_literal.contains("preparatoria"));
     }
 }
