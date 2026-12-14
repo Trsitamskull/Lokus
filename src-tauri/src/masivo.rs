@@ -756,8 +756,9 @@ fn parece_parrafo_caso_judicial(linea: &str) -> bool {
     norm.contains("audiencia")
         || norm.contains("acompanamiento")
         || norm.contains("radicado")
-        || norm.contains("cui")
-        || norm.contains("nunc")
+        || norm
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "cui" | "nunc"))
         || norm.contains("juzgado")
         || norm.contains("tribunal")
         || norm.contains("legalizacion")
@@ -770,6 +771,27 @@ fn parece_parrafo_caso_judicial(linea: &str) -> bool {
         || norm.contains("realizo")
         || norm.contains("procesado:")
         || clasificar_realizacion_texto(t, &norm).is_some()
+        || Regex::new(r"(?i)^j(?:\d{1,3}|pm)[a-z]{0,8}\b")
+            .ok()
+            .is_some_and(|re| re.is_match(t))
+        || Regex::new(r"\b\d{10,23}\b")
+            .ok()
+            .is_some_and(|re| re.is_match(t))
+}
+
+fn es_inicio_caso_previo_adicional(linea: &str) -> bool {
+    let t = linea.trim();
+    if t.chars().count() < 16 || es_encabezado_documento_puro(t) {
+        return false;
+    }
+    let norm = normalizar_texto_sin_tildes(t).to_lowercase();
+    norm.starts_with("audiencia")
+        || norm.starts_with("acompanamiento")
+        || norm.contains("radicado")
+        || norm.contains("procesado:")
+        || norm
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "cui" | "nunc"))
         || Regex::new(r"(?i)^j(?:\d{1,3}|pm)[a-z]{0,8}\b")
             .ok()
             .is_some_and(|re| re.is_match(t))
@@ -945,24 +967,6 @@ fn es_linea_inicio_caso_independiente(linea: &str) -> bool {
             .is_some_and(|re| re.is_match(t))
 }
 
-fn es_linea_total_resumen_estricto(linea: &str) -> bool {
-    let t = linea.trim();
-    if t.is_empty() || t.chars().count() > 140 || !extraer_numeros_radicado(t).is_empty() {
-        return false;
-    }
-    let norm = normalizar_texto_sin_tildes(t)
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let inicia_total = Regex::new(
-        r"^(?:total(?:\s+de)?\s+(?:audiencias|diligencias|casos|registros)\b|cantidad\s+de\s+diligencias\b|indicador\s+procesal\b|resumen\s+ejecutivo\b|conclusiones\s+y\s+diagnostico\b)",
-    )
-    .ok()
-    .is_some_and(|re| re.is_match(&norm));
-    inicia_total && !norm.contains("procesado") && !norm.contains("seguido contra")
-}
-
 fn segmentar_por_parrafos_judiciales(texto: &str) -> Vec<String> {
     // Solo se excluyen antes de agrupar líneas inequívocas de total/resumen (patrón positivo estricto),
     // para conservar observaciones legítimas (ej. "porcentaje de rebaja") pegadas a su audiencia.
@@ -970,7 +974,7 @@ fn segmentar_por_parrafos_judiciales(texto: &str) -> Vec<String> {
         .lines()
         .map(str::trim)
         .filter(|l| {
-            !l.is_empty() && !es_encabezado_documento_puro(l) && !es_linea_total_resumen_estricto(l)
+            !l.is_empty() && !es_encabezado_documento_puro(l) && !es_fila_resumen_sin_audiencia(l)
         })
         .collect();
     if lineas_no_vacias.len() < 3 {
@@ -1042,16 +1046,51 @@ fn segmentar_por_parrafos_judiciales(texto: &str) -> Vec<String> {
         return Vec::new();
     }
 
-    let mut casos = Vec::with_capacity(indices_inicio.len());
+    let mut casos = Vec::with_capacity(indices_inicio.len() + 1);
+    let mut contexto_previo: Vec<&str> = Vec::new();
+    if indices_inicio[0] > 0 {
+        for &l in &lineas_no_vacias[..indices_inicio[0]] {
+            if es_encabezado_fecha_etiquetado(l) {
+                continue;
+            }
+            let inicia_caso_previo = if casos.is_empty() {
+                parece_parrafo_caso_judicial(l)
+            } else {
+                es_inicio_caso_previo_adicional(l)
+            };
+            if inicia_caso_previo {
+                if !contexto_previo.is_empty() {
+                    let mut con_ctx = String::from(l);
+                    con_ctx.push_str("\nContexto del documento: ");
+                    con_ctx.push_str(&contexto_previo.join(" | "));
+                    casos.push(con_ctx);
+                    contexto_previo.clear();
+                } else {
+                    casos.push(l.to_string());
+                }
+            } else if let Some(ultimo_previo) = casos.last_mut() {
+                ultimo_previo.push('\n');
+                ultimo_previo.push_str(l);
+            } else {
+                contexto_previo.push(l);
+            }
+        }
+    }
+
     for pos in 0..indices_inicio.len() {
         let ini = indices_inicio[pos];
         let fin = indices_inicio
             .get(pos + 1)
             .copied()
             .unwrap_or(lineas_no_vacias.len());
-        // Solo se descartan encabezados `Fecha:` compartidos (antes del primer caso);
-        // una `Fecha:` posterior es una continuación real (reprogramación) y se conserva.
-        let bloque = lineas_no_vacias[ini..fin].join("\n");
+        let bloque = if pos == 0 && !contexto_previo.is_empty() {
+            let mut con_ctx = lineas_no_vacias[ini..fin].join("\n");
+            con_ctx.push_str("\nContexto del documento: ");
+            con_ctx.push_str(&contexto_previo.join(" | "));
+            con_ctx
+        } else {
+            lineas_no_vacias[ini..fin].join("\n")
+        };
         if !bloque.is_empty() {
             casos.push(bloque);
         }
@@ -1469,7 +1508,7 @@ fn mes_espanol_a_num(mes: &str) -> Option<u32> {
 
 fn recortar_antes_de_observacion(texto: &str) -> &str {
     if let Ok(re_obs) = Regex::new(
-        r"(?i)(?:como\s+observaci[oó]n|\|\s*observaci[oó]n(?:es)?\s*:|\bobs\.?\s*:|\bse\s+fija(?:n|ron)?\s+(?:como\s+)?(?:nueva\s+)?fecha\b|\bfija(?:n|ron)?\s+(?:nueva\s+)?fecha\b|\bse\s+fij[oó]\s+(?:como\s+)?(?:nueva\s+)?fecha\b|\bfij(?:a|[oó]|an|aron)\s+(?:el\s+(?:d[ií]a\s+)?|e\s+d[ií]a\s+)|\bse\s+fij[oó]\s+para\b|\bse\s+se[ñn]ala\s+nuevamente\b|\bpr[oó]xima\s+(?:audiencia|fecha)\b|\bnueva\s+fecha\b|\breprogramad[ao]\b|\b(?:se|la|lo)\s+reprogram(?:a|[oó])\b|\bser[aá]\s+reprogramad[ao]\b|\bser[aá]\s+presentad[ao]\b|\bpara\s+veri-?\s*ficaci[oó]n\b)",
+        r"(?i)(?:como\s+observaci[oó]n|\bcontexto\s+del\s+documento\s*:|\|\s*observaci[oó]n(?:es)?\s*:|\bobs\.?\s*:|\bse\s+fija(?:n|ron)?\s+(?:como\s+)?(?:nueva\s+)?fecha\b|\bfija(?:n|ron)?\s+(?:nueva\s+)?fecha\b|\bse\s+fij[oó]\s+(?:como\s+)?(?:nueva\s+)?fecha\b|\bfij(?:a|[oó]|an|aron)\s+(?:el\s+(?:d[ií]a\s+)?|e\s+d[ií]a\s+)|\bse\s+fij[oó]\s+para\b|\bse\s+se[ñn]ala\s+nuevamente\b|\bpr[oó]xima\s+(?:audiencia|fecha)\b|\bnueva\s+fecha\b|\breprogramad[ao]\b|\b(?:se|la|lo)\s+reprogram(?:a|[oó])\b|\bser[aá]\s+reprogramad[ao]\b|\bser[aá]\s+presentad[ao]\b|\bpara\s+veri-?\s*ficaci[oó]n\b)",
     ) {
         if let Some(m) = re_obs.find_iter(texto).find(|m| m.start() >= 15) {
             return texto[..m.start()].trim();
@@ -2196,34 +2235,99 @@ fn ordenar_items_cronologicamente(mut items: Vec<AudienciaPreorganizada>) -> Vec
     items
 }
 
+fn es_encabezado_agregado_estricto(linea: &str) -> bool {
+    let t = linea.trim();
+    if Regex::new(r"(?i)^porcentaje\s*\(\s*%\s*\)(?:\s*[:|]|$)")
+        .ok()
+        .is_some_and(|re| re.is_match(t))
+    {
+        return true;
+    }
+    let norm = normalizar_texto_sin_tildes(t)
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    Regex::new(
+        r"^(?:total(?:\s+de)?\s+(?:audiencias|diligencias|casos|registros)\b|indicador\s+procesal\b|cantidad\s+de\s+diligencias\b|resumen\s+ejecutivo\b|conclusiones\s+y\s+diagnostico\b|prevalencia\s+de\s+obstaculos\b)",
+    )
+    .ok()
+    .is_some_and(|re| re.is_match(&norm))
+}
+
+fn es_encabezado_metrica_kpi(linea: &str) -> bool {
+    let norm = normalizar_texto_sin_tildes(linea)
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    Regex::new(
+        r"^(?:porcentaje\s+de\s+(?:audiencias|diligencias|cumplimiento|efectividad)\b|audiencias\s+realizadas\s+cumplidas\b|no\s+realizadas\s+por\s+(?:causa|otras\s+causas)\b)",
+    )
+    .ok()
+    .is_some_and(|re| re.is_match(&norm))
+}
+
+fn es_encabezado_resumen_kpi_positivo(linea: &str) -> bool {
+    es_encabezado_agregado_estricto(linea) || es_encabezado_metrica_kpi(linea)
+}
+
 fn es_fila_resumen_sin_audiencia(texto: &str) -> bool {
-    let norm = normalizar_texto_sin_tildes(texto).to_lowercase();
-    let cuis = extraer_numeros_radicado(texto);
-    if !cuis.is_empty() {
+    let t = texto.trim();
+    if t.is_empty() || !extraer_numeros_radicado(t).is_empty() {
         return false;
     }
-    let tiene_entidad = norm.contains("radicado")
-        || norm.contains("juzgado")
+    let norm = normalizar_texto_sin_tildes(t)
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if norm.contains("radicado")
         || norm.contains("procesado")
         || norm.contains("seguido contra")
-        || norm.contains("audiencia de")
+        || norm.contains(" contra ")
+    {
+        return false;
+    }
+    let multi_con_caso = t
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .skip(1)
+        .any(|l| parece_parrafo_caso_judicial(l) && !es_encabezado_resumen_kpi_positivo(l));
+    if !multi_con_caso && es_encabezado_agregado_estricto(t) {
+        return true;
+    }
+    let tiene_audiencia_singular = norm
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w == "audiencia");
+    let parece_tipo_audiencia = tiene_audiencia_singular
         || norm.contains("juicio oral")
-        || norm.contains("audiencia preparatoria");
-    let es_resumen = norm.contains("total de audiencias")
-        || norm.contains("indicador procesal")
-        || norm.contains("cantidad de diligencias")
-        || norm.contains("porcentaje")
-        || norm.contains("audiencias realizadas cumplidas")
-        || norm.contains("no realizadas por causa")
-        || norm.contains("no realizadas por otras causas")
-        || norm.contains("resumen ejecutivo")
-        || norm.contains("conclusiones y diagnostico")
-        || norm.contains("prevalencia de obstaculos")
-        || (texto.contains('%')
-            && !tiene_entidad
-            && !parece_parrafo_caso_judicial(texto)
-            && clasificar_realizacion_texto(texto, &norm).is_none());
-    es_resumen && !tiene_entidad
+        || norm.contains("preparatoria")
+        || norm.contains("imputacion")
+        || norm.contains("acusacion")
+        || norm.contains("legalizacion")
+        || norm.contains("preacuerdo")
+        || norm.contains("principio de oportunidad")
+        || norm.contains("vencimiento de terminos");
+    if parece_tipo_audiencia {
+        return false;
+    }
+    if !multi_con_caso && es_encabezado_metrica_kpi(t) {
+        return true;
+    }
+    let low_raw = t.to_lowercase();
+    !t.contains('\n')
+        && t.contains('|')
+        && t.contains('%')
+        && (norm.contains("indicador procesal")
+            || norm.contains("cantidad de diligencias")
+            || norm.contains("total de audiencias")
+            || norm.contains("no realizadas por causa")
+            || norm.contains("no realizadas por otras causas")
+            || norm.contains("audiencias realizadas cumplidas")
+            || low_raw.contains("porcentaje (%)")
+            || low_raw.contains("porcentaje(%)"))
 }
 
 fn construir_lineas_digitos_ventana(texto_ventana: &str) -> (Vec<String>, Vec<String>) {
@@ -8915,6 +9019,58 @@ Total de audiencias del Juzgado 2: 3";
         let segs_tot_juz = segmentar_casos_determinista(con_total_juzgado);
         assert_eq!(segs_tot_juz.len(), 3, "Total con mención de juzgado debe excluirse sin dañar casos: {segs_tot_juz:?}");
         assert!(segs_tot_juz.iter().all(|s| !s.to_lowercase().contains("total de audiencias")));
+
+        let con_prefijo_contexto = "\
+Defensor asignado: Ana Pérez, 2026
+Audiencia de acusación contra Persona Alfa el 18/11/2026 realizada
+Audiencia preparatoria contra Persona Beta el 19/11/2026 realizada
+Audiencia de juicio oral contra Persona Gamma el 20/11/2026 realizada";
+        let segs_ctx = segmentar_casos_determinista(con_prefijo_contexto);
+        assert_eq!(segs_ctx.len(), 3, "Debe conservar contexto previo en el primer caso: {segs_ctx:?}");
+        assert!(segs_ctx[0].contains("Defensor asignado: Ana Pérez, 2026"));
+
+        let con_prefijo_audiencia = "\
+Audiencia de juicio oral pendiente de fijar fecha
+Audiencia de acusación contra Persona Alfa el 18/11/2026 realizada
+Audiencia preparatoria contra Persona Beta el 19/11/2026 realizada
+Legalización contra Persona Gamma el 20/11/2026 realizada";
+        let segs_pa = segmentar_casos_determinista(con_prefijo_audiencia);
+        assert_eq!(segs_pa.len(), 4, "Audiencia previa pendiente de fijar fecha no debe perderse: {segs_pa:?}");
+        assert!(segs_pa[0].contains("pendiente de fijar fecha"));
+
+        assert!(!es_fila_resumen_sin_audiencia(
+            "Se acordó el porcentaje de rebaja de pena solicitado por la defensa."
+        ));
+        assert!(!es_fila_resumen_sin_audiencia(
+            "Acusación contra Persona Alfa el 18 de noviembre de 2026 realizada\nSe acordó el porcentaje de rebaja de pena solicitado por la defensa."
+        ));
+        assert!(!es_fila_resumen_sin_audiencia(
+            "Juicio oral | Persona Alfa | 18/11/2026 | Realizada | Se acordó porcentaje de rebaja del 30%"
+        ));
+        assert!(!es_fila_resumen_sin_audiencia(
+            "J2PCA | Audiencia de juicio oral | No realizada | Se discutió el porcentaje de rebaja: 50%"
+        ));
+        assert!(!es_fila_resumen_sin_audiencia(
+            "No realizadas por causa del juez: audiencia preparatoria reprogramada"
+        ));
+        assert!(!es_fila_resumen_sin_audiencia(
+            "Porcentaje de cumplimiento del preacuerdo aprobado en audiencia: 50%"
+        ));
+        assert!(es_fila_resumen_sin_audiencia("Porcentaje (%): 42.1%"));
+        assert!(es_fila_resumen_sin_audiencia("Porcentaje de audiencias: 80%"));
+        assert!(es_fila_resumen_sin_audiencia("Porcentaje de audiencias realizadas | 75%"));
+        assert!(es_fila_resumen_sin_audiencia("Audiencias realizadas cumplidas | 12 | 80%"));
+        assert!(es_fila_resumen_sin_audiencia("Total de audiencias de juicio oral: 3"));
+        assert!(es_fila_resumen_sin_audiencia("Total de audiencias del Juzgado 2: 3"));
+
+        let con_denunciante = "\
+Denunciante: Juan Pérez, 2026
+Audiencia de acusación contra Persona Alfa el 18/11/2026 realizada
+Audiencia preparatoria contra Persona Beta el 19/11/2026 realizada
+Audiencia de juicio oral contra Persona Gamma el 20/11/2026 realizada";
+        let segs_den = segmentar_casos_determinista(con_denunciante);
+        assert_eq!(segs_den.len(), 3, "Denunciante no debe activar 'nunc' como caso separado: {segs_den:?}");
+        assert!(segs_den[0].contains("Denunciante: Juan Pérez, 2026"));
     }
 
     #[test]
@@ -8956,5 +9112,60 @@ Total de audiencias del Juzgado 2: 3";
         assert!(rec_b[0].texto_normalizado.contains("acusación"));
         assert!(rec_b[1].texto_normalizado.contains("preparatoria"));
         assert!(rec_b[1].fuente_literal.contains("preparatoria"));
+    }
+
+    #[tokio::test]
+    async fn test_conservacion_observacion_porcentaje_y_prefijo_sin_credenciales() {
+        let texto_porcentaje = "\
+Acusación contra Persona Alfa el 18 de noviembre de 2026 realizada
+Se acordó el porcentaje de rebaja de pena solicitado por la defensa.
+Preparatoria contra Persona Beta el 19 de noviembre de 2026 realizada
+Legalización contra Persona Gamma el 20 de noviembre de 2026 realizada";
+        let casos = preorganizar_y_segmentar_casos_con_settings(texto_porcentaje, None, None).await;
+        assert_eq!(casos.len(), 3, "No debe descartarse la primera audiencia por mencionar porcentaje: {casos:?}");
+        assert!(casos[0].texto_normalizado.contains("porcentaje de rebaja"));
+
+        let texto_prefijo = "\
+Audiencia de juicio oral pendiente de fijar fecha
+Se solicita confirmar disponibilidad para el 25/11/2026.
+Audiencia de acusación contra Persona Alfa el 18/11/2026 realizada
+Audiencia preparatoria contra Persona Beta el 19/11/2026 realizada
+Legalización contra Persona Gamma el 20/11/2026 realizada";
+        let casos_pref = preorganizar_y_segmentar_casos_con_settings(texto_prefijo, None, None).await;
+        assert_eq!(casos_pref.len(), 4, "La audiencia previa pendiente debe conservarse: {casos_pref:?}");
+        assert!(casos_pref[0].texto_normalizado.contains("pendiente de fijar fecha"));
+        assert!(casos_pref[0].texto_normalizado.contains("25/11/2026"));
+        assert!(!casos_pref[1].texto_normalizado.contains("25/11/2026"));
+
+        let texto_prefijo_juzgado = "\
+Audiencia de juicio oral pendiente de fijar fecha
+El juzgado comunicará la fecha por correo electrónico.
+Audiencia de acusación contra Persona Alfa el 18/11/2026 realizada
+Audiencia preparatoria contra Persona Beta el 19/11/2026 realizada
+Legalización contra Persona Gamma el 20/11/2026 realizada";
+        let casos_pref_juz = preorganizar_y_segmentar_casos_con_settings(texto_prefijo_juzgado, None, None).await;
+        assert_eq!(casos_pref_juz.len(), 4, "La continuación de juzgado debe unirse al caso previo: {casos_pref_juz:?}");
+        assert!(casos_pref_juz[0].texto_normalizado.contains("El juzgado comunicará la fecha"));
+
+        let texto_informe_fecha = "\
+Informe elaborado el 25/11/2026
+Audiencia de acusación contra Persona Alfa el 18/11/2026 realizada
+Audiencia preparatoria contra Persona Beta el 19/11/2026 realizada
+Audiencia de juicio oral contra Persona Gamma el 20/11/2026 realizada";
+        let casos_inf = preorganizar_y_segmentar_casos_con_settings(texto_informe_fecha, None, None).await;
+        assert_eq!(casos_inf.len(), 3, "{casos_inf:?}");
+        assert_eq!(casos_inf[0].fecha_orden, "2026-11-18", "El contexto no debe pisar la fecha real de la audiencia");
+        assert!(casos_inf[0].texto_normalizado.contains("Informe elaborado el 25/11/2026"));
+
+        let texto_informe_sin_anio = "\
+Informe elaborado el 25/11/2026
+Audiencia de acusación contra Persona Alfa el 18 de noviembre realizada
+Audiencia preparatoria contra Persona Beta el 19 de noviembre realizada
+Audiencia de juicio oral contra Persona Gamma el 20 de noviembre realizada";
+        let casos_sin_anio = preorganizar_y_segmentar_casos_con_settings(texto_informe_sin_anio, None, None).await;
+        assert_eq!(casos_sin_anio.len(), 3, "{casos_sin_anio:?}");
+        assert!(casos_sin_anio[0].fecha_orden.ends_with("-11-18"), "El contexto no debe reemplazar la fecha sin año: {casos_sin_anio:?}");
+        assert_ne!(casos_sin_anio[0].fecha_orden, "2026-11-25");
+        assert!(casos_sin_anio[0].texto_normalizado.contains("Informe elaborado el 25/11/2026"));
     }
 }

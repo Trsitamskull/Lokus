@@ -4810,7 +4810,7 @@ test.describe("Lokus UI smoke checks", () => {
     expect(errors).toEqual([]);
   });
 
-  test("Linux sin repo configurado ofrece descarga nativa en GitHub y guía para configurar Fedora", async ({
+  test("Linux sin repo configurado ofrece descarga nativa en GitHub sin abrir tienda del sistema", async ({
     page,
   }) => {
     const errors = [];
@@ -4840,7 +4840,8 @@ test.describe("Lokus UI smoke checks", () => {
     await page.locator(".update-trigger-btn").click();
     const dialogo = page.locator("dialog[open]");
     await expect(dialogo).toBeVisible();
-    await expect(dialogo).toContainText("/etc/yum.repos.d/lokus.repo");
+    await expect(dialogo).toContainText("Esta copia en Linux se instaló manualmente");
+    await expect(dialogo).not.toContainText("curl");
     await expect(
       dialogo.getByRole("button", { name: "Abrir actualizaciones del sistema" })
     ).toHaveCount(0);
