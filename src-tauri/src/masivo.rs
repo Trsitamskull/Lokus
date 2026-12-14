@@ -2341,21 +2341,13 @@ fn texto_tiene_senales_audiencia_real(texto: &str) -> bool {
     if t.is_empty() {
         return false;
     }
-    let cuerpo = Regex::new(r"(?i)^fecha\s*:[^|\n]+\|\s*")
-        .ok()
-        .map(|re| re.replace(t, ""))
-        .unwrap_or_else(|| std::borrow::Cow::Borrowed(t));
-    let cuerpo = cuerpo.trim();
-    if cuerpo.is_empty() {
-        return false;
-    }
 
-    if !extraer_numeros_radicado(cuerpo).is_empty() {
+    if !extraer_numeros_radicado(t).is_empty() {
         return true;
     }
 
-    let low_punt = crate::aprendizaje::quitar_tildes(&cuerpo.to_lowercase());
-    let norm = normalizar_texto_sin_tildes(cuerpo)
+    let low_punt = crate::aprendizaje::quitar_tildes(&t.to_lowercase());
+    let norm = normalizar_texto_sin_tildes(t)
         .to_lowercase()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -2392,7 +2384,7 @@ fn texto_tiene_senales_audiencia_real(texto: &str) -> bool {
     let tiene_parte_nombre_cap =
         Regex::new(r"\b(?:[Pp]rocesad[oa]|[Ii]mputad[oa]|[Aa]cusad[oa])\s+\p{Lu}\p{L}{2,}")
             .ok()
-            .is_some_and(|re| re.is_match(cuerpo));
+            .is_some_and(|re| re.is_match(t));
     if tiene_parte_punt || tiene_parte_espacio || tiene_parte_nombre_cap {
         return true;
     }
@@ -9675,6 +9667,13 @@ Metodologia aplicada seguimiento institucional revision integral expedientes pen
         assert!(
             !es_texto_narrativo_informe_sin_audiencia(proc_rec),
             "Debe detectar 'Procesado:' antes de quitar puntuación y conservar la audiencia"
+        );
+
+        // 4) Prefijo Fecha: seguido de audiencia real antes de '|' debe conservarse íntegro
+        let fecha_con_aud_y_pipe = "Fecha: 18/11/2026 Audiencia de juicio oral realizada | Observaciones: recomendaciones finales de la defensa.";
+        assert!(
+            !es_texto_narrativo_informe_sin_audiencia(fecha_con_aud_y_pipe),
+            "No debe recortar la audiencia real situada antes del primer '|'"
         );
         let _ = fs::remove_dir_all(&base_tmp);
     }
