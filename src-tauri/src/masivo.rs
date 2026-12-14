@@ -1299,6 +1299,18 @@ fn extraer_todas_fechas_iso_explicita(raw: &str) -> Vec<String> {
             }
         }
     }
+    if let Ok(re_txt_md) = Regex::new(
+        r"(?i)\b(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)\s+\(?([12]\d|3[01]|[o0]?[1-9])\)?\s*(?:,|[-/])?\s*(?:de(?:l)?\s+)?(?:(?:a[ñn]o|dos\s+mil(?:\s+[a-záéíóúñ]+){0,4})\s+)?\(?(2\.?0\d{2})\)?",
+    ) {
+        for c in re_txt_md.captures_iter(raw_trim) {
+            let m: u32 = mes_espanol_a_num(&c[1]).unwrap_or(0);
+            let d: u32 = c[2].replace(['O', 'o'], "0").parse().unwrap_or(0);
+            let y: i32 = c[3].replace('.', "").parse().unwrap_or(0);
+            if let (Some(iso), Some(mat)) = (formatear_fecha_iso_valida(y, m, d), c.get(0)) {
+                candidatos.push((mat.start(), iso));
+            }
+        }
+    }
 
     candidatos.sort_by_key(|(pos, _)| *pos);
     let mut unicas = Vec::new();
@@ -1322,6 +1334,10 @@ fn extraer_todas_dia_mes_sin_anio(raw: &str) -> Vec<(usize, u32, u32)> {
     if raw_trim.is_empty() {
         return Vec::new();
     }
+    let re_anio_siguiente = Regex::new(
+        r"(?i)^\s*(?:(?:de(?:l)?\s+)?(?:(?:a[ñn]o|dos\s+mil(?:\s+[a-záéíóúñ]+){0,4})\s+)?\(?(2\.?0\d{2})\)?|[-/]\s*(20\d{2})\b)",
+    )
+    .ok();
     let mut candidatos: Vec<(usize, u32, u32)> = Vec::new();
 
     if let Ok(re_dm) = Regex::new(
@@ -1332,6 +1348,13 @@ fn extraer_todas_dia_mes_sin_anio(raw: &str) -> Vec<(usize, u32, u32)> {
             let m: u32 = mes_espanol_a_num(&c[2]).unwrap_or(0);
             if NaiveDate::from_ymd_opt(2028, m, d).is_some() {
                 if let Some(mat) = c.get(0) {
+                    let sufijo = &raw_trim[mat.end()..];
+                    if re_anio_siguiente
+                        .as_ref()
+                        .is_some_and(|re| re.is_match(sufijo))
+                    {
+                        continue;
+                    }
                     candidatos.push((mat.start(), m, d));
                 }
             }
@@ -1344,7 +1367,18 @@ fn extraer_todas_dia_mes_sin_anio(raw: &str) -> Vec<(usize, u32, u32)> {
             let m: u32 = mes_espanol_a_num(&c[1]).unwrap_or(0);
             let d: u32 = c[2].replace(['O', 'o'], "0").parse().unwrap_or(0);
             if NaiveDate::from_ymd_opt(2028, m, d).is_some() {
-                if let Some(mat) = c.get(0) {
+                if let (Some(mat), Some(dia_mat)) = (c.get(0), c.get(2)) {
+                    let mut fin_dia = dia_mat.end();
+                    if raw_trim[fin_dia..].starts_with(')') {
+                        fin_dia += 1;
+                    }
+                    let sufijo = &raw_trim[fin_dia..];
+                    if re_anio_siguiente
+                        .as_ref()
+                        .is_some_and(|re| re.is_match(sufijo))
+                    {
+                        continue;
+                    }
                     candidatos.push((mat.start(), m, d));
                 }
             }
@@ -1422,9 +1456,9 @@ fn extraer_todas_horas_24(raw: &str) -> Vec<String> {
         }
     }
 
-    // 1b) Horas sin minutos seguidas de AM/PM tras ':' (ej. "8: am", "2: p.m.")
+    // 1b) Horas sin minutos seguidas de AM/PM (ej. "8: am", "10 a. m.", "2 p. m.", "3pm")
     if let Ok(re_sin_min) =
-        Regex::new(r"(?i)\b(1[0-2]|0?[1-9])\s*:\s*(a\.?\s*m\.?|p\.?\s*m\.?)(?:[^a-z]|$)")
+        Regex::new(r"(?i)\b(1[0-2]|0?[1-9])(?:\s*:\s*|\s*)(a\.?\s*m\.?|p\.?\s*m\.?)(?:[^a-z]|$)")
     {
         for c in re_sin_min.captures_iter(&t) {
             let Some(mat) = c.get(0) else { continue };
@@ -1805,19 +1839,29 @@ fn normalizar_fecha_hora_item_con_referencia(
 
     let f_llm = normalizar_fecha_iso_con_referencia(&item.fecha_orden, hoy);
     let f_norm = normalizar_fecha_iso_con_referencia(principal_norm, hoy);
-    let f_fuente_exp = normalizar_fecha_iso_explicita(principal_fuente);
-    let f_fuente = normalizar_fecha_iso_con_referencia(principal_fuente, hoy);
+    let fechas_fuente_exp = extraer_todas_fechas_iso_explicita(principal_fuente);
+    let fechas_fuente = extraer_todas_fechas_iso_con_referencia(principal_fuente, hoy);
 
-    let f = if !f_fuente_exp.is_empty() {
-        f_fuente_exp
-    } else if !f_fuente.is_empty() {
-        if !f_llm.is_empty()
-            && f_llm.get(4..) == f_fuente.get(4..)
+    let f = if !fechas_fuente_exp.is_empty() {
+        if !f_llm.is_empty() && fechas_fuente_exp.contains(&f_llm) {
+            f_llm
+        } else if !f_norm.is_empty() && fechas_fuente_exp.contains(&f_norm) {
+            f_norm
+        } else {
+            fechas_fuente_exp[0].clone()
+        }
+    } else if !fechas_fuente.is_empty() {
+        if !f_llm.is_empty() && fechas_fuente.contains(&f_llm) {
+            f_llm
+        } else if !f_norm.is_empty() && fechas_fuente.contains(&f_norm) {
+            f_norm
+        } else if !f_llm.is_empty()
+            && f_llm.get(4..) == fechas_fuente[0].get(4..)
             && extraer_anio_etiquetado(principal_fuente).is_none()
         {
             f_llm
         } else {
-            f_fuente
+            fechas_fuente[0].clone()
         }
     } else if !f_llm.is_empty() {
         f_llm
@@ -2719,19 +2763,14 @@ fn validar_y_sanear_preorganizadas(
 
         let fuente_usable = item.fuente_literal.chars().count() >= 16
             && !texto_tiene_cui_alucinado(&item.fuente_literal, &cuis_ventana, &lineas_digitos);
+        if !fuente_usable {
+            continue;
+        }
 
-        if texto_tiene_cui_alucinado(&item.texto_normalizado, &cuis_ventana, &lineas_digitos) {
-            if fuente_usable {
-                item.texto_normalizado = item.fuente_literal.clone();
-                item.fecha_orden.clear();
-                item.hora_orden.clear();
-            } else {
-                continue;
-            }
-        } else if fuente_usable
-            && fuente_contradice_narracion(&item.texto_normalizado, &item.fuente_literal, hoy)
+        if texto_tiene_cui_alucinado(&item.texto_normalizado, &cuis_ventana, &lineas_digitos)
+            || fuente_contradice_narracion(&item.texto_normalizado, &item.fuente_literal, hoy)
         {
-            // Impedir que Etapa 1 modifique fechas, horas o realización frente al documento real
+            // Impedir que Etapa 1 alucine CUIs o modifique fechas, horas o realización frente al documento real
             item.texto_normalizado = item.fuente_literal.clone();
             item.fecha_orden.clear();
             item.hora_orden.clear();
@@ -2957,6 +2996,7 @@ fn recuperar_audiencias_omitidas_de_ventana(
     struct SegMeta {
         cuis: Vec<String>,
         cuis_unicos: Vec<String>,
+        radicados_cortos: Vec<String>,
         fecha: String,
         fechas: Vec<String>,
         hora: String,
@@ -2964,6 +3004,7 @@ fn recuperar_audiencias_omitidas_de_ventana(
     }
     struct ItemMeta {
         cuis: Vec<String>,
+        radicados_cortos: Vec<String>,
         fecha: String,
         hora: String,
         toks: BTreeSet<String>,
@@ -2978,6 +3019,7 @@ fn recuperar_audiencias_omitidas_de_ventana(
             SegMeta {
                 cuis: cuis_largos_de_texto(seg_cui_src),
                 cuis_unicos: cuis_unicos_de_texto(seg_cui_src),
+                radicados_cortos: numeros_cortos_radicado(seg_cui_src),
                 fecha: fechas.first().cloned().unwrap_or_default(),
                 fechas,
                 hora: normalizar_hora_24(p),
@@ -3000,8 +3042,17 @@ fn recuperar_audiencias_omitidas_de_ventana(
             } else {
                 normalizar_hora_24(p_norm)
             };
+            let norm_cui_src = recortar_antes_de_cruce_otra_audiencia(&it.texto_normalizado);
+            let fuente_cui_src = recortar_antes_de_cruce_otra_audiencia(&it.fuente_literal);
+            let mut radicados_cortos = numeros_cortos_radicado(norm_cui_src);
+            for rc in numeros_cortos_radicado(fuente_cui_src) {
+                if !radicados_cortos.contains(&rc) {
+                    radicados_cortos.push(rc);
+                }
+            }
             ItemMeta {
                 cuis: cuis_principales_de_item(it),
+                radicados_cortos,
                 fecha: f,
                 hora: h,
                 toks: tokens_significativos_comparacion(&format!(
@@ -3032,14 +3083,30 @@ fn recuperar_audiencias_omitidas_de_ventana(
     }
 
     // Pasada 1b: coincidencias exactas globales CUI + fecha principal en toda la ventana
+    // Rechaza horas conocidas discrepantes y evita consumir una hora ausente si hay >1 fila candidata compatible.
     for (s_idx, sm) in seg_metas.iter().enumerate() {
         if seg_match[s_idx].is_some() || sm.cuis_unicos.len() != 1 || sm.fecha.is_empty() {
             continue;
         }
         if let Some(k) = item_metas.iter().enumerate().position(|(k, im)| {
-            !item_usado[k]
-                && im.fecha == sm.fecha
-                && comparten_cui_largo(&sm.cuis, &im.cuis)
+            if item_usado[k] || im.fecha != sm.fecha || !comparten_cui_largo(&sm.cuis, &im.cuis) {
+                return false;
+            }
+            if !sm.hora.is_empty() && !im.hora.is_empty() {
+                return sm.hora == im.hora;
+            }
+            let candidatos_compatibles = seg_metas
+                .iter()
+                .enumerate()
+                .filter(|(idx2, sm2)| {
+                    seg_match[*idx2].is_none()
+                        && sm2.cuis_unicos.len() == 1
+                        && sm2.fecha == sm.fecha
+                        && comparten_cui_largo(&sm2.cuis, &im.cuis)
+                        && (sm2.hora.is_empty() || im.hora.is_empty() || sm2.hora == im.hora)
+                })
+                .count();
+            candidatos_compatibles <= 1
         }) {
             seg_match[s_idx] = Some(k);
             item_usado[k] = true;
@@ -3052,10 +3119,28 @@ fn recuperar_audiencias_omitidas_de_ventana(
             continue;
         }
         if let Some(k) = item_metas.iter().enumerate().position(|(k, im)| {
-            !item_usado[k]
-                && !im.fecha.is_empty()
-                && sm.fechas.contains(&im.fecha)
-                && comparten_cui_largo(&sm.cuis, &im.cuis)
+            if item_usado[k]
+                || im.fecha.is_empty()
+                || !sm.fechas.contains(&im.fecha)
+                || !comparten_cui_largo(&sm.cuis, &im.cuis)
+            {
+                return false;
+            }
+            if !sm.hora.is_empty() && !im.hora.is_empty() {
+                return sm.hora == im.hora;
+            }
+            let candidatos_compatibles = seg_metas
+                .iter()
+                .enumerate()
+                .filter(|(idx2, sm2)| {
+                    seg_match[*idx2].is_none()
+                        && sm2.cuis_unicos.len() == 1
+                        && sm2.fechas.contains(&im.fecha)
+                        && comparten_cui_largo(&sm2.cuis, &im.cuis)
+                        && (sm2.hora.is_empty() || im.hora.is_empty() || sm2.hora == im.hora)
+                })
+                .count();
+            candidatos_compatibles <= 1
         }) {
             seg_match[s_idx] = Some(k);
             item_usado[k] = true;
@@ -3063,7 +3148,7 @@ fn recuperar_audiencias_omitidas_de_ventana(
     }
 
     // Pasada 2: respaldo por CUI SOLO cuando falte fecha en alguno de los lados
-    // (NUNCA consumir una audiencia de otra fecha explícita distinta)
+    // (NUNCA consumir una audiencia de otra fecha explícita o de otra hora distinta)
     for (s_idx, sm) in seg_metas.iter().enumerate() {
         if seg_match[s_idx].is_some() || sm.cuis_unicos.len() != 1 {
             continue;
@@ -3071,6 +3156,7 @@ fn recuperar_audiencias_omitidas_de_ventana(
         if let Some(k) = item_metas.iter().enumerate().position(|(k, im)| {
             !item_usado[k]
                 && (sm.fecha.is_empty() || im.fecha.is_empty())
+                && (sm.hora.is_empty() || im.hora.is_empty() || sm.hora == im.hora)
                 && comparten_cui_largo(&sm.cuis, &im.cuis)
         }) {
             seg_match[s_idx] = Some(k);
@@ -3078,7 +3164,7 @@ fn recuperar_audiencias_omitidas_de_ventana(
         }
     }
 
-    // Pasada 3: coincidencias sin CUI por solapamiento léxico con fecha compatible
+    // Pasada 3: coincidencias sin CUI por solapamiento léxico con fecha y radicado corto compatibles
     for (s_idx, sm) in seg_metas.iter().enumerate() {
         if seg_match[s_idx].is_some() || !sm.cuis.is_empty() || sm.toks.len() < 2 {
             continue;
@@ -3091,6 +3177,18 @@ fn recuperar_audiencias_omitidas_de_ventana(
                     return None;
                 }
                 if !sm.fecha.is_empty() && !im.fecha.is_empty() && sm.fecha != im.fecha {
+                    return None;
+                }
+                if !sm.radicados_cortos.is_empty() && !im.radicados_cortos.is_empty() {
+                    let comparte_corto = sm
+                        .radicados_cortos
+                        .iter()
+                        .any(|ra| im.radicados_cortos.iter().any(|rb| equiv_cui(ra, rb)));
+                    if !comparte_corto {
+                        return None;
+                    }
+                }
+                if !sm.hora.is_empty() && !im.hora.is_empty() && sm.hora != im.hora {
                     return None;
                 }
                 let comun = sm.toks.intersection(&im.toks).count();
@@ -3279,15 +3377,23 @@ async fn resolver_items_ventana_preorganizacion(
     cfg: &AppSettings,
     hoy: NaiveDate,
 ) -> Vec<AudienciaPreorganizada> {
-    let (mut items, fallo_proveedor) = match res_llm {
-        Ok(raw) => (validar_y_sanear_preorganizadas(raw, ventana, hoy), false),
-        Err(_) => (Vec::new(), true),
+    let (mut items, fallo_proveedor, tuvo_descartados_sin_anclaje) = match res_llm {
+        Ok(raw) => {
+            let habia_items = !raw.is_empty();
+            let saneados = validar_y_sanear_preorganizadas(raw, ventana, hoy);
+            (saneados, false, habia_items)
+        }
+        Err(_) => (Vec::new(), true, false),
     };
 
-    // Si el proveedor falló, aplicar respaldo conservando todos los casos válidos (sin exigir
-    // señales de CUI/audiencia) y filtrando únicamente filas de resumen confirmadas.
+    // Si el proveedor falló o sus narraciones no pudieron anclarse al documento, aplicar respaldo
+    // filtrando resúmenes y gestiones administrativas sin audiencia.
     // Si el proveedor respondió sin error una lista vacía, activar respaldo solo si hay señales reales.
-    if items.is_empty() && (fallo_proveedor || tiene_senales_audiencias_reales(&ventana.texto)) {
+    if items.is_empty()
+        && (fallo_proveedor
+            || tuvo_descartados_sin_anclaje
+            || tiene_senales_audiencias_reales(&ventana.texto))
+    {
         let mut segs_ctx = segmentar_ventana_determinista_con_fechas(ventana);
         if segs_ctx.is_empty() {
             let texto_respaldo = texto_respaldo_con_contexto(ventana);
@@ -3296,7 +3402,9 @@ async fn resolver_items_ventana_preorganizacion(
             segs_ctx = segmentar_casos_hibrido_con_settings(&texto_respaldo, settings_fallback)
                 .await
                 .into_iter()
-                .filter(|s| !es_fila_resumen_sin_audiencia(s))
+                .filter(|s| {
+                    !es_fila_resumen_sin_audiencia(s) && !es_gestion_contacto_sin_audiencia(s)
+                })
                 .map(|frag| {
                     enriquecer_fragmento_con_contexto(
                         &frag,
@@ -3308,7 +3416,9 @@ async fn resolver_items_ventana_preorganizacion(
         }
         items = segs_ctx
             .into_iter()
-            .filter(|s| !es_fila_resumen_sin_audiencia(s))
+            .filter(|s| {
+                !es_fila_resumen_sin_audiencia(s) && !es_gestion_contacto_sin_audiencia(s)
+            })
             .map(|frag| {
                 let principal = recortar_antes_de_observacion(&frag);
                 let f = normalizar_fecha_iso_con_referencia(principal, hoy);
@@ -8055,5 +8165,109 @@ FECHA | HORA | PROCESADO | AUDIENCIA | RADICADO | ACTUACIONES
             es_gestion_contacto_sin_audiencia(fila_incap),
             "Envío de correo al juzgado solicitando reprogramación por incapacidad no debe recuperarse como audiencia"
         );
+    }
+
+    #[tokio::test]
+    async fn test_blindajes_coderabbit_fecha_invalida_horas_sin_min_anclaje_y_respaldo() {
+        let ref_bisiesto = NaiveDate::from_ymd_opt(2028, 3, 1).unwrap();
+        assert_eq!(
+            normalizar_fecha_iso_con_referencia("29 de febrero de 2027", ref_bisiesto),
+            "",
+            "Fecha con año explícito inválido (29 feb 2027) no debe resolverse como 2028"
+        );
+        assert_eq!(
+            normalizar_fecha_iso_con_referencia("29 de febrero", ref_bisiesto),
+            "2028-02-29",
+            "29 de febrero sin año sí puede resolverse al año bisiesto de referencia"
+        );
+
+        // Fuente multifecha pasando por validar_y_sanear_preorganizadas preserva día 28 en fecha_orden
+        let hoy = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        let fuente_mixta = "DUVAN ENRIQUE LOPEZ MARTINEZ 200016001086201900769 | 27-10-2026. Se le llamo al número 3008341095. | Otras actuaciones. juicio 28 octubre 2026. Se suspende para que el fiscal haga las gestiones.";
+        let narr_28 = "Dentro del radicado 200016001086201900769 (DUVAN ENRIQUE LOPEZ MARTINEZ), con fecha 28 de octubre de 2026, se llevó a cabo la audiencia de juicio oral, la cual fue no realizada.";
+        let ventana_mixta = VentanaDocumento {
+            texto: fuente_mixta.to_string(),
+            contexto_encabezados: None,
+        };
+        let saneado_mixto = validar_y_sanear_preorganizadas(
+            vec![AudienciaPreorganizada {
+                fecha_orden: "2026-10-28".into(),
+                hora_orden: String::new(),
+                texto_normalizado: narr_28.into(),
+                fuente_literal: String::new(),
+            }],
+            &ventana_mixta,
+            hoy,
+        );
+        assert_eq!(saneado_mixto.len(), 1);
+        assert_eq!(saneado_mixto[0].fecha_orden, "2026-10-28");
+
+        // Narración no anclable al documento es descartada
+        let inventado = validar_y_sanear_preorganizadas(
+            vec![AudienciaPreorganizada {
+                fecha_orden: "2026-11-18".into(),
+                hora_orden: "10:00".into(),
+                texto_normalizado: "Dentro del radicado 2025-99999 OTRO PROCESADO COMPLETAMENTE AJENO, el 18 de noviembre de 2026, tutela.".into(),
+                fuente_literal: String::new(),
+            }],
+            &ventana_mixta,
+            hoy,
+        );
+        assert!(
+            inventado.is_empty(),
+            "Una narración no anclable al documento no debe aceptarse en el lote"
+        );
+
+        // Dos audiencias el mismo día y CUI (09:00 vs "10 a. m."): no cruza horas ni duplica la de 10:00
+        assert_eq!(normalizar_hora_24("Audiencia 10 a. m. ante J2PCA"), "10:00");
+        let ventana_horas = VentanaDocumento {
+            texto: "\
+18 de noviembre de 2026 | 09:00 | J2PCA | 200016001086202400398 | PROCESADO UNO | Acusación | Realizada
+18 de noviembre de 2026 | 10 a. m. | J2PCA | 200016001086202400398 | PROCESADO UNO | Preparatoria | No Realizada"
+                .to_string(),
+            contexto_encabezados: None,
+        };
+        let solo_segunda_llm = vec![AudienciaPreorganizada {
+            fecha_orden: "2026-11-18".into(),
+            hora_orden: "10:00".into(),
+            texto_normalizado: "Dentro del radicado 200016001086202400398 PROCESADO UNO, con fecha 18 de noviembre de 2026, a las 10:00, audiencia preparatoria, no realizada.".into(),
+            fuente_literal: String::new(),
+        }];
+        let san_h = validar_y_sanear_preorganizadas(solo_segunda_llm, &ventana_horas, hoy);
+        let rec_h = recuperar_audiencias_omitidas_de_ventana(san_h, &ventana_horas, hoy);
+        assert_eq!(rec_h.len(), 2);
+        assert_eq!(rec_h[0].hora_orden, "09:00");
+        assert_eq!(rec_h[1].hora_orden, "10:00");
+
+        // Dos audiencias sin CUI largo con radicados cortos distintos en la misma fecha (Pasada 3)
+        let ventana_cortos = VentanaDocumento {
+            texto: "\
+24 de noviembre de 2026 | Radicado 2024-00111 | PROCESADO ALPHA | Audiencia de juicio oral | No Realizada
+24 de noviembre de 2026 | Radicado 2024-00222 | PROCESADO BETA | Audiencia de juicio oral | Realizada"
+                .to_string(),
+            contexto_encabezados: None,
+        };
+        let solo_beta = vec![AudienciaPreorganizada {
+            fecha_orden: "2026-11-24".into(),
+            hora_orden: String::new(),
+            texto_normalizado: "Dentro del radicado 2024-00222 PROCESADO BETA, el 24 de noviembre de 2026, audiencia de juicio oral, realizada.".into(),
+            fuente_literal: String::new(),
+        }];
+        let san_c = validar_y_sanear_preorganizadas(solo_beta, &ventana_cortos, hoy);
+        let rec_c = recuperar_audiencias_omitidas_de_ventana(san_c, &ventana_cortos, hoy);
+        assert_eq!(rec_c.len(), 2);
+        assert!(rec_c[0].texto_normalizado.contains("2024-00111"));
+        assert!(rec_c[1].texto_normalizado.contains("2024-00222"));
+
+        // Respaldo excluye gestiones administrativas aunque contengan CUI largo
+        let ventana_wa = VentanaDocumento {
+            texto: "PROCESADO WA | 200016001086202400777 | 25-10-2026. Se le envió por WhatsApp el enlace de la audiencia.".to_string(),
+            contexto_encabezados: None,
+        };
+        let cfg = AppSettings::default();
+        let resp_ok_vacio = resolver_items_ventana_preorganizacion(Ok(vec![]), &ventana_wa, &cfg, hoy).await;
+        let resp_err = resolver_items_ventana_preorganizacion(Err("timeout".into()), &ventana_wa, &cfg, hoy).await;
+        assert!(resp_ok_vacio.is_empty());
+        assert!(resp_err.is_empty());
     }
 }

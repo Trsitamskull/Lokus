@@ -1158,7 +1158,9 @@ function mockTauriInit(opts = {}) {
         case "cmd_preparar_lote_masivo": {
           window.__LOKUS_TEST_CALLS__.masivoPreparar.push(args);
           if (String(args.textoDirecto || "").includes("PREPARACION_LENTA")) {
-            await new Promise((resolve) => setTimeout(resolve, 450));
+            await new Promise((resolve) => {
+              window.__LOKUS_RESOLVE_PREPARACION__ = resolve;
+            });
           }
           loteMasivoMock = {
             id: "lote-test-1",
@@ -4528,6 +4530,9 @@ test.describe("Lokus UI smoke checks", () => {
     expect(styles.animationName).toBe("none");
     expect(styles.opacity).toBeGreaterThan(0.4);
     expect(styles.width).toBeGreaterThan(100);
+
+    // Resolver la preparación controlada después de verificar estilos para evitar carrera temporal
+    await page.evaluate(() => window.__LOKUS_RESOLVE_PREPARACION__?.());
 
     // Tras finalizar la preparación y procesamiento, los 4 casos quedan en orden consecutivo
     await expect(page.locator(".masivo-case-card")).toHaveCount(4);

@@ -90,12 +90,12 @@ fn http_client() -> &'static reqwest::Client {
     })
 }
 
-fn formatear_error_red(proveedor: &str, err: reqwest::Error) -> String {
+fn formatear_error_red(proveedor: &str, err: reqwest::Error, timeout_secs: u64) -> String {
     let sin_url = err.without_url();
     if sin_url.is_timeout() {
         format!(
-            "Tiempo de espera agotado al consultar {} (45s). Intente nuevamente.",
-            proveedor
+            "Tiempo de espera agotado al consultar {} ({}s). Intente nuevamente.",
+            proveedor, timeout_secs
         )
     } else if sin_url.is_connect() {
         format!(
@@ -2100,17 +2100,18 @@ async fn enviar_peticion_openai(
         body["temperature"] = json!(0.1);
     }
 
+    let timeout_secs: u64 = if max_tokens.unwrap_or(0) >= 4000 { 90 } else { 45 };
     let mut req = http_client()
         .post("https://api.openai.com/v1/chat/completions")
         .bearer_auth(api_key.trim())
         .json(&body);
-    if max_tokens.unwrap_or(0) >= 4000 {
-        req = req.timeout(Duration::from_secs(90));
+    if timeout_secs > 45 {
+        req = req.timeout(Duration::from_secs(timeout_secs));
     }
     let resp = req
         .send()
         .await
-        .map_err(|e| formatear_error_red("OpenAI", e))?;
+        .map_err(|e| formatear_error_red("OpenAI", e, timeout_secs))?;
 
     let status = resp.status();
     let json_resp: Value = resp
@@ -2322,17 +2323,18 @@ async fn enviar_peticion_gemini(
         });
     }
 
+    let timeout_secs: u64 = if max_tokens.unwrap_or(0) >= 4000 { 90 } else { 45 };
     let mut req = http_client()
         .post(&url)
         .header("x-goog-api-key", api_key.trim())
         .json(&body);
-    if max_tokens.unwrap_or(0) >= 4000 {
-        req = req.timeout(Duration::from_secs(90));
+    if timeout_secs > 45 {
+        req = req.timeout(Duration::from_secs(timeout_secs));
     }
     let resp = req
         .send()
         .await
-        .map_err(|e| formatear_error_red("Gemini", e))?;
+        .map_err(|e| formatear_error_red("Gemini", e, timeout_secs))?;
 
     let status = resp.status();
     let json_resp: Value = resp
@@ -4312,23 +4314,29 @@ pub(crate) async fn preorganizar_bloque_masivo_con_llm_con_settings(
     )
     .await?;
 
-    let audiencias: Vec<AudienciaPreorganizada> = val
+    parsear_audiencias_preorganizadas_json(&val)
+}
+
+fn parsear_audiencias_preorganizadas_json(val: &Value) -> Result<Vec<AudienciaPreorganizada>, String> {
+    let arr = val
         .get("audiencias")
         .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| serde_json::from_value::<AudienciaPreorganizada>(item.clone()).ok())
-                .map(|mut a| {
-                    a.fecha_orden = a.fecha_orden.trim().to_string();
-                    a.hora_orden = a.hora_orden.trim().to_string();
-                    a.texto_normalizado = a.texto_normalizado.trim().to_string();
-                    a.fuente_literal = a.fuente_literal.trim().to_string();
-                    a
-                })
-                .filter(|a| !a.texto_normalizado.is_empty())
-                .collect()
+        .ok_or_else(|| {
+            "Respuesta de pre-organización sin lista válida en el campo 'audiencias'.".to_string()
+        })?;
+
+    let audiencias: Vec<AudienciaPreorganizada> = arr
+        .iter()
+        .filter_map(|item| serde_json::from_value::<AudienciaPreorganizada>(item.clone()).ok())
+        .map(|mut a| {
+            a.fecha_orden = a.fecha_orden.trim().to_string();
+            a.hora_orden = a.hora_orden.trim().to_string();
+            a.texto_normalizado = a.texto_normalizado.trim().to_string();
+            a.fuente_literal = a.fuente_literal.trim().to_string();
+            a
         })
-        .unwrap_or_default();
+        .filter(|a| !a.texto_normalizado.is_empty())
+        .collect();
 
     Ok(audiencias)
 }
@@ -6778,5 +6786,20 @@ mod tests {
         );
         assert!(con_fuente.contains("<FUENTE_DOCUMENTAL>"));
         assert!(con_fuente.contains("Procesado: Persona Ejemplo"));
+    }
+
+    #[test]
+    fn test_parsear_audiencias_preorganizadas_rechaza_sin_array_y_acepta_vacio() {
+        assert!(
+            parsear_audiencias_preorganizadas_json(&json!({})).is_err(),
+            "Objeto vacío sin campo 'audiencias' debe devolver Err para activar el respaldo"
+        );
+        assert!(
+            parsear_audiencias_preorganizadas_json(&json!({ "audiencias": "invalido" })).is_err(),
+            "Campo 'audiencias' no-array debe devolver Err"
+        );
+        let vacio = parsear_audiencias_preorganizadas_json(&json!({ "audiencias": [] }))
+            .expect("Lista explícita vacía debe aceptarse sin error");
+        assert!(vacio.is_empty());
     }
 }

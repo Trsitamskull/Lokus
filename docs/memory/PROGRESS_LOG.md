@@ -4,6 +4,19 @@
 
 ---
 
+## `2026-12-14` (segunda ronda PR #26) — Blindajes de seguridad, anclaje documental y cobertura tras revisión de CodeRabbit (`feat/preorganizacion-masivo-ia`)
+- **Backend y pruebas Rust (`ai.rs`, `config.rs`, `masivo.rs`):**
+  - `formatear_error_red` reporta el timeout real aplicado (`45s` o `90s`); `parsear_audiencias_preorganizadas_json` devuelve `Err` si falta el array `audiencias` en lugar de tratar `{}` como lista vacía.
+  - `guardar_settings_en` en Unix abre archivos temporales con `create_new(true)` y modo `0o600` (CWE-732), verificando permisos y persistencia real al normalizar catálogos en `config::tests`.
+  - `extraer_todas_fechas_iso_explicita` añade patrón mes-día-año y `extraer_todas_dia_mes_sin_anio` ignora fechas seguidas de año explícito (ej. `"29 de febrero de 2027"` no cae al año bisiesto de referencia).
+  - `normalizar_fecha_hora_item_con_referencia` conserva la fecha elegida en fuentes multifecha; `validar_y_sanear_preorganizadas` descarta narraciones no anclables al documento (`!fuente_usable`) y `resolver_items_ventana_preorganizacion` activa respaldo filtrando también `es_gestion_contacto_sin_audiencia`.
+  - `extraer_todas_horas_24` normaliza `"10 a. m."`/`"2 p. m."` sin minutos; `recuperar_audiencias_omitidas_de_ventana` rechaza horas discrepantes o ambiguas en Pasadas `1b`/`1c`/`2` y exige coincidencia de radicado corto en Pasada `3`.
+- **UI E2E y verificación (`tests/ui.spec.mjs`):** eliminada carrera temporal de `450 ms` en `PREPARACION_LENTA` mediante promesa controlada (`__LOKUS_RESOLVE_PREPARACION__`).
+  - `cargo test --manifest-path src-tauri/Cargo.toml --offline`: **`202` unitarias + `8` integración = `210` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]` en vivo).
+  - Frontend y suites auxiliares: `npm run build` (`20.01s`), `audit_ui.py` (`18` base / `0` nuevas), `npm run test:ui` (`27/27`), `check_suite.mjs` (`84/84`) y `configure-android.mjs --check` (`OK`).
+
+---
+
 ## `2026-12-14` — Resolución de revisiones PR #26, orden consecutivo del documento, contraste real en vivo y verificación visual UI (rama `feat/preorganizacion-masivo-ia`)
 - **Enfoque consecutivo según documento original en Procesos Masivos (`ai.rs`, `masivo.rs`, `App.svelte`, `ProcesosMasivosView.svelte`, `tests/ui.spec.mjs`):**
   - Prompt de Etapa 1 (`SYSTEM_PROMPT_PREORGANIZACION_MASIVO`, `preorganizar_bloque_masivo_con_llm_con_settings`), `preorganizar_y_segmentar_casos_con_settings`, `preparar_lote_masivo_con_app_en` y `ordenar_y_contar_lote` preservan estrictamente el **orden de aparición en el documento original** (`indice` consecutivo `0..N`) sin reordenar cronológicamente ni por confianza descendente.

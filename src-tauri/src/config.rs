@@ -355,7 +355,15 @@ pub(crate) fn guardar_settings_en(ruta: &Path, settings: &AppSettings) -> Result
         .and_then(|n| n.to_str())
         .unwrap_or("settings.json");
     let tmp = ruta.with_file_name(format!("{}.{}.{}.tmp", nombre_base, std::process::id(), seq));
-    let mut archivo = fs::File::create(&tmp)
+    let mut opciones = fs::OpenOptions::new();
+    opciones.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opciones.mode(0o600);
+    }
+    let mut archivo = opciones
+        .open(&tmp)
         .map_err(|e| format!("Error creando configuración temporal: {}", e))?;
     if let Err(e) = archivo.write_all(json.as_bytes()).and_then(|_| archivo.sync_all()) {
         drop(archivo);
@@ -955,19 +963,31 @@ mod tests {
         let leido: AppSettings =
             serde_json::from_str(&fs::read_to_string(&ruta_cfg).unwrap()).unwrap();
         assert_eq!(leido.openai_model, "gpt-6-luna");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let modo = fs::metadata(&ruta_cfg).unwrap().permissions().mode() & 0o777;
+            assert_eq!(modo, 0o600, "settings.json debe conservar permisos 0o600 tras guardado atómico");
+        }
 
         // Cuando el proveedor activo es Gemini, cargar_settings_en no debe sobrescribir openai_model en disco
-        // ni siquiera cuando se normaliza un catálogo de defensores.
+        // ni siquiera cuando se normaliza y persiste un catálogo de defensores.
         let mut s_gem = AppSettings::default();
         s_gem.provider = "gemini".to_string();
         s_gem.openai_model = "gpt-5-mini".to_string();
-        s_gem.defensores = vec!["Dr. Ana Gomez".to_string()];
+        s_gem.defensores = vec!["  Dr.   Ana   Gomez  ".to_string()];
         guardar_settings_en(&ruta_cfg, &s_gem).unwrap();
 
         let cargado = cargar_settings_en(&ruta_cfg, false);
         assert_eq!(cargado.openai_model, "gpt-6.1-terra");
+        assert_eq!(cargado.defensores, vec!["Dr. Ana Gomez".to_string()]);
         let en_disco: AppSettings =
             serde_json::from_str(&fs::read_to_string(&ruta_cfg).unwrap()).unwrap();
+        assert_eq!(
+            en_disco.defensores,
+            vec!["Dr. Ana Gomez".to_string()],
+            "La normalización de catálogo debe persistirse en disco durante cargar_settings_en"
+        );
         assert_eq!(
             en_disco.openai_model, "gpt-5-mini",
             "Con proveedor Gemini activo, cargar_settings no debe mutar openai_model en disco"
