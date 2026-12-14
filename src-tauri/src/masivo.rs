@@ -945,14 +945,32 @@ fn es_linea_inicio_caso_independiente(linea: &str) -> bool {
             .is_some_and(|re| re.is_match(t))
 }
 
+fn es_linea_total_resumen_estricto(linea: &str) -> bool {
+    let t = linea.trim();
+    if t.is_empty() || t.chars().count() > 140 || !extraer_numeros_radicado(t).is_empty() {
+        return false;
+    }
+    let norm = normalizar_texto_sin_tildes(t)
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let inicia_total = Regex::new(
+        r"^(?:total(?:\s+de)?\s+(?:audiencias|diligencias|casos|registros)\b|cantidad\s+de\s+diligencias\b|indicador\s+procesal\b|resumen\s+ejecutivo\b|conclusiones\s+y\s+diagnostico\b)",
+    )
+    .ok()
+    .is_some_and(|re| re.is_match(&norm));
+    inicia_total && !norm.contains("procesado") && !norm.contains("seguido contra")
+}
+
 fn segmentar_por_parrafos_judiciales(texto: &str) -> Vec<String> {
-    // Las filas de resumen independientes (`Total de audiencias: 3`) se excluyen antes de
-    // agrupar para que no se unan como continuación al último caso y lo descarten.
+    // Solo se excluyen antes de agrupar líneas inequívocas de total/resumen (patrón positivo estricto),
+    // para conservar observaciones legítimas (ej. "porcentaje de rebaja") pegadas a su audiencia.
     let lineas_no_vacias: Vec<&str> = texto
         .lines()
         .map(str::trim)
         .filter(|l| {
-            !l.is_empty() && !es_encabezado_documento_puro(l) && !es_fila_resumen_sin_audiencia(l)
+            !l.is_empty() && !es_encabezado_documento_puro(l) && !es_linea_total_resumen_estricto(l)
         })
         .collect();
     if lineas_no_vacias.len() < 3 {
@@ -8879,6 +8897,24 @@ Audiencia de juicio oral contra Persona Gamma el 20/11/2026 realizada";
         let segs_fr = segmentar_casos_determinista(con_fecha_reprogramada);
         assert_eq!(segs_fr.len(), 3, "{segs_fr:?}");
         assert!(segs_fr[0].contains("Fecha: 20/12/2026 reprogramada"));
+
+        let con_obs_porcentaje = "\
+Audiencia de acusación contra Persona Alfa el 18/11/2026 realizada
+Se acordó el porcentaje de rebaja de pena solicitado por la defensa.
+Audiencia preparatoria contra Persona Beta el 19/11/2026 realizada
+Audiencia de juicio oral contra Persona Gamma el 20/11/2026 realizada";
+        let segs_pct = segmentar_casos_determinista(con_obs_porcentaje);
+        assert_eq!(segs_pct.len(), 3, "Observación con 'porcentaje' no debe perderse: {segs_pct:?}");
+        assert!(segs_pct[0].contains("porcentaje de rebaja"));
+
+        let con_total_juzgado = "\
+Acusación contra Persona Alfa el 18 de noviembre de 2026 realizada
+Preparatoria contra Persona Beta el 19 de noviembre de 2026 realizada
+Legalización contra Persona Gamma el 20 de noviembre de 2026 realizada
+Total de audiencias del Juzgado 2: 3";
+        let segs_tot_juz = segmentar_casos_determinista(con_total_juzgado);
+        assert_eq!(segs_tot_juz.len(), 3, "Total con mención de juzgado debe excluirse sin dañar casos: {segs_tot_juz:?}");
+        assert!(segs_tot_juz.iter().all(|s| !s.to_lowercase().contains("total de audiencias")));
     }
 
     #[test]
