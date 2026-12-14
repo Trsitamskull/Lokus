@@ -4,6 +4,15 @@
 
 ---
 
+## `2026-12-14` (cuarta ronda PR #26) — Preservación de fichas multilínea en `segmentar_por_parrafos_judiciales` (`feat/preorganizacion-masivo-ia`)
+- **Segmentación determinista sin fragmentación de fichas (`src-tauri/src/masivo.rs`):**
+  - Extraídos los helpers `es_campo_ficha_etiquetado`, `es_cabecera_radicado_solo` y `es_parrafo_independiente_para_segmentar` (compartidos con `es_linea_inicio_caso_independiente`).
+  - `segmentar_por_parrafos_judiciales` evita dividir bloques que contienen campos de ficha etiquetados (`Radicado:`, `Fecha:`, `Realizada:`, etc.) o líneas de solo radicado/observación, preservando la ficha completa como un único caso y delegando los listados multificha a `segmentar_por_encabezados_o_radicados`, mientras `parece_parrafo_caso_judicial` mantiene intacto el reconocimiento de notas breves para recuperación y resumen.
+  - Añadida prueba de regresión `test_ficha_multilinea_no_se_divide_en_multiples_casos`.
+- **Verificación:** `cargo test --manifest-path src-tauri/Cargo.toml --offline`: **`203` unitarias + `8` integración = `211` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]`).
+
+---
+
 ## `2026-12-14` (tercera ronda PR #26) — Anonimización de pruebas, filtro de comunicaciones con estado explícito y desambiguación estricta (`feat/preorganizacion-masivo-ia`)
 - **Privacidad y filtro de comunicaciones (`src-tauri/src/masivo.rs`):**
   - Anonimizados todos los nombres, CUIs, cédulas, teléfonos y frases sensibles en las pruebas unitarias de `masivo.rs` (conservando las pruebas reales únicamente en los tests manuales `#[ignore]` sobre carpetas locales ignoradas).

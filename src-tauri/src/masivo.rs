@@ -778,18 +778,61 @@ fn parece_parrafo_caso_judicial(linea: &str) -> bool {
             .is_some_and(|re| re.is_match(t))
 }
 
+fn es_campo_ficha_etiquetado(norm: &str) -> bool {
+    Regex::new(
+        r"^(?:fecha|hora|lugar|delito|procesado|acusado|victima|tipo(?:\s+de\s+audiencia)?|audiencia|juzgado|despacho|realizada|se\s+realizo|estado|motivo|observaciones?|notas?|resultado|comentarios?|proxima\s+audiencia)\s*:",
+    )
+    .ok()
+    .is_some_and(|re| re.is_match(norm))
+}
+
+fn es_cabecera_radicado_solo(norm: &str) -> bool {
+    Regex::new(
+        r"^(?:(?:radicado|rad\.?|cui|nunc)\s*[:#]?\s*)?[0-9][0-9\-\s]{5,32}\.?$",
+    )
+    .ok()
+    .is_some_and(|re| re.is_match(norm.trim()))
+}
+
+fn es_parrafo_independiente_para_segmentar(linea: &str) -> bool {
+    let t = linea.trim();
+    if t.chars().count() < 16 || es_encabezado_documento_puro(t) {
+        return false;
+    }
+    let norm = normalizar_texto_sin_tildes(t).to_lowercase();
+    if es_campo_ficha_etiquetado(&norm) || es_cabecera_radicado_solo(&norm) {
+        return false;
+    }
+    let tiene_ancla_proceso = norm.contains("radicado")
+        || norm.contains("cui")
+        || norm.contains("nunc")
+        || norm.contains("juzgado")
+        || norm.contains("tribunal")
+        || norm.contains("procesado")
+        || Regex::new(r"(?i)^j(?:\d{1,3}|pm)[a-z]{0,8}\b")
+            .ok()
+            .is_some_and(|re| re.is_match(t))
+        || Regex::new(r"\b\d{10,23}\b")
+            .ok()
+            .is_some_and(|re| re.is_match(t));
+    let tiene_audiencia = norm.contains("audiencia")
+        || norm.contains("acompanamiento")
+        || norm.contains("legalizacion")
+        || norm.contains("imputacion")
+        || norm.contains("acusacion")
+        || norm.contains("juicio oral")
+        || norm.contains("preparatoria");
+    tiene_ancla_proceso && tiene_audiencia
+        || (tiene_ancla_proceso && (norm.contains("el dia ") || clasificar_realizacion_texto(t, &norm).is_some()))
+}
+
 fn es_linea_inicio_caso_independiente(linea: &str) -> bool {
     let t = linea.trim();
     if !parece_parrafo_caso_judicial(t) {
         return false;
     }
     let norm = normalizar_texto_sin_tildes(t).to_lowercase();
-    let es_campo_ficha = Regex::new(
-        r"^(?:fecha|hora|tipo(?:\s+de\s+audiencia)?|audiencia|juzgado|despacho|realizada|se\s+realizo|motivo|observaciones?|notas?|resultado|comentarios?)\s*:",
-    )
-    .ok()
-    .is_some_and(|re| re.is_match(&norm));
-    if es_campo_ficha {
+    if es_campo_ficha_etiquetado(&norm) {
         return false;
     }
     Regex::new(r"(?i)^(?:j(?:\d{1,3}|pm)[a-z]{0,8}\b|juzgado\b|tribunal\b|procesado\s*:)")
@@ -805,14 +848,31 @@ fn es_linea_inicio_caso_independiente(linea: &str) -> bool {
 }
 
 fn segmentar_por_parrafos_judiciales(texto: &str) -> Vec<String> {
-    let casos: Vec<String> = texto
+    let lineas_no_vacias: Vec<&str> = texto
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !es_encabezado_documento_puro(l))
-        .filter(|l| parece_parrafo_caso_judicial(l))
+        .collect();
+    if lineas_no_vacias.len() < 3 {
+        return Vec::new();
+    }
+    // Si cualquier línea es un campo de ficha etiquetado (`Fecha:`, `Realizada:`, etc.)
+    // o un encabezado de solo radicado/CUI (`Radicado: 20001...`), el bloque pertenece a fichas
+    // multilínea y no debe partirse línea a línea.
+    let hay_estructura_ficha = lineas_no_vacias.iter().any(|l| {
+        let norm = normalizar_texto_sin_tildes(l).to_lowercase();
+        es_campo_ficha_etiquetado(&norm) || es_cabecera_radicado_solo(&norm)
+    });
+    if hay_estructura_ficha {
+        return Vec::new();
+    }
+    let casos: Vec<String> = lineas_no_vacias
+        .iter()
+        .copied()
+        .filter(|l| es_parrafo_independiente_para_segmentar(l))
         .map(str::to_string)
         .collect();
-    if casos.len() >= 3 {
+    if casos.len() >= 3 && casos.len() * 2 >= lineas_no_vacias.len() {
         casos
     } else {
         Vec::new()
@@ -8474,5 +8534,32 @@ FECHA | HORA | PROCESADO | AUDIENCIA | RADICADO | ACTUACIONES
         let resp_err = resolver_items_ventana_preorganizacion(Err("timeout".into()), &ventana_wa, &cfg, hoy).await;
         assert!(resp_ok_vacio.is_empty());
         assert!(resp_err.is_empty());
+    }
+
+    #[test]
+    fn test_ficha_multilinea_no_se_divide_en_multiples_casos() {
+        let ficha_tres_lineas = "\
+Radicado: 200016001000202600011
+Acusación contra Persona Ejemplo el 18/11/2026
+Realizada sin novedades a las 09:00.";
+        let segs_una = segmentar_casos_determinista(ficha_tres_lineas);
+        assert_eq!(segs_una.len(), 1, "Ficha multilínea debe mantenerse como 1 caso: {segs_una:?}");
+
+        let dos_fichas = "\
+Radicado: 200016001000202600011
+Acusación contra Persona Alfa el 18/11/2026
+Realizada sin novedades a las 09:00.
+Radicado: 200016001000202600012
+Preparatoria contra Persona Beta el 19/11/2026
+No realizada por solicitud de la Fiscalía.";
+        let segs_dos = segmentar_casos_determinista(dos_fichas);
+        assert_eq!(segs_dos.len(), 2, "Dos fichas separadas por Radicado deben dar 2 casos: {segs_dos:?}");
+
+        let tres_parrafos = "\
+J2PCA, Audiencia de acusación contra Persona A radicado 200016001000202600011 el 18/11/2026 realizada.
+JPMSA, Audiencia preparatoria contra Persona B radicado 200016001000202600012 el 19/11/2026 no realizada por fiscalía.
+J3PCA, Juicio oral contra Persona C radicado 200016001000202600013 el 20/11/2026 realizada sin novedad.";
+        let segs_tres = segmentar_casos_determinista(tres_parrafos);
+        assert_eq!(segs_tres.len(), 3, "Tres párrafos independientes deben dar 3 casos: {segs_tres:?}");
     }
 }
