@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -140,6 +140,10 @@ function runChecks() {
   assert.equal(stats.por_defensor.length, 2);
   assert.equal(stats.por_defensor[0].total, 4);
 
+  const statsNov = construirEstadisticasDemo(estadoPoblado, { anio: 2026, mes: 11 });
+  assert.equal(statsNov.total_audiencias, 4);
+  assert.equal(statsNov.meses_disponibles.length, 2);
+
   const estadoVacio = crearEstadoInicialDemo({ empty: true, theme: "light" });
   validarPrivacidadFixtures(estadoVacio);
   assert.equal(estadoVacio.archivos.length, 0);
@@ -193,25 +197,43 @@ async function esperarServidor(port, timeoutMs = 20000) {
 }
 
 function arrancarVite(port, quiet = false) {
-  const npxCmd = process.platform === "win32" ? "npx.cmd" : "npx";
-  const child = spawn(npxCmd, ["vite", "--port", String(port), "--strictPort"], {
-    stdio: quiet ? ["ignore", "ignore", "ignore"] : "inherit",
-    env: process.env,
-  });
+  const viteBin = path.resolve("node_modules/vite/bin/vite.js");
+  if (!fs.existsSync(viteBin)) {
+    throw new Error(
+      "No se encontró node_modules/vite/bin/vite.js. Ejecuta npm install primero."
+    );
+  }
+  const child = spawn(
+    process.execPath,
+    [viteBin, "--port", String(port), "--strictPort"],
+    {
+      stdio: quiet ? ["ignore", "ignore", "ignore"] : "inherit",
+      env: process.env,
+    }
+  );
   return child;
 }
 
 function abrirEnNavegador(url) {
   try {
+    let child = null;
     if (process.platform === "linux") {
-      spawn("xdg-open", [url], { stdio: "ignore", detached: true }).unref();
+      child = spawn("xdg-open", [url], { stdio: "ignore", detached: true });
     } else if (process.platform === "darwin") {
-      spawn("open", [url], { stdio: "ignore", detached: true }).unref();
+      child = spawn("open", [url], { stdio: "ignore", detached: true });
     } else if (process.platform === "win32") {
-      execFileSync("cmd", ["/c", "start", "", url], { stdio: "ignore" });
+      child = spawn("cmd.exe", ["/c", "start", "", url], {
+        stdio: "ignore",
+        detached: true,
+        windowsHide: true,
+      });
+    }
+    if (child) {
+      child.on("error", () => {});
+      child.unref();
     }
   } catch {
-    // Si no hay entorno gráfico para xdg-open, el usuario puede abrir la URL impresa.
+    // Si no hay entorno gráfico o comando abridor, el usuario puede abrir la URL impresa.
   }
 }
 

@@ -96,10 +96,6 @@ export function construirEstadisticasDemo(estado, filtros = {}) {
     const mesInfo = extraerMesDeArchivoDemo(archivo);
     const claveMes = `${mesInfo.anio}-${String(mesInfo.mes).padStart(2, "0")}`;
 
-    if (filtros.anio && filtros.mes) {
-      const claveFiltro = `${filtros.anio}-${String(filtros.mes).padStart(2, "0")}`;
-      if (claveMes !== claveFiltro) continue;
-    }
     if (filtros.archivo && filtros.archivo !== archivo) continue;
     if (
       filtros.defensor &&
@@ -110,6 +106,15 @@ export function construirEstadisticasDemo(estado, filtros = {}) {
     }
 
     const tot = calcularTotalesRegistros(registros);
+    const prevMes = mesesMap.get(claveMes) || { ...mesInfo, cantidad: 0 };
+    prevMes.cantidad += tot.num_registros;
+    mesesMap.set(claveMes, prevMes);
+
+    if (filtros.anio && filtros.mes) {
+      const claveFiltro = `${filtros.anio}-${String(filtros.mes).padStart(2, "0")}`;
+      if (claveMes !== claveFiltro) continue;
+    }
+
     totalAudiencias += tot.num_registros;
     totalSi += tot.total_si;
     totalNo += tot.total_no;
@@ -117,10 +122,6 @@ export function construirEstadisticasDemo(estado, filtros = {}) {
       totalesGlobalesMotivos[i] += tot.totales_motivos[i] || 0;
     }
     if (tot.num_registros > 0) totalPlanillasConDatos += 1;
-
-    const prevMes = mesesMap.get(claveMes) || { ...mesInfo, cantidad: 0 };
-    prevMes.cantidad += tot.num_registros;
-    mesesMap.set(claveMes, prevMes);
 
     const eff =
       tot.num_registros > 0

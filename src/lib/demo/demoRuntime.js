@@ -170,7 +170,7 @@ function crearDiagnosticoDemo(estado) {
           puede_mover: true,
         })),
       ...estado.playbookItems
-        .filter((it) => it.activo !== false && ambitosFiltro(it.ambito || "*"))
+        .filter((it) => ambitosFiltro(it.ambito || "*"))
         .map((it) => ({
           id: it.id,
           tipo_objeto: "playbook",
@@ -178,8 +178,8 @@ function crearDiagnosticoDemo(estado) {
           categoria: it.seccion || "general",
           texto: it.texto,
           origen: "playbook",
-          activo: true,
-          estado: "activo",
+          activo: it.activo !== false,
+          estado: it.activo === false ? "pausada_usuario" : "activo",
           confianza: 0.85,
           puede_editar: true,
           puede_pausar: true,
@@ -373,6 +373,16 @@ async function esperarElemento(selector, timeoutMs = 6000) {
   return null;
 }
 
+async function esperarElementoRequerido(selector, etiqueta, timeoutMs = 4000) {
+  const el = await esperarElemento(selector, timeoutMs);
+  if (!el) {
+    throw new Error(
+      `No apareció la vista demo '${etiqueta}' (selector esperado: ${selector}).`
+    );
+  }
+  return el;
+}
+
 function buscarBotonPorTexto(selector, textoBuscado) {
   const objetivo = textoBuscado.trim().toLowerCase();
   const nodos = Array.from(document.querySelectorAll(selector));
@@ -387,106 +397,126 @@ function buscarBotonPorTexto(selector, textoBuscado) {
 
 async function seleccionarTabPrincipal(nombreTab) {
   const btn = buscarBotonPorTexto('.topbar-nav button[role="tab"]', nombreTab);
-  if (btn) {
-    btn.click();
-    await esperarMs(60);
+  if (!btn) {
+    throw new Error(`No se encontró la pestaña principal '${nombreTab}'.`);
   }
+  btn.click();
+  await esperarMs(60);
 }
 
 async function seleccionarSubTabMasivo(nombreTab) {
   const btn = buscarBotonPorTexto('.masivo-subtabs button[role="tab"]', nombreTab);
-  if (btn) {
-    btn.click();
-    await esperarMs(60);
+  if (!btn) {
+    throw new Error(`No se encontró la subpestaña masiva '${nombreTab}'.`);
   }
+  btn.click();
+  await esperarMs(60);
 }
 
 async function aplicarEscenarioDemo(pageId, opts) {
-  await esperarElemento(".topbar-nav");
+  await esperarElementoRequerido(".topbar-nav", "barra superior");
   if (!opts.empty) {
-    // Espera breve a que la planilla inicial se haya cargado antes de navegar
-    const inicio = Date.now();
-    while (Date.now() - inicio < 2500) {
-      const prefix = document.querySelector(".active-doc-name");
-      if (prefix) break;
-      await esperarMs(40);
-    }
+    await esperarElementoRequerido(".active-doc-name", "planilla activa", 3000);
   }
 
   switch (pageId) {
     case "formulario":
+      await esperarElementoRequerido("#ia-inline-textarea", "formulario principal");
+      break;
     case "onboarding":
+      await esperarElementoRequerido(".onboarding-banner", "onboarding sin planillas");
       break;
     case "formulario-ia": {
-      const textarea = await esperarElemento("#ia-inline-textarea", 2000);
-      if (textarea) {
-        textarea.value = TEXTO_IA_DEMO;
-        textarea.dispatchEvent(new Event("input", { bubbles: true }));
-        const btnIa = buscarBotonPorTexto(".extract-panel-actions button", "Autocompletar con IA");
-        if (btnIa) {
-          btnIa.click();
-          await esperarMs(120);
-        }
+      const textarea = await esperarElementoRequerido(
+        "#ia-inline-textarea",
+        "entrada de texto IA"
+      );
+      textarea.value = TEXTO_IA_DEMO;
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      const btnIa = buscarBotonPorTexto(
+        ".extract-panel-actions button",
+        "Autocompletar con IA"
+      );
+      if (!btnIa) {
+        throw new Error("No se encontró el botón 'Autocompletar con IA'.");
       }
+      btnIa.click();
+      await esperarElementoRequerido(
+        ".ia-clarify-panel",
+        "panel de aclaración de IA"
+      );
       break;
     }
     case "listado":
       await seleccionarTabPrincipal("Registros");
-      await esperarElemento(".table-wrap, .empty-box", 2000);
+      await esperarElementoRequerido(".records-table", "tabla de registros");
       break;
     case "masivo":
       await seleccionarTabPrincipal("Procesos Masivos");
-      await esperarElemento(".masivo-case-card", 2000);
+      await esperarElementoRequerido(".masivo-case-card", "casos masivos por revisar");
       break;
     case "masivo-duplicados":
       await seleccionarTabPrincipal("Procesos Masivos");
-      await esperarElemento(".masivo-subtabs", 2000);
+      await esperarElementoRequerido(".masivo-subtabs", "subpestañas masivas");
       await seleccionarSubTabMasivo("Duplicados");
-      await esperarElemento(".masivo-dup-compare", 2000);
+      await esperarElementoRequerido(".masivo-dup-compare", "comparación de duplicados");
       break;
     case "masivo-falta-info":
       await seleccionarTabPrincipal("Procesos Masivos");
-      await esperarElemento(".masivo-subtabs", 2000);
+      await esperarElementoRequerido(".masivo-subtabs", "subpestañas masivas");
       await seleccionarSubTabMasivo("Falta información");
-      await esperarElemento(".masivo-case-card.is-missing", 2000);
+      await esperarElementoRequerido(
+        ".masivo-case-card.is-missing",
+        "casos con falta de información"
+      );
       break;
     case "masivo-editar": {
       await seleccionarTabPrincipal("Procesos Masivos");
-      await esperarElemento(".masivo-case-card", 2000);
+      await esperarElementoRequerido(".masivo-case-card", "casos masivos");
       const btnEditar = buscarBotonPorTexto(".masivo-case-actions button", "Editar");
-      if (btnEditar) {
-        btnEditar.click();
-        await esperarElemento(".masivo-edit-dialog[open]", 2000);
+      if (!btnEditar) {
+        throw new Error("No se encontró el botón 'Editar' en Procesos Masivos.");
       }
+      btnEditar.click();
+      await esperarElementoRequerido(
+        ".masivo-edit-dialog[open]",
+        "modal de edición masiva"
+      );
       break;
     }
     case "estadisticas":
       await seleccionarTabPrincipal("Estadísticas");
-      await esperarElemento(".stats-kpis-grid, .stats-grid", 2000);
+      await esperarElementoRequerido(".stats-kpi-grid", "tablero de estadísticas");
       break;
     case "config-ia": {
-      const btnCfg = await esperarElemento('button[aria-label="Configuración de IA"]', 2000);
-      if (btnCfg) {
-        btnCfg.click();
-        const tabMem = await esperarElemento("#ia-tab-aprendizaje", 2000);
-        if (tabMem) {
-          tabMem.click();
-          await esperarMs(100);
-        }
-      }
+      const btnCfg = await esperarElementoRequerido(
+        'button[aria-label="Configuración de IA"]',
+        "botón de configuración IA"
+      );
+      btnCfg.click();
+      const tabMem = await esperarElementoRequerido(
+        "#ia-tab-aprendizaje",
+        "pestaña Aprendizaje y memoria"
+      );
+      tabMem.click();
+      await esperarElementoRequerido(
+        "#ia-panel-aprendizaje",
+        "panel Aprendizaje y memoria"
+      );
       break;
     }
     case "portabilidad": {
-      const btnPkg = await esperarElemento('button[aria-label="Exportar o importar datos"]', 2000);
-      if (btnPkg) {
-        btnPkg.click();
-        await esperarElemento("dialog[open]", 2000);
-      }
+      const btnPkg = await esperarElementoRequerido(
+        'button[aria-label="Exportar o importar datos"]',
+        "botón Exportar o importar"
+      );
+      btnPkg.click();
+      await esperarElementoRequerido("dialog[open]", "modal de portabilidad");
       break;
     }
     case "atajos":
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "F1", bubbles: true }));
-      await esperarElemento("dialog[open]", 2000);
+      await esperarElementoRequerido("dialog[open]", "modal de atajos F1");
       break;
     default:
       break;
@@ -511,16 +541,16 @@ function instalarBarraDemo(opts) {
       max-width: calc(100vw - 24px);
       padding: 6px 8px;
       border-radius: 8px;
-      background: var(--bg-elevated, #181a1f);
-      border: 1px solid var(--border-strong, #3a404d);
-      color: var(--text-primary, #f1f5f9);
-      font: 500 12px/1.2 var(--font-sans, system-ui, sans-serif);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      color: var(--text-primary);
+      font: 500 12px/1.2 var(--font-sans);
     }
     #lokus-demo-bar .lokus-demo-pill {
       padding: 2px 6px;
       border-radius: 4px;
-      background: var(--accent-soft, rgba(59, 130, 246, 0.16));
-      color: var(--accent-primary, #60a5fa);
+      background: var(--accent-soft);
+      color: var(--accent-primary);
       font-weight: 700;
       letter-spacing: 0.04em;
       text-transform: uppercase;
@@ -528,9 +558,9 @@ function instalarBarraDemo(opts) {
     }
     #lokus-demo-bar select,
     #lokus-demo-bar button {
-      background: var(--bg-surface, #111317);
-      color: var(--text-primary, #f1f5f9);
-      border: 1px solid var(--border-subtle, #2d333f);
+      background: var(--bg-input);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
       border-radius: 6px;
       padding: 4px 8px;
       font: inherit;
@@ -538,7 +568,7 @@ function instalarBarraDemo(opts) {
     }
     #lokus-demo-bar button:hover,
     #lokus-demo-bar select:hover {
-      border-color: var(--accent-primary, #60a5fa);
+      border-color: var(--accent-primary);
     }
   `;
   document.head.appendChild(style);
@@ -617,6 +647,7 @@ export function iniciarModoDemo(searchOrParams) {
 
   const callbacks = new Map();
   let nextCallbackId = 1;
+  let seqHechoDemo = estado.hechosSemanticos.length;
   const eventListeners = new Map();
 
   function emitirEvento(eventName, payload) {
@@ -716,15 +747,50 @@ export function iniciarModoDemo(searchOrParams) {
           const actual = String(args.actual || "");
           const nueva = String(args.nueva || "").trim();
           const pref = `${actual}/`;
-          estado.carpetas = estado.carpetas.map((c) =>
-            c === actual ? nueva : c.startsWith(pref) ? `${nueva}/${c.slice(pref.length)}` : c
-          );
-          estado.ordenCarpetas = estado.ordenCarpetas.map((c) =>
-            c === actual ? nueva : c.startsWith(pref) ? `${nueva}/${c.slice(pref.length)}` : c
-          );
+          const renombrarRuta = (r) =>
+            r === actual ? nueva : r.startsWith(pref) ? `${nueva}/${r.slice(pref.length)}` : r;
+
+          estado.carpetas = estado.carpetas.map(renombrarRuta);
+          estado.ordenCarpetas = estado.ordenCarpetas.map(renombrarRuta);
           estado.archivos = estado.archivos.map((a) =>
             a.startsWith(pref) ? `${nueva}/${a.slice(pref.length)}` : a
           );
+
+          const nuevosRegistros = {};
+          for (const [k, v] of Object.entries(estado.registrosPorArchivo)) {
+            const nk = k.startsWith(pref) ? `${nueva}/${k.slice(pref.length)}` : k;
+            nuevosRegistros[nk] = v;
+          }
+          estado.registrosPorArchivo = nuevosRegistros;
+
+          const nuevosDefensores = {};
+          for (const [k, v] of Object.entries(estado.defensoresPorArchivo)) {
+            const nk = k.startsWith(pref) ? `${nueva}/${k.slice(pref.length)}` : k;
+            nuevosDefensores[nk] = v;
+          }
+          estado.defensoresPorArchivo = nuevosDefensores;
+
+          const nuevosColores = {};
+          for (const [k, v] of Object.entries(estado.coloresCarpetas)) {
+            nuevosColores[renombrarRuta(k)] = v;
+          }
+          estado.coloresCarpetas = nuevosColores;
+
+          if (estado.loteMasivo) {
+            const dest = String(estado.loteMasivo.archivo_destino || "");
+            estado.loteMasivo = {
+              ...estado.loteMasivo,
+              archivo_destino: dest.startsWith(pref)
+                ? `${nueva}/${dest.slice(pref.length)}`
+                : dest,
+              casos: estado.loteMasivo.casos.map((c) => {
+                const cd = String(c.archivo_destino || "");
+                return cd.startsWith(pref)
+                  ? { ...c, archivo_destino: `${nueva}/${cd.slice(pref.length)}` }
+                  : c;
+              }),
+            };
+          }
           return nueva;
         }
         case "cmd_eliminar_carpeta": {
@@ -735,6 +801,15 @@ export function iniciarModoDemo(searchOrParams) {
             (c) => c !== ruta && !c.startsWith(pref)
           );
           estado.archivos = estado.archivos.filter((a) => !a.startsWith(pref));
+          for (const k of Object.keys(estado.registrosPorArchivo)) {
+            if (k.startsWith(pref)) delete estado.registrosPorArchivo[k];
+          }
+          for (const k of Object.keys(estado.defensoresPorArchivo)) {
+            if (k.startsWith(pref)) delete estado.defensoresPorArchivo[k];
+          }
+          for (const k of Object.keys(estado.coloresCarpetas)) {
+            if (k === ruta || k.startsWith(pref)) delete estado.coloresCarpetas[k];
+          }
           return null;
         }
         case "cmd_crear_archivo": {
@@ -918,7 +993,7 @@ export function iniciarModoDemo(searchOrParams) {
           estado.pendientesIa = Math.max(0, estado.pendientesIa - 1);
           estado.hechosSemanticos = [
             {
-              id: `demo-hecho-${estado.hechosSemanticos.length + 1}`,
+              id: `demo-hecho-${++seqHechoDemo}`,
               ambito: "*",
               categoria: "general",
               contenido: String(args.nota || "Preferencia confirmada en demo"),
@@ -992,6 +1067,14 @@ export function iniciarModoDemo(searchOrParams) {
           } else if (tipoObjeto === "playbook") {
             if (accion === "olvidar" || accion === "eliminar") {
               estado.playbookItems = estado.playbookItems.filter((p) => p.id !== id);
+            } else if (accion === "pausar" || accion === "reactivar") {
+              estado.playbookItems = estado.playbookItems.map((p) =>
+                p.id === id ? { ...p, activo: accion === "reactivar" } : p
+              );
+            } else if (accion === "mover_ambito" && ambitoNuevo) {
+              estado.playbookItems = estado.playbookItems.map((p) =>
+                p.id === id ? { ...p, ambito: ambitoNuevo } : p
+              );
             } else if (accion === "editar" && textoNuevo) {
               estado.playbookItems = estado.playbookItems.map((p) =>
                 p.id === id ? { ...p, texto: String(textoNuevo).trim() } : p
@@ -1003,7 +1086,7 @@ export function iniciarModoDemo(searchOrParams) {
         case "cmd_agregar_hecho_ia":
           estado.hechosSemanticos = [
             {
-              id: `demo-hecho-${estado.hechosSemanticos.length + 1}`,
+              id: `demo-hecho-${++seqHechoDemo}`,
               ambito: args.ambito || "*",
               categoria: args.categoria || "general",
               contenido: String(args.contenido || "").trim(),
@@ -1036,8 +1119,44 @@ export function iniciarModoDemo(searchOrParams) {
             fc.campo === args.campo ? { ...fc, modo_usuario: args.modo } : fc
           );
           return crearDiagnosticoDemo(estado);
-        case "cmd_reiniciar_memoria_ambito":
+        case "cmd_reiniciar_memoria_ambito": {
+          const ambito = String(args?.ambito || "*").trim() || "*";
+          if (ambito === "*") {
+            estado.hechosSemanticos = [];
+            estado.playbookItems = [];
+            estado.aliasValidados = [];
+            estado.reglasDestacadas = [];
+            estado.perfilesSinteticos = [];
+            estado.ultimaConsolidacion = null;
+            estado.aciertos = 0;
+            estado.totalCorrecciones = 0;
+            estado.totalReglas = 0;
+            estado.presionGlobal = 0;
+            estado.consolidacionesTotales = 0;
+            estado.heuristicas = estado.heuristicas.map((h) => ({
+              ...h,
+              activo: true,
+              estado: "predeterminada",
+            }));
+          } else {
+            estado.hechosSemanticos = estado.hechosSemanticos.filter(
+              (h) => h.ambito !== ambito
+            );
+            estado.playbookItems = estado.playbookItems.filter(
+              (p) => p.ambito !== ambito
+            );
+            estado.perfilesSinteticos = estado.perfilesSinteticos.filter(
+              (p) => p.ambito !== ambito
+            );
+            estado.aliasValidados = estado.aliasValidados.filter(
+              (a) => a.defensor_alcance !== ambito
+            );
+            estado.reglasDestacadas = estado.reglasDestacadas.filter(
+              (r) => r.defensor_alcance !== ambito
+            );
+          }
           return crearDiagnosticoDemo(estado);
+        }
         case "cmd_exportar_aprendizaje_ia":
           estado.pendientesExportar = 0;
           return "/tmp/lokus_demo_ia.lokus.json";
@@ -1131,7 +1250,11 @@ export function iniciarModoDemo(searchOrParams) {
           return true;
         case "cmd_obtener_capacidad_planilla": {
           const destino = String(
-            args.archivoDestino || estado.loteMasivo?.archivo_destino || estado.archivos[0] || ""
+            args.nombreArchivo ||
+              args.archivoDestino ||
+              estado.loteMasivo?.archivo_destino ||
+              estado.archivos[0] ||
+              ""
           );
           const actuales = (estado.registrosPorArchivo[destino] || []).length;
           return {
@@ -1264,11 +1387,43 @@ export function iniciarModoDemo(searchOrParams) {
           return estado.loteMasivo;
         case "cmd_editar_recien_enviado_masivo": {
           if (!estado.loteMasivo) throw "No hay lote activo.";
-          const target = estado.loteMasivo.archivo_destino || estado.archivos[0];
+          const casoPrev = estado.loteMasivo.casos.find((c) => c.id === args.casoId);
+          const target =
+            casoPrev?.archivo_destino ||
+            estado.loteMasivo.archivo_destino ||
+            estado.archivos[0];
+          const filaObjetivo = Number(casoPrev?.fila_excel || 0);
+          if (filaObjetivo > 0 && Array.isArray(estado.registrosPorArchivo[target])) {
+            estado.registrosPorArchivo[target] = estado.registrosPorArchivo[target].map((r) =>
+              r.fila_excel === filaObjetivo
+                ? {
+                    ...r,
+                    radicado: String(args.datosFinales?.radicado || r.radicado),
+                    tipo:
+                      args.datosFinales?.tipo === "Otra"
+                        ? String(args.datosFinales?.tipo_otra || r.tipo)
+                        : String(args.datosFinales?.tipo || r.tipo),
+                    fecha: String(args.datosFinales?.fecha || r.fecha),
+                    hora: String(args.datosFinales?.hora || ""),
+                    juzgado: String(args.datosFinales?.juzgado || ""),
+                    realizada: String(args.datosFinales?.realizada || r.realizada),
+                    motivo: String(args.datosFinales?.motivo || ""),
+                    observaciones: String(args.datosFinales?.observaciones || ""),
+                  }
+                : r
+            );
+          }
           estado.loteMasivo = {
             ...estado.loteMasivo,
             casos: estado.loteMasivo.casos.map((c) =>
-              c.id === args.casoId ? { ...c, prediccion: args.datosFinales } : c
+              c.id === args.casoId
+                ? {
+                    ...c,
+                    prediccion: args.datosFinales,
+                    comentario_usuario:
+                      args.comentarioUsuario || c.comentario_usuario || "",
+                  }
+                : c
             ),
           };
           const totales = calcularTotalesRegistros(
@@ -1286,12 +1441,34 @@ export function iniciarModoDemo(searchOrParams) {
         }
         case "cmd_deshacer_envio_masivo": {
           if (!estado.loteMasivo) throw "No hay lote activo.";
-          const target = estado.loteMasivo.archivo_destino || estado.archivos[0];
+          const casoDeshecho = estado.loteMasivo.casos.find((c) => c.id === args.casoId);
+          const target =
+            casoDeshecho?.archivo_destino ||
+            estado.loteMasivo.archivo_destino ||
+            estado.archivos[0];
+          const filaEliminada = Number(casoDeshecho?.fila_excel || 0);
+          if (filaEliminada > 0 && Array.isArray(estado.registrosPorArchivo[target])) {
+            estado.registrosPorArchivo[target] = estado.registrosPorArchivo[target]
+              .filter((r) => r.fila_excel !== filaEliminada)
+              .map((r, idx) => ({ ...r, numero: idx + 1, fila_excel: 11 + idx }));
+          }
           estado.loteMasivo = {
             ...estado.loteMasivo,
-            casos: estado.loteMasivo.casos.map((c) =>
-              c.id === args.casoId ? { ...c, estado: "por_revisar" } : c
-            ),
+            casos: estado.loteMasivo.casos.map((c) => {
+              if (c.id === args.casoId) {
+                const { fila_excel: _f, huella_excel: _h, ...resto } = c;
+                return { ...resto, estado: "por_revisar" };
+              }
+              if (
+                filaEliminada > 0 &&
+                c.estado === "enviado" &&
+                (c.archivo_destino || estado.loteMasivo.archivo_destino) === target &&
+                Number(c.fila_excel || 0) > filaEliminada
+              ) {
+                return { ...c, fila_excel: Number(c.fila_excel) - 1 };
+              }
+              return c;
+            }),
           };
           const totales = calcularTotalesRegistros(
             estado.registrosPorArchivo[target] || []
