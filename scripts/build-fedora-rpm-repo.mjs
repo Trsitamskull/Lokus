@@ -555,10 +555,12 @@ function runChecks() {
         }),
       /no existe/
     );
+    const dirVacio = path.join(tmpEmpty, "vacio");
+    fs.mkdirSync(dirVacio, { recursive: true });
     assert.throws(
       () =>
         buildFedoraRpmRepo({
-          rpmDir: tmpEmpty,
+          rpmDir: dirVacio,
           outputDir: path.join(tmpEmpty, "out"),
         }),
       /No se encontró ningún archivo \.rpm/
