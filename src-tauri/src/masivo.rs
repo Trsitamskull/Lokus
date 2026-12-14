@@ -1041,6 +1041,9 @@ fn segmentar_por_parrafos_judiciales(texto: &str) -> Vec<String> {
                 } else {
                     casos.push(l.to_string());
                 }
+            } else if let Some(ultimo_previo) = casos.last_mut() {
+                ultimo_previo.push('\n');
+                ultimo_previo.push_str(l);
             } else {
                 contexto_previo.push(l);
             }
@@ -2206,13 +2209,20 @@ fn ordenar_items_cronologicamente(mut items: Vec<AudienciaPreorganizada>) -> Vec
 }
 
 fn es_encabezado_resumen_kpi_positivo(linea: &str) -> bool {
-    let norm = normalizar_texto_sin_tildes(linea)
+    let t = linea.trim();
+    if Regex::new(r"(?i)^porcentaje\s*\(\s*%\s*\)(?:\s*[:|]|$)")
+        .ok()
+        .is_some_and(|re| re.is_match(t))
+    {
+        return true;
+    }
+    let norm = normalizar_texto_sin_tildes(t)
         .to_lowercase()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
     Regex::new(
-        r"^(?:total(?:\s+de)?\s+(?:audiencias|diligencias|casos|registros)\b|indicador\s+procesal\b|cantidad\s+de\s+diligencias\b|porcentaje\s*(?:\(%\)|de\s+(?:audiencias|diligencias|cumplimiento|efectividad))\b|audiencias\s+realizadas\s+cumplidas\b|no\s+realizadas\s+por\s+(?:causa|otras\s+causas)\b|resumen\s+ejecutivo\b|conclusiones\s+y\s+diagnostico\b|prevalencia\s+de\s+obstaculos\b)",
+        r"^(?:total(?:\s+de)?\s+(?:audiencias|diligencias|casos|registros)\b|indicador\s+procesal\b|cantidad\s+de\s+diligencias\b|porcentaje\s+de\s+(?:audiencias|diligencias|cumplimiento|efectividad)\b|audiencias\s+realizadas\s+cumplidas\b|no\s+realizadas\s+por\s+(?:causa|otras\s+causas)\b|resumen\s+ejecutivo\b|conclusiones\s+y\s+diagnostico\b|prevalencia\s+de\s+obstaculos\b)",
     )
     .ok()
     .is_some_and(|re| re.is_match(&norm))
@@ -2244,15 +2254,30 @@ fn es_fila_resumen_sin_audiencia(texto: &str) -> bool {
     if !multi_con_caso && es_encabezado_resumen_kpi_positivo(t) {
         return true;
     }
+    let parece_tipo_audiencia = norm.contains("audiencia de")
+        || norm.contains("juicio oral")
+        || norm.contains("preparatoria")
+        || norm.contains("imputacion")
+        || norm.contains("acusacion")
+        || norm.contains("legalizacion")
+        || norm.contains("preacuerdo")
+        || norm.contains("principio de oportunidad")
+        || norm.contains("vencimiento de terminos");
+    if parece_tipo_audiencia {
+        return false;
+    }
+    let low_raw = t.to_lowercase();
     !t.contains('\n')
         && t.contains('|')
         && t.contains('%')
         && (norm.contains("indicador procesal")
             || norm.contains("cantidad de diligencias")
-            || norm.contains("porcentaje")
             || norm.contains("total de audiencias")
             || norm.contains("no realizadas por causa")
-            || norm.contains("no realizadas por otras causas"))
+            || norm.contains("no realizadas por otras causas")
+            || norm.contains("audiencias realizadas cumplidas")
+            || low_raw.contains("porcentaje (%)")
+            || low_raw.contains("porcentaje(%)"))
 }
 
 fn construir_lineas_digitos_ventana(texto_ventana: &str) -> (Vec<String>, Vec<String>) {
@@ -8969,6 +8994,10 @@ Legalización contra Persona Gamma el 20/11/2026 realizada";
         assert!(!es_fila_resumen_sin_audiencia(
             "Acusación contra Persona Alfa el 18 de noviembre de 2026 realizada\nSe acordó el porcentaje de rebaja de pena solicitado por la defensa."
         ));
+        assert!(!es_fila_resumen_sin_audiencia(
+            "Juicio oral | Persona Alfa | 18/11/2026 | Realizada | Se acordó porcentaje de rebaja del 30%"
+        ));
+        assert!(es_fila_resumen_sin_audiencia("Porcentaje (%): 42.1%"));
         assert!(es_fila_resumen_sin_audiencia("Total de audiencias del Juzgado 2: 3"));
     }
 
@@ -9026,11 +9055,14 @@ Legalización contra Persona Gamma el 20 de noviembre de 2026 realizada";
 
         let texto_prefijo = "\
 Audiencia de juicio oral pendiente de fijar fecha
+Se solicita confirmar disponibilidad para el 25/11/2026.
 Audiencia de acusación contra Persona Alfa el 18/11/2026 realizada
 Audiencia preparatoria contra Persona Beta el 19/11/2026 realizada
 Legalización contra Persona Gamma el 20/11/2026 realizada";
         let casos_pref = preorganizar_y_segmentar_casos_con_settings(texto_prefijo, None, None).await;
         assert_eq!(casos_pref.len(), 4, "La audiencia previa pendiente debe conservarse: {casos_pref:?}");
         assert!(casos_pref[0].texto_normalizado.contains("pendiente de fijar fecha"));
+        assert!(casos_pref[0].texto_normalizado.contains("25/11/2026"));
+        assert!(!casos_pref[1].texto_normalizado.contains("25/11/2026"));
     }
 }
