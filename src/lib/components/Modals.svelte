@@ -150,6 +150,7 @@
     infoActualizacion = null,
     abriendoTiendaLinux = false,
     onAbrirTiendaLinux = () => {},
+    onAbrirDescarga = () => {},
     onCopiarComandoActualizacion = () => {},
   } = $props();
 
@@ -1917,6 +1918,7 @@
         {infoActualizacion}
         {abriendoTiendaLinux}
         {onAbrirTiendaLinux}
+        {onAbrirDescarga}
         onCopiarComando={onCopiarComandoActualizacion}
         onCerrar={() => (modalActivo = null)}
       />

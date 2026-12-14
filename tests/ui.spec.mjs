@@ -386,6 +386,7 @@ function mockTauriInit(opts = {}) {
     masivoReevaluar: [],
     drive: [],
     abrirTiendaLinux: 0,
+    abrirUrlActualizacion: [],
   };
 
   window.__TAURI_INTERNALS__ = {
@@ -1962,6 +1963,7 @@ function mockTauriInit(opts = {}) {
               apk_nombre: null,
               apk_sha256: null,
               plataforma: "linux",
+              repo_fedora_configurado: true,
               tiene_tienda_linux: true,
               comando_actualizacion_linux: "sudo dnf upgrade --refresh",
             }
@@ -1969,6 +1971,9 @@ function mockTauriInit(opts = {}) {
         case "cmd_abrir_tienda_actualizaciones_linux":
           window.__LOKUS_TEST_CALLS__.abrirTiendaLinux += 1;
           return "Abriendo GNOME Software en la sección de actualizaciones...";
+        case "cmd_abrir_url_actualizacion":
+          window.__LOKUS_TEST_CALLS__.abrirUrlActualizacion.push(args.url);
+          return null;
         default:
           return null;
       }
@@ -4761,6 +4766,7 @@ test.describe("Lokus UI smoke checks", () => {
         apk_nombre: null,
         apk_sha256: null,
         plataforma: "linux",
+        repo_fedora_configurado: true,
         tiene_tienda_linux: true,
         comando_actualizacion_linux: "sudo dnf upgrade --refresh",
       },
@@ -4779,6 +4785,14 @@ test.describe("Lokus UI smoke checks", () => {
     await expect(dialogo).toContainText("v6.2.0");
     await expect(dialogo).toContainText("Actualización automática en Fedora GNOME y KDE.");
     await expect(dialogo).toContainText("sudo dnf upgrade --refresh");
+    await expect(dialogo.getByRole("button", { name: "Ver en GitHub" })).toBeVisible();
+
+    // Pulsar "Ver en GitHub" invoca apertura nativa desde Rust (no target="_blank")
+    await dialogo.getByRole("button", { name: "Ver en GitHub" }).click();
+    const urlsAbiertas = await page.evaluate(
+      () => window.__LOKUS_TEST_CALLS__.abrirUrlActualizacion
+    );
+    expect(urlsAbiertas).toEqual(["https://github.com/Trsitamskull/Lokus/releases/tag/v6.2.0"]);
 
     // Cerrar con "Más tarde" debe restaurar el foco al botón Actualizar
     await dialogo.getByRole("button", { name: "Más tarde" }).click();
@@ -4796,7 +4810,50 @@ test.describe("Lokus UI smoke checks", () => {
     expect(errors).toEqual([]);
   });
 
-  test("móvil 360x780 con botón Actualizar visible no desborda horizontalmente y abre el diálogo", async ({
+  test("Linux sin repo configurado ofrece descarga nativa en GitHub y guía para configurar Fedora", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    await page.addInitScript(mockTauriInit, {
+      actualizacionDisponible: {
+        version_actual: "6.1.0",
+        version_disponible: "6.2.0",
+        hay_actualizacion: true,
+        notas: "Nueva versión.",
+        url_release: "https://github.com/Trsitamskull/Lokus/releases/tag/v6.2.0",
+        apk_url: null,
+        apk_nombre: null,
+        apk_sha256: null,
+        plataforma: "linux",
+        repo_fedora_configurado: false,
+        tiene_tienda_linux: false,
+        comando_actualizacion_linux: null,
+      },
+    });
+    await page.goto("/");
+
+    await page.locator(".update-trigger-btn").click();
+    const dialogo = page.locator("dialog[open]");
+    await expect(dialogo).toBeVisible();
+    await expect(dialogo).toContainText("/etc/yum.repos.d/lokus.repo");
+    await expect(
+      dialogo.getByRole("button", { name: "Abrir actualizaciones del sistema" })
+    ).toHaveCount(0);
+
+    await dialogo.getByRole("button", { name: "Abrir página de descarga" }).click();
+    const urls = await page.evaluate(
+      () => window.__LOKUS_TEST_CALLS__.abrirUrlActualizacion
+    );
+    expect(urls).toEqual(["https://github.com/Trsitamskull/Lokus/releases/tag/v6.2.0"]);
+    expect(errors).toEqual([]);
+  });
+
+  test("móvil 360x780 con botón Actualizar visible mide 40x40, no desborda y abre GitHub vía puente Android", async ({
     page,
   }) => {
     const errors = [];
@@ -4817,14 +4874,30 @@ test.describe("Lokus UI smoke checks", () => {
         apk_nombre: "Lokus_6.2.0_android_arm64.apk",
         apk_sha256: null,
         plataforma: "android",
+        repo_fedora_configurado: false,
         tiene_tienda_linux: false,
         comando_actualizacion_linux: null,
       },
+    });
+    await page.addInitScript(() => {
+      window.__LOKUS_ANDROID_EXTERNAL_URLS__ = [];
+      window.LokusAndroid = {
+        isAvailable: () => true,
+        openExternalAuthUrl: (url) => {
+          window.__LOKUS_ANDROID_EXTERNAL_URLS__.push(url);
+          return true;
+        },
+      };
     });
     await page.goto("/");
 
     const btnActualizar = page.locator(".update-trigger-btn");
     await expect(btnActualizar).toBeVisible();
+
+    const box = await btnActualizar.boundingBox();
+    expect(box).not.toBeNull();
+    expect(Math.round(box.width)).toBe(40);
+    expect(Math.round(box.height)).toBe(40);
 
     const mobileOverflow = await page.evaluate(
       () => document.documentElement.scrollWidth > window.innerWidth
@@ -4835,7 +4908,13 @@ test.describe("Lokus UI smoke checks", () => {
     const dialogo = page.locator("dialog[open]");
     await expect(dialogo).toBeVisible();
     await expect(dialogo).toContainText("v6.2.0");
-    await expect(dialogo.getByRole("link", { name: "Ver descarga en GitHub" })).toBeVisible();
+
+    const btnGitHub = dialogo.getByRole("button", { name: "Ver descarga en GitHub" });
+    await expect(btnGitHub).toBeVisible();
+    await btnGitHub.click();
+
+    const opened = await page.evaluate(() => window.__LOKUS_ANDROID_EXTERNAL_URLS__);
+    expect(opened).toEqual(["https://github.com/Trsitamskull/Lokus/releases/tag/v6.2.0"]);
 
     expect(errors).toEqual([]);
   });

@@ -926,6 +926,11 @@ fn cmd_abrir_tienda_actualizaciones_linux() -> Result<String, String> {
     actualizaciones::abrir_tienda_actualizaciones_linux()
 }
 
+#[tauri::command]
+fn cmd_abrir_url_actualizacion(url: String) -> Result<(), String> {
+    actualizaciones::abrir_url_actualizacion(&url)
+}
+
 #[cfg(not(mobile))]
 static CIERRE_SYNC_EN_CURSO: AtomicBool = AtomicBool::new(false);
 
@@ -1066,6 +1071,7 @@ pub fn run() {
             cmd_limpiar_lote_masivo,
             cmd_verificar_actualizacion,
             cmd_abrir_tienda_actualizaciones_linux,
+            cmd_abrir_url_actualizacion,
         ])
         .run(tauri::generate_context!())
         .expect("error al ejecutar la aplicación Tauri");

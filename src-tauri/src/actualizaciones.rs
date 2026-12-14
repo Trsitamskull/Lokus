@@ -22,6 +22,7 @@ pub struct InfoActualizacion {
     pub apk_nombre: Option<String>,
     pub apk_sha256: Option<String>,
     pub plataforma: String,
+    pub repo_fedora_configurado: bool,
     pub tiene_tienda_linux: bool,
     pub comando_actualizacion_linux: Option<String>,
 }
@@ -167,6 +168,7 @@ pub fn parsear_release_github_json(
     version_actual: &str,
     plataforma: &str,
     tiene_tienda_linux: bool,
+    repo_fedora_configurado: bool,
 ) -> Result<(InfoActualizacion, Option<String>), String> {
     let dto: GithubReleaseDto = serde_json::from_str(raw_json)
         .map_err(|e| format!("No se pudo leer la respuesta de GitHub Releases: {}", e))?;
@@ -230,7 +232,9 @@ pub fn parsear_release_github_json(
         None => (None, None),
     };
 
-    let comando_actualizacion_linux = if plataforma == "linux" {
+    let es_linux = plataforma == "linux";
+    let repo_configurado_efectivo = es_linux && repo_fedora_configurado;
+    let comando_actualizacion_linux = if repo_configurado_efectivo {
         Some(FEDORA_DNF_UPGRADE_CMD.to_string())
     } else {
         None
@@ -246,7 +250,8 @@ pub fn parsear_release_github_json(
         apk_nombre,
         apk_sha256: None,
         plataforma: plataforma.to_string(),
-        tiene_tienda_linux,
+        repo_fedora_configurado: repo_configurado_efectivo,
+        tiene_tienda_linux: repo_configurado_efectivo && tiene_tienda_linux,
         comando_actualizacion_linux,
     };
 
@@ -328,6 +333,53 @@ fn hay_tienda_linux_instalada() -> bool {
     false
 }
 
+pub fn repo_fedora_configurado_en(ruta_repo: &Path) -> bool {
+    let Ok(contenido) = std::fs::read_to_string(ruta_repo) else {
+        return false;
+    };
+    let mut contiene_url_oficial = false;
+    for linea in contenido.lines() {
+        let trimmed = linea.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let compacta: String = trimmed
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if compacta == "enabled=0" {
+            return false;
+        }
+        if compacta.contains("trsitamskull.github.io/lokus") {
+            contiene_url_oficial = true;
+        }
+    }
+    contiene_url_oficial
+}
+
+pub fn validar_url_release_oficial(url: &str) -> Result<String, String> {
+    let limpia = url.trim();
+    if !limpia.starts_with(GITHUB_REPO_WEB_PREFIX) {
+        return Err(
+            "La dirección de descarga no corresponde al repositorio oficial de Lokus."
+                .to_string(),
+        );
+    }
+    if limpia
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\'' || c == '"')
+    {
+        return Err("La dirección de descarga contiene caracteres no permitidos.".to_string());
+    }
+    Ok(limpia.to_string())
+}
+
+pub fn abrir_url_actualizacion(url: &str) -> Result<(), String> {
+    let url_limpia = validar_url_release_oficial(url)?;
+    crate::sync_drive::abrir_url_en_navegador_sistema(&url_limpia, "para abrir la página de descarga")
+}
+
 pub fn abrir_tienda_actualizaciones_linux() -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
@@ -400,11 +452,17 @@ pub async fn verificar_actualizacion() -> Result<InfoActualizacion, String> {
         .map_err(|e| format!("No se pudo leer la respuesta de GitHub: {}", e))?;
 
     let plataforma = plataforma_actual();
+    let repo_fedora = if plataforma == "linux" {
+        repo_fedora_configurado_en(Path::new("/etc/yum.repos.d/lokus.repo"))
+    } else {
+        false
+    };
     let (mut info, url_checksums) = parsear_release_github_json(
         &raw_json,
         VERSION_ACTUAL,
         plataforma,
         hay_tienda_linux_instalada(),
+        repo_fedora,
     )?;
 
     if info.hay_actualizacion && info.plataforma == "android" {
@@ -468,9 +526,10 @@ mod tests {
             ]
         }"#;
 
-        let (info, chk) = parsear_release_github_json(json, "6.1.0", "android", false)
+        let (info, chk) = parsear_release_github_json(json, "6.1.0", "android", false, false)
             .expect("JSON válido debe parsearse");
         assert!(info.hay_actualizacion);
+        assert!(!info.repo_fedora_configurado);
         assert_eq!(info.version_actual, "6.1.0");
         assert_eq!(info.version_disponible, "6.2.0");
         assert_eq!(
@@ -499,9 +558,11 @@ mod tests {
             "prerelease": false,
             "assets": []
         }"#;
-        let (info_draft, _) = parsear_release_github_json(draft_json, "6.1.0", "linux", true)
+        let (info_draft, _) = parsear_release_github_json(draft_json, "6.1.0", "linux", true, true)
             .expect("JSON draft debe parsearse");
         assert!(!info_draft.hay_actualizacion);
+        assert!(info_draft.repo_fedora_configurado);
+        assert!(info_draft.tiene_tienda_linux);
         assert_eq!(info_draft.url_release, RELEASES_WEB_URL);
         assert_eq!(
             info_draft.comando_actualizacion_linux.as_deref(),
@@ -515,9 +576,12 @@ mod tests {
             "prerelease": true,
             "assets": []
         }"#;
-        let (info_pre, _) = parsear_release_github_json(pre_json, "6.1.0", "linux", true)
+        let (info_pre, _) = parsear_release_github_json(pre_json, "6.1.0", "linux", true, false)
             .expect("JSON prerelease debe parsearse");
         assert!(!info_pre.hay_actualizacion);
+        assert!(!info_pre.repo_fedora_configurado);
+        assert!(!info_pre.tiene_tienda_linux);
+        assert_eq!(info_pre.comando_actualizacion_linux, None);
     }
 
     #[test]
@@ -586,5 +650,56 @@ mod tests {
         assert_eq!(detectado.map(|(n, _, _)| n), Some("gnome-software"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_repo_fedora_configurado_en() {
+        let base = std::env::temp_dir().join(format!(
+            "lokus_test_repo_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).expect("crear dir temporal");
+
+        let ausente = base.join("no_existe.repo");
+        assert!(!repo_fedora_configurado_en(&ausente));
+
+        let valido = base.join("valido.repo");
+        std::fs::write(
+            &valido,
+            "[lokus]\nbaseurl=https://trsitamskull.github.io/Lokus/rpm\nenabled = 1\n",
+        )
+        .expect("escribir repo válido");
+        assert!(repo_fedora_configurado_en(&valido));
+
+        let deshabilitado = base.join("deshabilitado.repo");
+        std::fs::write(
+            &deshabilitado,
+            "[lokus]\nbaseurl=https://trsitamskull.github.io/Lokus/rpm\nenabled = 0\n",
+        )
+        .expect("escribir repo deshabilitado");
+        assert!(!repo_fedora_configurado_en(&deshabilitado));
+
+        let ajeno = base.join("ajeno.repo");
+        std::fs::write(&ajeno, "[otro]\nbaseurl=https://example.com/rpm\nenabled=1\n")
+            .expect("escribir repo ajeno");
+        assert!(!repo_fedora_configurado_en(&ajeno));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_validar_url_release_oficial() {
+        assert_eq!(
+            validar_url_release_oficial(" https://github.com/Trsitamskull/Lokus/releases/tag/v6.2.0 ")
+                .as_deref(),
+            Ok("https://github.com/Trsitamskull/Lokus/releases/tag/v6.2.0")
+        );
+        assert!(validar_url_release_oficial("https://evil.example.com/Trsitamskull/Lokus").is_err());
+        assert!(validar_url_release_oficial("https://github.com/Trsitamskull/Lokus/a b").is_err());
+        assert!(validar_url_release_oficial("https://github.com/Trsitamskull/Lokus/'test'").is_err());
     }
 }

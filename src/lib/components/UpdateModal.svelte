@@ -10,11 +10,14 @@
 
   const RELEASES_FALLBACK_URL = "https://github.com/Trsitamskull/Lokus/releases/latest";
   const GITHUB_REPO_PREFIX = "https://github.com/Trsitamskull/Lokus/";
+  const FEDORA_REPO_SETUP_CMD =
+    "sudo curl -fsSL https://trsitamskull.github.io/Lokus/lokus.repo -o /etc/yum.repos.d/lokus.repo";
 
   let {
     infoActualizacion,
     abriendoTiendaLinux = false,
     onAbrirTiendaLinux = () => {},
+    onAbrirDescarga = () => {},
     onCopiarComando = () => {},
     onCerrar = () => {},
   } = $props();
@@ -25,11 +28,17 @@
   }
 
   let urlDescarga = $derived(urlReleaseSegura(infoActualizacion?.url_release));
+  let esLinux = $derived(infoActualizacion?.plataforma === "linux");
+  let esAndroid = $derived(infoActualizacion?.plataforma === "android");
+  let repoFedoraActivo = $derived(
+    esLinux && Boolean(infoActualizacion?.repo_fedora_configurado)
+  );
+  let puedeAbrirTiendaLinux = $derived(
+    repoFedoraActivo && Boolean(infoActualizacion?.tiene_tienda_linux)
+  );
   let comandoLinux = $derived(
     String(infoActualizacion?.comando_actualizacion_linux || "sudo dnf upgrade --refresh")
   );
-  let esLinux = $derived(infoActualizacion?.plataforma === "linux");
-  let esAndroid = $derived(infoActualizacion?.plataforma === "android");
 </script>
 
 <div class="modal-header">
@@ -65,9 +74,9 @@
     </div>
   {/if}
 
-  {#if esLinux}
+  {#if repoFedoraActivo}
     <p class="update-hint">
-      En Fedora, las actualizaciones de Lokus se instalan desde la tienda de software del sistema (GNOME Software o KDE Discover) o con el comando de actualización de Fedora:
+      El repositorio oficial de Lokus está configurado en este equipo Fedora. Puedes actualizar desde GNOME Software / KDE Discover o ejecutando este comando:
     </p>
     <div class="update-cmd-row">
       <code class="update-cmd-code">{comandoLinux}</code>
@@ -82,9 +91,26 @@
         <span>Copiar</span>
       </button>
     </div>
+  {:else if esLinux}
+    <p class="update-hint">
+      Parece que esta copia en Linux se instaló manualmente. Descarga la nueva versión desde GitHub o activa una única vez el repositorio de Fedora para que el sistema actualice Lokus automáticamente:
+    </p>
+    <div class="update-cmd-row">
+      <code class="update-cmd-code">{FEDORA_REPO_SETUP_CMD}</code>
+      <button
+        type="button"
+        class="btn btn-subtle update-copy-btn"
+        onclick={() => onCopiarComando(FEDORA_REPO_SETUP_CMD)}
+        title="Copiar comando"
+        aria-label="Copiar comando de configuración de repositorio"
+      >
+        <Copy size={14} />
+        <span>Copiar</span>
+      </button>
+    </div>
   {:else if esAndroid}
     <p class="update-hint">
-      Ya está lista la nueva versión de Lokus para tu teléfono Android. Puedes descargar el instalador directamente desde la página oficial de versiones mientras se habilita la instalación directa en un toque.
+      Ya está lista la nueva versión de Lokus para tu teléfono Android. Puedes abrir la página oficial de versiones para descargar el instalador.
     </p>
   {:else}
     <p class="update-hint">
@@ -98,7 +124,15 @@
     Más tarde
   </button>
 
-  {#if esLinux && infoActualizacion.tiene_tienda_linux}
+  {#if puedeAbrirTiendaLinux}
+    <button
+      type="button"
+      class="btn btn-subtle"
+      onclick={() => onAbrirDescarga(urlDescarga)}
+    >
+      <ExternalLink size={14} />
+      <span>Ver en GitHub</span>
+    </button>
     <button
       type="button"
       class="btn btn-solid"
@@ -111,14 +145,13 @@
       </span>
     </button>
   {:else}
-    <a
-      href={urlDescarga}
-      target="_blank"
-      rel="noopener noreferrer"
-      class="btn btn-solid update-link-btn"
+    <button
+      type="button"
+      class="btn btn-solid"
+      onclick={() => onAbrirDescarga(urlDescarga)}
     >
       <ExternalLink size={14} />
       <span>{esAndroid ? "Ver descarga en GitHub" : "Abrir página de descarga"}</span>
-    </a>
+    </button>
   {/if}
 </div>

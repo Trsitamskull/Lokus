@@ -3100,6 +3100,31 @@
     }
   }
 
+  async function abrirDescargaActualizacion(url) {
+    const raw = String(url || "").trim();
+    const urlSegura = raw.startsWith("https://github.com/Trsitamskull/Lokus/")
+      ? raw
+      : "https://github.com/Trsitamskull/Lokus/releases/latest";
+
+    const puente = obtenerPuenteAndroid();
+    if (typeof puente?.openExternalAuthUrl === "function") {
+      const abrio = puente.openExternalAuthUrl(urlSegura);
+      if (abrio) {
+        mostrarToast("Abriendo página oficial de descarga en el navegador...", "info", 4000);
+      } else {
+        mostrarToast("No se pudo abrir el navegador en este teléfono.", "error", 5000);
+      }
+      return;
+    }
+
+    try {
+      await invoke("cmd_abrir_url_actualizacion", { url: urlSegura });
+      mostrarToast("Abriendo página oficial de descarga en el navegador...", "info", 4000);
+    } catch (e) {
+      mostrarToast(String(e), "error", 5500);
+    }
+  }
+
   onMount(async () => {
     try {
       sidebarColapsada = localStorage.getItem("sidebar-collapsed") === "true";
@@ -3644,6 +3669,7 @@
   {infoActualizacion}
   {abriendoTiendaLinux}
   onAbrirTiendaLinux={abrirTiendaActualizacionesLinux}
+  onAbrirDescarga={abrirDescargaActualizacion}
   onCopiarComandoActualizacion={copiarComandoActualizacion}
 />
 
