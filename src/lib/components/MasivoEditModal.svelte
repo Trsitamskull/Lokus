@@ -54,6 +54,13 @@
   let horaResetTick = $state(0);
   let timePickerEl = $state(null);
   let intentoEnviar = $state(false);
+  let tieneFuenteDistintaModal = $derived(
+    Boolean(
+      caso?.fuente_documento &&
+        caso.fuente_documento.trim() &&
+        caso.fuente_documento.trim() !== String(caso?.texto_original || "").trim()
+    )
+  );
 
   let errorFecha = $derived.by(() => {
     if (!(fechaTouched || intentoEnviar)) return "";
@@ -300,8 +307,16 @@
 
     <div class="modal-body scroller">
       <div class="masivo-modal-origin">
-        <span class="masivo-orig-label">Texto original del documento</span>
+        <span class="masivo-orig-label">
+          {tieneFuenteDistintaModal ? "Texto organizado por IA" : "Texto original del documento"}
+        </span>
         <p class="masivo-orig-text">{caso.texto_original}</p>
+        {#if tieneFuenteDistintaModal}
+          <details class="masivo-raw-details">
+            <summary>Ver extracto original del documento</summary>
+            <p class="masivo-raw-text">{caso.fuente_documento}</p>
+          </details>
+        {/if}
         {#if caso.pregunta_falta_info}
           <p class="masivo-missing-note">
             <HelpCircle size={13} />

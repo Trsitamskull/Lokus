@@ -5476,6 +5476,29 @@ dialog.modal-overflow-visible .modal-footer {
   transition: width 0.2s ease;
 }
 
+.masivo-progress-fill.is-indeterminate {
+  width: 38%;
+  animation: masivo-indeterminate 1.35s ease-in-out infinite;
+}
+
+@keyframes masivo-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .masivo-progress-fill.is-indeterminate {
+    width: 100%;
+    animation: none;
+    transform: none;
+    opacity: 0.55;
+  }
+}
+
 .masivo-subtabs-bar {
   display: flex;
   flex-wrap: wrap;
@@ -5857,6 +5880,31 @@ dialog.modal-overflow-visible .modal-footer {
   line-height: 1.4;
   white-space: pre-wrap;
   max-height: 240px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.masivo-raw-details {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-hairline);
+}
+
+.masivo-raw-details > summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-primary);
+  user-select: none;
+}
+
+.masivo-raw-text {
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+  white-space: pre-wrap;
+  max-height: 180px;
   overflow-y: auto;
   overflow-wrap: anywhere;
 }

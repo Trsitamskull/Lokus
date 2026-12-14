@@ -107,6 +107,8 @@
   let loteMasivo = $state(null);
   let capacidadPlanilla = $state(null);
   let procesandoMasivo = $state(false);
+  let mensajePreparacionMasivo = $state("");
+  let progresoPreparacionMasivo = $state(null);
   let loteMasivoPendientes = $derived(
     (loteMasivo?.casos ?? []).filter(
       (c) => c.estado === "por_revisar" || c.estado === "falta_info"
@@ -2249,6 +2251,8 @@
   }) {
     if (procesandoMasivo) return;
     procesandoMasivo = true;
+    mensajePreparacionMasivo = "Organizando audiencias del documento con IA...";
+    progresoPreparacionMasivo = null;
     try {
       loteMasivo = await invoke("cmd_preparar_lote_masivo", {
         archivoDestino,
@@ -2257,6 +2261,8 @@
         archivoB64,
         archivos,
       });
+      mensajePreparacionMasivo = "";
+      progresoPreparacionMasivo = null;
       await cargarCapacidadPlanilla(archivoDestino);
       loteMasivo = await invoke("cmd_procesar_lote_masivo");
       mostrarToast(
@@ -2267,6 +2273,8 @@
     } catch (e) {
       mostrarToast(`Error procesando lote: ${e}`, "error", 4500);
     } finally {
+      mensajePreparacionMasivo = "";
+      progresoPreparacionMasivo = null;
       procesandoMasivo = false;
     }
   }
@@ -3057,6 +3065,17 @@
     cargarLoteMasivoActivo();
     if (typeof window !== "undefined" && typeof window.__TAURI_INTERNALS__?.transformCallback === "function") {
       try {
+        tauriListen("masivo://preparacion", (event) => {
+          const p = event?.payload;
+          if (p) {
+            mensajePreparacionMasivo =
+              p.mensaje || "Organizando audiencias del documento con IA...";
+            progresoPreparacionMasivo = {
+              bloque_actual: p.bloque_actual ?? 0,
+              total_bloques: p.total_bloques ?? 0,
+            };
+          }
+        });
         tauriListen("masivo://progreso", (event) => {
           const p = event?.payload;
           if (p && loteMasivo && p.lote_id === loteMasivo.id) {
@@ -3407,6 +3426,8 @@
           lote={loteMasivo}
           {capacidadPlanilla}
           procesando={procesandoMasivo}
+          mensajePreparacion={mensajePreparacionMasivo}
+          progresoPreparacion={progresoPreparacionMasivo}
           onCambiarArchivoDestino={cargarCapacidadPlanilla}
           onPrepararYProcesar={prepararYProcesarMasivo}
           onEnviarCaso={enviarCasoMasivo}

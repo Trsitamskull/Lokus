@@ -4,6 +4,111 @@
 
 ---
 
+## `2026-12-14` (sexta ronda PR #26) — Etiquetas repetidas completas, continuaciones en párrafos y protección de `Procesado:` con juzgado (`feat/preorganizacion-masivo-ia`)
+- **Segmentación determinista por párrafos (`src-tauri/src/masivo.rs`):**
+  - Extraído `es_cuerpo_audiencia_completa` como criterio compartido entre `es_parrafo_independiente_para_segmentar` y `segmentar_por_parrafos_judiciales`.
+  - Cuando todas las líneas etiquetadas no-fecha comparten una única etiqueta repetida de cabecera completa (`Audiencia:`, `Juzgado:`, `Despacho:` o `Despacho judicial:`) y cada una describe una audiencia completa (`>= 3`), `segmentar_por_parrafos_judiciales` las separa en casos individuales mientras mantiene bloqueadas las fichas con etiquetas mixtas (`Audiencia:` + `Juzgado:` + `Observaciones:`).
+  - Cada segmento agrupado en `segmentar_por_parrafos_judiciales` conserva las líneas de continuación posteriores a cada caso (`indices_inicio[pos]..fin`, incluidas líneas `Fecha: ... reprogramada`) unidas con `"\n"`. Antes de agrupar solo se excluyen líneas que cumplen el patrón positivo estricto `es_linea_total_resumen_estricto` (conservando observaciones legítimas como `"porcentaje de rebaja"` y excluyendo totales como `"Total de audiencias: 3"` o `"Total de audiencias del Juzgado 2: 3"`).
+  - Limitaciones conocidas (pendientes para un PR posterior): (1) cualquier línea anterior al primer caso `indices_inicio[0]` (no solo encabezados `Fecha:`/`Día:`, por ejemplo `Defensor asignado: ...`) queda omitida en esta ruta de agrupación —pérdida de contexto previo, no de audiencias—; y (2) la separación exige `indices_inicio.len() * 2 >= lineas_no_vacias.len()`.
+  - `es_cabecera_sujeto_solo` deja de excluir `juzgado`/`despacho` para proteger cabeceras `Procesado: ... - Juzgado ...` sin radicado ni resultado cuando anteceden a líneas judiciales.
+- **Verificación:** `cargo test --manifest-path src-tauri/Cargo.toml --offline`: **`204` unitarias + `8` integración = `212` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]`).
+
+---
+
+## `2026-12-14` (quinta ronda PR #26) — Fichas etiquetadas, encabezado compartido y desambiguación documental de fuentes (`feat/preorganizacion-masivo-ia`)
+- **Segmentación de fichas vs encabezados compartidos (`src-tauri/src/masivo.rs`):**
+  - Añadidos `etiqueta_campo_ficha` (evalúa el prefijo antes de `:` sin perder el separador al normalizar), `es_encabezado_fecha_etiquetado`, `es_campo_ficha_etiquetado`, `es_cabecera_sujeto_solo` y `es_cabecera_radicado_ficha` (protege cabeceras `Radicado:` o `Procesado:` incluso con juzgado acompañante cuando no contienen audiencia+resultado, sin bloquear párrafos narrativos completos que inician con `Procesado:` o `J2PCA, usuario:`).
+  - `es_parrafo_independiente_para_segmentar` admite también párrafos completos sin radicado ni despacho cuando combinan tipo de audiencia y resultado (`(tiene_audiencia && tiene_resultado)`).
+  - `segmentar_por_parrafos_judiciales` distingue encabezados compartidos `Fecha:`/`Día:` seguidos de audiencias independientes respecto de fichas con campos internos, manteniendo además intacto `test_segmentacion_archivos_reales_carpeta_masivo` sobre `INFORME OCT - NOV 2026.docx`.
+- **Desambiguación de fuentes con mismo CUI y fecha sin hora (`src-tauri/src/masivo.rs`):**
+  - Añadido `desambiguar_candidatos_fuente` dentro de `buscar_segmento_fuente_para_item`: cuando existen múltiples filas compatibles (mismo CUI y fecha sin hora), prioriza coincidencia única de `fuente_literal` o desempate único por tokens del texto normalizado, y devuelve `None` si persiste empate. Ese `None` solo evita la asignación del selector; el saneador puede seguir asignando la primera fila que contiene la cita literal.
+- **Verificación y pruebas de regresión:** `cargo test --manifest-path src-tauri/Cargo.toml --offline`: **`204` unitarias + `8` integración = `212` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]`).
+
+---
+
+## `2026-12-14` (cuarta ronda PR #26) — Preservación de fichas multilínea en `segmentar_por_parrafos_judiciales` (`feat/preorganizacion-masivo-ia`)
+- **Segmentación determinista sin fragmentación de fichas (`src-tauri/src/masivo.rs`):**
+  - Extraídos los helpers de detección de campos de ficha y cabeceras de radicado (compartidos con `es_linea_inicio_caso_independiente`).
+  - `segmentar_por_parrafos_judiciales` evita dividir bloques con campos de ficha o cabeceras de radicado sin resultado en líneas sueltas, delegando los listados multificha a `segmentar_por_encabezados_o_radicados`, mientras `parece_parrafo_caso_judicial` mantiene el reconocimiento de notas breves para recuperación y resumen.
+  - Añadida prueba de regresión `test_ficha_multilinea_no_se_divide_en_multiples_casos`.
+- **Verificación:** `cargo test --manifest-path src-tauri/Cargo.toml --offline`: **`203` unitarias + `8` integración = `211` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]`).
+
+---
+
+## `2026-12-14` (tercera ronda PR #26) — Anonimización de pruebas, filtro de comunicaciones con estado explícito y desambiguación estricta (`feat/preorganizacion-masivo-ia`)
+- **Privacidad y filtro de comunicaciones (`src-tauri/src/masivo.rs`):**
+  - Anonimizados todos los nombres, CUIs, cédulas, teléfonos y frases sensibles en las pruebas unitarias con texto en línea de `masivo.rs`; las pruebas en vivo con API usan `#[ignore]` y las pruebas de segmentación local solo leen `Archivos_reales_para_entrenamiento_masivo/` condicionalmente si la carpeta existe en el equipo.
+  - `es_gestion_contacto_sin_audiencia` prioriza estados explícitos (`Estado: SI/NO`, `Realizada: SI/NO` o `clasificar_realizacion_texto`) antes de palabras de comunicación (`WhatsApp`, `teléfono`, `apagado`), evitando descartar audiencias reales con observaciones de contacto.
+  - `es_fila_resumen_sin_audiencia` excluye falsos positivos por `%` en notas breves con señales judiciales (`parece_parrafo_caso_judicial` / `clasificar_realizacion_texto`), manteniendo la vía sin credenciales intacta para notas de audiencias con porcentaje.
+- **Parser, fechas/horas, concurrencia y recuperación (`ai.rs`, `config.rs`, `masivo.rs`):**
+  - `parsear_audiencias_preorganizadas_json` devuelve `Err` cuando `audiencias` es un array no vacío pero ningún elemento sobrevive al parseo/filtro (reservando `Ok([])` exclusivamente para `{"audiencias": []}`).
+  - `CONFIG_IO_LOCK` (`config.rs`) serializa lecturas con migración (`cargar_settings_en`) y escrituras atómicas (`guardar_settings_en`) para evitar condiciones de carrera sobre `settings.json`.
+  - `anio_es_parte_de_radicado` impide confundir prefijos de radicado (`2024-00123`) con años explícitos; `extraer_todas_horas_24` soporta minutos de un dígito tras `:` (`2:5 pm` -> `14:05`) sin leer minutos como horas independientes.
+  - `recuperar_audiencias_omitidas_de_ventana` añade **Pasada `1a-bis`** (anclaje documental exacto y único cuando falta hora), exige unicidad de candidato compatible (`<= 1`) en Pasadas `1b`, `1c` y `2` cuando falta hora o hay varias filas compatibles, conserva notas breves judiciales sin CUI/fecha cuando el LLM las reescribe sin anclaje, y `clave_dedup_preorganizada` incluye `fuente_literal` para no colapsar registros distintos.
+- **Verificación (`cargo test`, UI y suites auxiliares):** `cargo test --manifest-path src-tauri/Cargo.toml --offline`: **`202` unitarias + `8` integración = `210` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]`), `check_suite.mjs` (`84/84`), `configure-android.mjs --check` (`OK`), `npm run build`, `audit_ui.py` (`18` base/`0` nuevas) y `npm run test:ui` (`27/27`).
+
+---
+
+## `2026-12-14` (segunda ronda PR #26) — Blindajes de seguridad, anclaje documental y cobertura tras revisión de CodeRabbit (`feat/preorganizacion-masivo-ia`)
+- **Backend y pruebas Rust (`ai.rs`, `config.rs`, `masivo.rs`):**
+  - `formatear_error_red` reporta el timeout real aplicado (`45s` o `90s`); `parsear_audiencias_preorganizadas_json` devuelve `Err` si falta el array `audiencias` en lugar de tratar `{}` como lista vacía.
+  - `guardar_settings_en` en Unix abre archivos temporales con `create_new(true)` y modo `0o600` (CWE-732), verificando permisos y persistencia real al normalizar catálogos en `config::tests`.
+  - `extraer_todas_fechas_iso_explicita` añade patrón mes-día-año y `extraer_todas_dia_mes_sin_anio` ignora fechas seguidas de año explícito (ej. `"29 de febrero de 2027"` no cae al año bisiesto de referencia).
+  - `normalizar_fecha_hora_item_con_referencia` conserva la fecha elegida en fuentes multifecha; `validar_y_sanear_preorganizadas` descarta narraciones no anclables al documento (`!fuente_usable`) y `resolver_items_ventana_preorganizacion` activa respaldo filtrando también `es_gestion_contacto_sin_audiencia`.
+  - `extraer_todas_horas_24` normaliza `"10 a. m."`/`"2 p. m."` sin minutos; `recuperar_audiencias_omitidas_de_ventana` rechaza horas discrepantes o ambiguas en Pasadas `1b`/`1c` cuando ambas tienen CUI único y fecha, evita cruzar horas conocidas en Pasada `2` y exige coincidencia de radicado corto cuando ambos lados lo incluyen en Pasada `3`.
+- **UI E2E y verificación (`tests/ui.spec.mjs`):** eliminada carrera temporal de `450 ms` en `PREPARACION_LENTA` mediante promesa controlada (`__LOKUS_RESOLVE_PREPARACION__`).
+  - `cargo test --manifest-path src-tauri/Cargo.toml --offline`: **`202` unitarias + `8` integración = `210` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]` en vivo).
+  - Frontend y suites auxiliares: `npm run build` (`20.01s`), `audit_ui.py` (`18` base / `0` nuevas), `npm run test:ui` (`27/27`), `check_suite.mjs` (`84/84`) y `configure-android.mjs --check` (`OK`).
+
+---
+
+## `2026-12-14` — Resolución de revisiones PR #26, orden consecutivo del documento, contraste real en vivo y verificación visual UI (rama `feat/preorganizacion-masivo-ia`)
+- **Enfoque consecutivo según documento original en Procesos Masivos (`ai.rs`, `masivo.rs`, `App.svelte`, `ProcesosMasivosView.svelte`, `tests/ui.spec.mjs`):**
+  - Prompt de Etapa 1 (`SYSTEM_PROMPT_PREORGANIZACION_MASIVO`, `preorganizar_bloque_masivo_con_llm_con_settings`), `preorganizar_y_segmentar_casos_con_settings`, `preparar_lote_masivo_con_app_en` y `ordenar_y_contar_lote` preservan estrictamente el **orden de aparición en el documento original** (`indice` consecutivo `0..N`) sin reordenar cronológicamente ni por confianza descendente.
+  - `ProcesosMasivosView.svelte` ordena las 4 bandejas (`Por revisar`, `Duplicados`, `Falta información`, `Recién enviados`) por `(a.indice ?? 0) - (b.indice ?? 0)` eliminando saltos visuales; `src/App.svelte` unifica el mensaje `"Organizando audiencias del documento con IA..."`.
+- **Correcciones derivadas del contraste directo contra los 17 documentos reales (incluyendo `Heyner.docx`) (`masivo.rs`, `ai.rs`):**
+  - **CUI real vs cédulas/teléfonos (`>= 15` dígitos) y cruces entre procesos:** `cuis_largos_de_texto`, `radicado_valido_en_ventana`, `texto_tiene_cui_alucinado` y `tiene_senales_audiencias_reales` exigen `>= 15` dígitos; `recortar_antes_de_cruce_otra_audiencia` + `cuis_principales_de_item` aíslan el radicado principal antes de `"porque estaba en..."` o `"Como observación"` evitando duplicar o revertir audiencias con cruce del mismo día.
+  - **Reprogramaciones en observaciones, encabezados y gestiones administrativas:** `recortar_antes_de_observacion` excluye fechas futuras tras `Obs:`, `Reprogramad[ao]`, `se/la reprograma`, `fija el día`, `se fijó para`, `será presentado` o `para verificación` (sin truncar documentos cuyo título empiece por palabra clave, y con respaldo en `extraer_fecha_hora_orden_fallback`); `es_encabezado_fecha_seccion` bloquea frases de reprogramación/gestión como `"SE REPROGRAMO PARA EL 20 ENERO 2027"`; `SYSTEM_PROMPT_PREORGANIZACION_MASIVO`, `es_fila_resumen_sin_audiencia` y `es_gestion_contacto_sin_audiencia` filtran resúmenes KPI y gestiones puras de WhatsApp/correo/incapacidad sin audiencia celebrada o fracasada.
+  - **Formatos reales de hora/fecha, multifechas, radicados cortos y bloques (`<= 5000` chars):** soporte para `2.00 PM`, `2:00.p.m`, `8: am`, `8: 00 a.m`, `2:30 P. M.`, `10,30 de la mañana`, `O5 DE NOVIEMBRE` (`O` inicial), actas `VEINTIUNO (21) DE OCTUBRE ... (2.026)` y orden regex de 2 dígitos antes de 1 dígito (`noviembre 17` sin truncar a `01`); herencia de fecha compacta `NOVIEMBRE 6.-` en `segmentar_ventana_determinista_con_fechas`; emparejamiento por radicados cortos (`6..14` dígitos) + fecha principal antes de fechas secundarias en `buscar_segmento_fuente_para_item` y `recuperar_audiencias_omitidas_de_ventana`; ventanas de `<= 5000` chars con `Semaphore::new(4)`; y tolerancia en `clasificar_realizacion_texto` para audiencias instaladas luego suspendidas.
+- **Blindajes de revisores PR #26 (Greptile + CodeRabbit), `config.rs` y accesibilidad:**
+  - Validación estricta de calendario con `NaiveDate::from_ymd_opt`, preservación de día/mes propio heredando `Año: YYYY`, cruce enero/diciembre y respeto a `Año: YYYY` en `expandir_abreviaciones_y_compacto_en_fecha`, `<FUENTE_DOCUMENTAL>` en autoverificación selectiva, offsets UTF-8 seguros (`construir_mapa_digitos_texto` + `avanzar_cursor_utf8`), `o3-mini` preservado en `normalizar_modelo_openai`, escritura atómica con temporal único + `sync_all()` sin mutar modelo del proveedor inactivo en `config.rs`, `TempStressDir` en tests en vivo y `@media (prefers-reduced-motion: reduce)` verificado en Chromium.
+- **Verificación completa ejecutada:**
+  - `cargo test --manifest-path src-tauri/Cargo.toml --offline`: **`200` unitarias + `8` integración = `208` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]` omitidas en corrida normal).
+  - Pruebas en vivo contra documentos reales con API real: `test_live_preorganizacion_relacion_cronologica_docx` (**`45/45` casos** en formato narrativo con `has_fuente_doc=true` y Etapa 2 ok) y `test_live_preorganizacion_todos_archivos_reales` (**17/17 archivos reales**: `6/6` actas PDF únicas con fechas intactas, `AVANCE` `13/13`, `Heyner.docx` `20/20`, `LISTADO 23 NOV` `15/15`, `LISTADO 10 NOV` `10/10`, `Lo_que_le_mandan_en_texto_por_whatsapp.txt` `9/9`, `informe noviembre` `14/14`, `relacion_audiencias_cronologica.docx` `45/45`, `INFORME MES NOVIEMBRE` `79/80` redactados, `INFORME OCT - NOV` `39/40` redactados, `ACTUALIZACION` `46/47` redactados, `INFORME DEL 20 DE OCTUBRE` `94` casos tras filtrar gestiones sin audiencia, y `4/4` muestras Etapa 2 en verde).
+  - Frontend y UI: `npm run build` (`10.36s`), `audit_ui.py` (`18` base/`0` nuevas), `npm run test:ui` (`27/27`), `check_suite.mjs` (`84/84`), `configure-android.mjs --check` (`OK`), e inspección visual directa en Chromium (`1440x900` oscuro, `1440x900` claro con `"Ver extracto original del documento"` abierto y `390x844` móvil, `0` desbordamientos, `0` errores de consola).
+- **Plantilla externa (`Plantilla_para_modelos`):** actualizado `AGENTS.md` (`22,585` bytes < 24 KB) y `docs/agent/TESTING.md` §7 incorporando el patrón **Modo Demo / Simulación Offline**.
+
+---
+
+## `2026-12-13` — Etapa 1 Automática de Pre-Organización Cronológica en Procesamiento Masivo (rama `feat/preorganizacion-masivo-ia`)
+- **Pre-Organizador IA siempre activo (`src-tauri/src/ai.rs`):**
+  - Añadido `AudienciaPreorganizada`, esquemas JSON estrictos (OpenAI/Gemini), timeout extendido (`90s` cuando `max_tokens >= 4000`) y `preorganizar_bloque_masivo_con_llm_con_settings`.
+  - Redacta cada audiencia en formato narrativo independiente con el orden exacto solicitado (`radicado → fecha → juzgado → hora → realización → observaciones`, plantilla `"Dentro del radicado..."`), heredando fechas/encabezados de sección sin inventar datos ni expandir siglas (`J2PCA`, `JPMSA`, `CTO`, `MPAL`, `FC`, etc.), e inyectando dinámicamente `instruccion_fecha_referencia_actual(Local::now().date_naive())` en Etapa 1 y Etapa 2 (año actual en feb–dic; en enero, diciembre → año anterior y enero → año actual).
+  - Aislado `test_base_legacy_python_integrada` contra `memoria_base_embebida()` + `MemoriaAprendizaje::default()` para no depender de reinicios manuales locales en `config/ia_aprendizaje.json`.
+- **Ventanas contextuales, validación anti-alucinación, rescate de omisiones y fuente real (`src-tauri/src/masivo.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/ai.rs`):**
+  - Implementados `dividir_documento_en_ventanas_contextuales` (con `es_limite_seguro_entre_casos` para no partir audiencias narrativas multilínea y desborde suave hasta `+2,500` chars), `texto_respaldo_con_contexto` + `segmentar_ventana_determinista_con_fechas` (conservando fecha y columnas heredadas en fallback), `validar_y_sanear_preorganizadas` (ancla `fuente_literal` contra la ventana, filtra resúmenes, corrige CUI alucinado y revierte a `fuente_literal` si Etapa 1 contradice fecha u hora), `recuperar_audiencias_omitidas_de_ventana` (emparejamiento 1-a-1 para rescatar casos omitidos o descartados con CUI válido), `recortar_antes_de_observacion` + `normalizar_fecha_iso_con_referencia` (prioridad posicional + regla dinámica año actual/enero), `ordenar_items_cronologicamente`, `preorganizar_y_segmentar_casos_con_settings` y eventos `masivo://preparacion` (`ProgresoPreparacionMasivoEvento`).
+  - Añadido `extraer_datos_audiencia_con_contexto_y_fuente` (`ai.rs`) y `texto_fuente_autentica` (`masivo.rs`): Etapa 2 usa la narración limpia para el prompt LLM pero verifica confianza, `verificado_100`, autoverificación y retroalimentación de aprendizaje directamente contra `fuente_documento` literal.
+  - Añadidos campos opcionales `CasoMasivo.fuente_documento` y `CasoMasivo.fecha_orden`.
+- **Política de pruebas locales con datos reales (`.greptile/rules.md`, `.coderabbit.yaml`, `docs/memory/PROJECT_CONTEXT.md`):**
+  - Autorizadas explícitamente las pruebas locales manuales marcadas con `#[ignore]` que leen carpetas ignoradas en `.gitignore` (`Archivos_reales_para_entrenamiento_masivo/`) e imprimen diagnósticos locales en consola del desarrollador, manteniendo prohibida cualquier exposición de API keys o PII en código rastreado, CI, logs de producción o exportaciones.
+- **Migración automática de modelos OpenAI retirados (`src-tauri/src/config.rs`, `src/lib/constants.js`, `AGENTS.md`, `docs/memory/PROJECT_CONTEXT.md`):**
+  - Actualizado el modelo por defecto a `gpt-6-luna` y catálogo `MODELOS_OPENAI` vigente (`gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-4.1-mini`, `gpt-4.1`, `gpt-4o-mini`, `gpt-4o`).
+  - Implementada migración transparente en `normalizar_modelo_openai` para modelos retirados el `2026-12-11` y sus snapshots (`gpt-5-nano*` → `gpt-6-luna`; `gpt-5-mini*`/`o4-mini*`/`gpt-4.1-nano*` → `gpt-6.1-terra`; `gpt-5`/`gpt-5-202*`/`gpt-5-pro*`/`o3*` → `gpt-6.2-sol`), cubierta por `test_migracion_modelos_openai_retirados`.
+- **UI Masiva sin opciones extra (`src/App.svelte`, `src/lib/components/ProcesosMasivosView.svelte`, `src/lib/components/MasivoEditModal.svelte`, `src/app.css`):**
+  - Progreso en vivo durante la fase de pre-organización (con barra por bloque o animada indeterminada).
+  - Tarjetas y modal de edición muestran claramente `"Texto organizado por IA"` sobre la versión redactada y mantienen debajo un `<details class="masivo-raw-details">` (`"Ver extracto original del documento"`) cuando existe `fuente_documento` distinta.
+- **Verificación:**
+  - `cargo test --manifest-path src-tauri/Cargo.toml --offline`: `177` unitarias + `8` integración en verde, `0` fallos, `0` advertencias (incluyendo 4 pruebas nuevas de blindaje Greptile).
+  - Prueba en vivo `test_live_preorganizacion_relacion_cronologica_docx` (verificando Etapa 2 contra `fuente_documento`): **`45/45` audiencias** (`45/45` formato `"Dentro del radicado..."`, orden `2026-11-18` → `2026-12-09`, Etapa 2 en muestra detectando `mot='Juez'` en `#01` y `#23`), más prueba en vivo previa `test_live_preorganizacion_todos_archivos_reales` sobre los **16 archivos reales** (`382` casos totales).
+  - Frontend y suites auxiliares: `npm run build`, `audit_ui.py` (`18` excepciones base, `0` nuevas), `npm run test:ui` (`25/25`), `check_suite.mjs` (`84/84`) y `configure-android.mjs --check` (`OK`).
+
+---
+
+## `2026-12-13` (previo en `main`/`rust-tauri`) — Limpieza de PRs, Dependabot y CodeQL
+- Fusionados en `main` y sincronizados con `rust-tauri`: PR #25 (vía alternativa para PRs de solo lockfiles), PR #22 (`npm-minor-and-patch`), PR #17 (`actions/upload-artifact` v7), PR #18 (`actions/checkout` v7), PR #21 (`base64 0.23.1`), PR #20 (`zip 9.9.0`) y PR #19 (`cargo-minor-and-patch`). Cerrados #23 y #24 (Vite 8 acoplado). Descartadas 6 falsas alarmas CodeQL (`used in tests`); alertas Dependabot reducidas de 4 a 3 (exclusivas de `zip 2.6.1` transitivo en `umya-spreadsheet 2.3.3`, a espera de `umya-spreadsheet 4.0.0` estable).
+
+---
+
 ## `2026-12-12` — Flujo claro de Commits/Pull Requests y Bots de GitHub (`Plantilla_para_modelos` + `Lokus`)
 - **Plantilla modelo (`/home/trsitamskull/Documentos/Personal/programas/Plantilla_para_modelos/`):**
   - Creado/ampliado `docs/agent/GITHUB_WORKFLOW.md` con reglas para que el agente gestione ramas, commits y Pull Requests **preguntando antes al humano en lenguaje cotidiano sin tecnicismos**, el protocolo de 4 pasos para bots de GitHub, los modos **ligero** vs **doble filtro (CodeRabbit + Greptile)** y el ciclo iterativo de lectura y resolución de hilos en el PR.

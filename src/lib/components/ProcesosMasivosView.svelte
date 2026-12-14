@@ -32,6 +32,8 @@
     lote = null,
     capacidadPlanilla = null,
     procesando = false,
+    mensajePreparacion = "",
+    progresoPreparacion = null,
     onCambiarArchivoDestino = null,
     onPrepararYProcesar = null,
     onEnviarCaso = null,
@@ -180,7 +182,7 @@
     (lote?.casos ?? [])
       .filter((c) => c.estado === "por_revisar" || c.estado === "error")
       .slice()
-      .sort((a, b) => (b.confianza_porcentaje ?? 0) - (a.confianza_porcentaje ?? 0))
+      .sort((a, b) => (a.indice ?? 0) - (b.indice ?? 0))
   );
 
   let casosDuplicados = $derived(
@@ -191,18 +193,21 @@
           Boolean(c.posible_duplicado)
       )
       .slice()
-      .sort((a, b) => (b.confianza_porcentaje ?? 0) - (a.confianza_porcentaje ?? 0))
+      .sort((a, b) => (a.indice ?? 0) - (b.indice ?? 0))
   );
 
   let casosFaltaInfo = $derived(
     (lote?.casos ?? [])
       .filter((c) => c.estado === "falta_info")
       .slice()
-      .sort((a, b) => (b.confianza_porcentaje ?? 0) - (a.confianza_porcentaje ?? 0))
+      .sort((a, b) => (a.indice ?? 0) - (b.indice ?? 0))
   );
 
   let casosRecienEnviados = $derived(
-    (lote?.casos ?? []).filter((c) => c.estado === "enviado")
+    (lote?.casos ?? [])
+      .filter((c) => c.estado === "enviado")
+      .slice()
+      .sort((a, b) => (a.indice ?? 0) - (b.indice ?? 0))
   );
 
   let casosElegiblesLote = $derived(
@@ -522,7 +527,7 @@
       <div>
         <h1 class="masivo-title">Procesos Masivos</h1>
         <p class="masivo-subtitle">
-          Sube uno o varios PDF, Word (.docx), .txt, .md o .csv, o pega múltiples casos; revisa de mayor a menor confianza y envía con un clic.
+          Sube uno o varios PDF, Word (.docx), .txt, .md o .csv, o pega múltiples casos; revísalos en el orden consecutivo del documento original y envía con un clic.
         </p>
       </div>
       <div class="masivo-dest-group">
@@ -661,19 +666,38 @@
       {/if}
     </div>
 
-    {#if procesando && lote}
+    {#if procesando && (lote || mensajePreparacion)}
+      {@const esPreparacion = Boolean(mensajePreparacion)}
+      {@const totalBloques = progresoPreparacion?.total_bloques ?? 0}
+      {@const bloqueActual = progresoPreparacion?.bloque_actual ?? 0}
+      {@const pctPrep =
+        totalBloques > 1
+          ? Math.min(100, Math.round((bloqueActual / totalBloques) * 100))
+          : 0}
+      {@const pctLote =
+        lote && lote.total_casos > 0
+          ? Math.round((lote.procesados / lote.total_casos) * 100)
+          : 0}
       <div class="masivo-progress-wrap" role="status">
         <div class="masivo-progress-head">
-          <span>Procesando casos con IA ({lote.procesados} de {lote.total_casos})...</span>
           <span>
-            {lote.total_casos > 0 ? Math.round((lote.procesados / lote.total_casos) * 100) : 0}%
+            {esPreparacion
+              ? mensajePreparacion
+              : `Procesando casos con IA (${lote.procesados} de ${lote.total_casos})...`}
+          </span>
+          <span>
+            {esPreparacion ? (totalBloques > 1 ? `${pctPrep}%` : "...") : `${pctLote}%`}
           </span>
         </div>
         <div class="masivo-progress-track" aria-hidden="true">
-          <div
-            class="masivo-progress-fill"
-            style="width: {lote.total_casos > 0 ? Math.round((lote.procesados / lote.total_casos) * 100) : 0}%"
-          ></div>
+          {#if esPreparacion && totalBloques <= 1}
+            <div class="masivo-progress-fill is-indeterminate"></div>
+          {:else}
+            <div
+              class="masivo-progress-fill"
+              style="width: {esPreparacion ? pctPrep : pctLote}%"
+            ></div>
+          {/if}
         </div>
       </div>
     {/if}
@@ -801,6 +825,24 @@
       {/if}
     </div>
 
+    {#snippet bloqueTextoOrigen(textoBase, fuenteLiteral = null)}
+      {@const tieneFuenteDistinta = Boolean(
+        fuenteLiteral && fuenteLiteral.trim() && fuenteLiteral.trim() !== String(textoBase || "").trim()
+      )}
+      <div class="masivo-orig-box">
+        <span class="masivo-orig-label">
+          {tieneFuenteDistinta ? "Texto organizado por IA" : "Texto original"}
+        </span>
+        <p class="masivo-orig-text">{textoBase}</p>
+        {#if tieneFuenteDistinta}
+          <details class="masivo-raw-details">
+            <summary>Ver extracto original del documento</summary>
+            <p class="masivo-raw-text">{fuenteLiteral}</p>
+          </details>
+        {/if}
+      </div>
+    {/snippet}
+
     {#snippet comparacionDuplicado(c, p, refDup)}
       {@const diffRad = camposDifieren(p.radicado, refDup.radicado)}
       {@const diffTipo = camposDifieren(p.tipo, refDup.tipo)}
@@ -814,10 +856,7 @@
             <span class="masivo-dup-pane-title">Este caso · Caso #{c.indice + 1}</span>
             <span class="masivo-dup-pane-meta">{etiquetaEstadoCaso(c.estado)}</span>
           </div>
-          <div class="masivo-orig-box">
-            <span class="masivo-orig-label">Texto original</span>
-            <p class="masivo-orig-text">{c.texto_original}</p>
-          </div>
+          {@render bloqueTextoOrigen(c.texto_original, c.fuente_documento)}
           <div class="masivo-dup-fields">
             <div class="masivo-dup-field {diffRad ? 'is-diff' : ''}">
               <span class="masivo-k">Radicado</span>
@@ -869,10 +908,7 @@
             {/if}
           </div>
           {#if refDup.textoOriginal}
-            <div class="masivo-orig-box">
-              <span class="masivo-orig-label">Texto original</span>
-              <p class="masivo-orig-text">{refDup.textoOriginal}</p>
-            </div>
+            {@render bloqueTextoOrigen(refDup.textoOriginal, refDup.casoRef?.fuente_documento)}
           {:else}
             <p class="masivo-dup-sheet-note">
               Registro ya guardado en la planilla Excel activa.
@@ -982,18 +1018,12 @@
         {/if}
 
         {#if c.error_msg}
-          <div class="masivo-orig-box">
-            <span class="masivo-orig-label">Texto original</span>
-            <p class="masivo-orig-text">{c.texto_original}</p>
-          </div>
+          {@render bloqueTextoOrigen(c.texto_original, c.fuente_documento)}
           <p class="form-error">{c.error_msg}</p>
         {:else if p && refDup}
           {@render comparacionDuplicado(c, p, refDup)}
         {:else}
-          <div class="masivo-orig-box">
-            <span class="masivo-orig-label">Texto original</span>
-            <p class="masivo-orig-text">{c.texto_original}</p>
-          </div>
+          {@render bloqueTextoOrigen(c.texto_original, c.fuente_documento)}
 
           {#if p}
             <div class="masivo-fields-wrap">

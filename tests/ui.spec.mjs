@@ -1157,6 +1157,11 @@ function mockTauriInit(opts = {}) {
           return loteMasivoMock;
         case "cmd_preparar_lote_masivo": {
           window.__LOKUS_TEST_CALLS__.masivoPreparar.push(args);
+          if (String(args.textoDirecto || "").includes("PREPARACION_LENTA")) {
+            await new Promise((resolve) => {
+              window.__LOKUS_RESOLVE_PREPARACION__ = resolve;
+            });
+          }
           loteMasivoMock = {
             id: "lote-test-1",
             creado: "2026-12-01T08:00:00-05:00",
@@ -1168,7 +1173,12 @@ function mockTauriInit(opts = {}) {
             incluirFaltaConRadicado: String(args.textoDirecto || "").includes("FALTA_HORA_CON_RAD"),
             modoCincoBandas: String(args.textoDirecto || "").includes("CINCO_BANDAS"),
             modoSolo95Sin100: String(args.textoDirecto || "").includes("SOLO_95_SIN_100"),
-            total_casos: String(args.textoDirecto || "").includes("CINCO_BANDAS") ? 7 : 3,
+            modoOrdenConsecutivo: String(args.textoDirecto || "").includes("ORDEN_CONSECUTIVO"),
+            total_casos: String(args.textoDirecto || "").includes("CINCO_BANDAS")
+              ? 7
+              : String(args.textoDirecto || "").includes("ORDEN_CONSECUTIVO")
+                ? 4
+                : 3,
             procesados: 0,
             ediciones_desde_ultima_reevaluacion: 0,
             casos: [],
@@ -1182,7 +1192,107 @@ function mockTauriInit(opts = {}) {
           const conFaltaRad = Boolean(loteMasivoMock?.incluirFaltaConRadicado);
           const modoCincoBandas = Boolean(loteMasivoMock?.modoCincoBandas);
           const modoSolo95Sin100 = Boolean(loteMasivoMock?.modoSolo95Sin100);
-          const casosGenerados = modoCincoBandas
+          const modoOrdenConsecutivo = Boolean(loteMasivoMock?.modoOrdenConsecutivo);
+          const casosGenerados = modoOrdenConsecutivo
+            ? [
+                {
+                  id: "c-ord-4",
+                  indice: 3,
+                  texto_original: "Caso 4 del doc original (confianza 100%).",
+                  estado: "por_revisar",
+                  confianza_porcentaje: 100,
+                  verificado_100: true,
+                  banda_confianza: "verificado_100",
+                  razones_incertidumbre: [],
+                  campos_dudosos: [],
+                  posible_falta_info: false,
+                  pregunta_falta_info: "",
+                  archivo_destino: destino,
+                  prediccion: {
+                    radicado: "200016001075202600404 PERSONA CUATRO",
+                    tipo: "Audiencia de juicio oral",
+                    fecha: "18/11/2026",
+                    hora: "11:00",
+                    juzgado: "Juzgado 1 Penal Municipal de Valledupar",
+                    realizada: "SI",
+                    motivo: "",
+                    observaciones: "",
+                  },
+                },
+                {
+                  id: "c-ord-1",
+                  indice: 0,
+                  texto_original: "Caso 1 del doc original (confianza 71%).",
+                  estado: "por_revisar",
+                  confianza_porcentaje: 71,
+                  verificado_100: false,
+                  banda_confianza: "baja_seguridad",
+                  razones_incertidumbre: ["Confianza baja de prueba."],
+                  campos_dudosos: ["hora"],
+                  posible_falta_info: false,
+                  pregunta_falta_info: "",
+                  archivo_destino: destino,
+                  prediccion: {
+                    radicado: "200016001075202600401 PERSONA UNO",
+                    tipo: "Audiencia de acusación",
+                    fecha: "10/12/2026",
+                    hora: "08:00",
+                    juzgado: "Juzgado 1 Penal Municipal de Valledupar",
+                    realizada: "SI",
+                    motivo: "",
+                    observaciones: "",
+                  },
+                },
+                {
+                  id: "c-ord-3",
+                  indice: 2,
+                  texto_original: "Caso 3 del doc original (confianza 84%).",
+                  estado: "por_revisar",
+                  confianza_porcentaje: 84,
+                  verificado_100: false,
+                  banda_confianza: "poco_seguro_80",
+                  razones_incertidumbre: ["Confianza media de prueba."],
+                  campos_dudosos: [],
+                  posible_falta_info: false,
+                  pregunta_falta_info: "",
+                  archivo_destino: destino,
+                  prediccion: {
+                    radicado: "200016001075202600403 PERSONA TRES",
+                    tipo: "Audiencia preparatoria",
+                    fecha: "02/12/2026",
+                    hora: "10:00",
+                    juzgado: "Juzgado 1 Penal Municipal de Valledupar",
+                    realizada: "SI",
+                    motivo: "",
+                    observaciones: "",
+                  },
+                },
+                {
+                  id: "c-ord-2",
+                  indice: 1,
+                  texto_original: "Caso 2 del doc original (confianza 96%).",
+                  estado: "por_revisar",
+                  confianza_porcentaje: 96,
+                  verificado_100: false,
+                  banda_confianza: "seguro_95",
+                  razones_incertidumbre: ["Seguro riesgo mínimo."],
+                  campos_dudosos: [],
+                  posible_falta_info: false,
+                  pregunta_falta_info: "",
+                  archivo_destino: destino,
+                  prediccion: {
+                    radicado: "200016001075202600402 PERSONA DOS",
+                    tipo: "Audiencia de juicio oral",
+                    fecha: "25/11/2026",
+                    hora: "09:00",
+                    juzgado: "Juzgado 1 Penal Municipal de Valledupar",
+                    realizada: "SI",
+                    motivo: "",
+                    observaciones: "",
+                  },
+                },
+              ]
+            : modoCincoBandas
             ? [
                 {
                   id: "c-100",
@@ -4342,6 +4452,90 @@ test.describe("Lokus UI smoke checks", () => {
     const callsDup = await page.evaluate(() => window.__LOKUS_TEST_CALLS__);
     expect(callsDup.masivoConfirmarDuplicado.map((x) => x.casoId)).toEqual(["c-alta"]);
 
+    expect(errors).toEqual([]);
+  });
+
+  test("Procesos Masivos muestra los casos en orden consecutivo del documento original sin saltar por confianza", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    await page.addInitScript(mockTauriInit, { configured: true });
+    await page.goto("/");
+
+    await page.getByRole("tab", { name: /Procesos Masivos/i }).click();
+    await page.getByLabel("Texto con múltiples audiencias").fill("ORDEN_CONSECUTIVO");
+    await page.getByRole("button", { name: "Analizar lote" }).click();
+
+    const tarjetas = page.locator(".masivo-case-card");
+    await expect(tarjetas).toHaveCount(4);
+
+    // Aunque las confianzas sean 71%, 96%, 84%, 100%, debe mostrarse Caso #1 -> #2 -> #3 -> #4
+    const numeros = await page.locator(".masivo-case-num").allTextContents();
+    expect(numeros).toEqual(["Caso #1", "Caso #2", "Caso #3", "Caso #4"]);
+
+    const ids = await tarjetas.evaluateAll((els) => els.map((el) => el.getAttribute("data-caso-id")));
+    expect(ids).toEqual(["c-ord-1", "c-ord-2", "c-ord-3", "c-ord-4"]);
+
+    // El envío masivo de >= 95% también respeta el orden consecutivo del documento (#2 antes que #4)
+    const trigger = page.locator(".masivo-batch-send-trigger");
+    await trigger.click();
+    await page.getByRole("menuitem", { name: /100% y ≥ 95% seguros/i }).click();
+    await expect(tarjetas).toHaveCount(2);
+
+    const calls = await page.evaluate(() => window.__LOKUS_TEST_CALLS__);
+    expect(calls.masivoEnviar.map((c) => c.casoId)).toEqual(["c-ord-2", "c-ord-4"]);
+
+    expect(errors).toEqual([]);
+  });
+
+  test("Procesos Masivos respeta prefers-reduced-motion en barra indeterminada y muestra mensaje de preparación sin orden cronológico", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.addInitScript(mockTauriInit, { configured: true });
+    await page.goto("/");
+
+    await page.getByRole("tab", { name: /Procesos Masivos/i }).click();
+    await page
+      .getByLabel("Texto con múltiples audiencias")
+      .fill("PREPARACION_LENTA ORDEN_CONSECUTIVO");
+    await page.getByRole("button", { name: "Analizar lote" }).click();
+
+    const progressWrap = page.locator(".masivo-progress-wrap");
+    await expect(progressWrap).toBeVisible();
+    await expect(progressWrap).toContainText("Organizando audiencias del documento con IA...");
+
+    const bar = page.locator(".masivo-progress-fill.is-indeterminate");
+    await expect(bar).toBeVisible();
+    const styles = await bar.evaluate((el) => {
+      const cs = window.getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        animationName: cs.animationName,
+        opacity: Number(cs.opacity),
+        width: rect.width,
+      };
+    });
+    expect(styles.animationName).toBe("none");
+    expect(styles.opacity).toBeGreaterThan(0.4);
+    expect(styles.width).toBeGreaterThan(100);
+
+    // Resolver la preparación controlada después de verificar estilos para evitar carrera temporal
+    await page.evaluate(() => window.__LOKUS_RESOLVE_PREPARACION__?.());
+
+    // Tras finalizar la preparación y procesamiento, los 4 casos quedan en orden consecutivo
+    await expect(page.locator(".masivo-case-card")).toHaveCount(4);
     expect(errors).toEqual([]);
   });
 });

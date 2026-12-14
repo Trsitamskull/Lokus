@@ -797,13 +797,15 @@ async fn cmd_obtener_capacidad_planilla(nombre_archivo: String) -> Result<Capaci
 
 #[tauri::command]
 async fn cmd_preparar_lote_masivo(
+    app: tauri::AppHandle,
     archivo_destino: String,
     texto_directo: Option<String>,
     archivo_nombre: Option<String>,
     archivo_b64: Option<String>,
     archivos: Option<Vec<masivo::ArchivoMasivoInput>>,
 ) -> Result<masivo::LoteMasivo, String> {
-    masivo::preparar_lote_masivo(
+    masivo::preparar_lote_masivo_con_app(
+        Some(&app),
         archivo_destino,
         texto_directo,
         archivo_nombre,

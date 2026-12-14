@@ -90,12 +90,12 @@ fn http_client() -> &'static reqwest::Client {
     })
 }
 
-fn formatear_error_red(proveedor: &str, err: reqwest::Error) -> String {
+fn formatear_error_red(proveedor: &str, err: reqwest::Error, timeout_secs: u64) -> String {
     let sin_url = err.without_url();
     if sin_url.is_timeout() {
         format!(
-            "Tiempo de espera agotado al consultar {} (45s). Intente nuevamente.",
-            proveedor
+            "Tiempo de espera agotado al consultar {} ({}s). Intente nuevamente.",
+            proveedor, timeout_secs
         )
     } else if sin_url.is_connect() {
         format!(
@@ -149,7 +149,14 @@ fn normalizar_hora_minuto_ia(raw_hora: &str, raw_minuto: &str) -> (String, Strin
     (format!("{:02}", h), format!("{:02}", m))
 }
 
+#[cfg(test)]
 fn expandir_abreviaciones_y_compacto(texto: &str, current_year: i32) -> String {
+    let hoy_ref = NaiveDate::from_ymd_opt(current_year, 6, 15)
+        .unwrap_or_else(|| Local::now().date_naive());
+    expandir_abreviaciones_y_compacto_en_fecha(texto, hoy_ref)
+}
+
+fn expandir_abreviaciones_y_compacto_en_fecha(texto: &str, hoy: NaiveDate) -> String {
     let mut out = texto.to_string();
 
     let reemplazos = [
@@ -216,7 +223,12 @@ fn expandir_abreviaciones_y_compacto(texto: &str, current_year: i32) -> String {
         out = re_hora.replace_all(&out, "HORA: $1:$2").to_string();
     }
 
-    // Fechas compactas tipo "JUNIO 24.-"
+    // Fechas compactas tipo "JUNIO 24.-" o "DICIEMBRE 15.-" (respetando Año: YYYY y cruce enero/diciembre)
+    let anio_etiquetado = Regex::new(r"(?i)\ba[ñn]o(?:\s+documento)?\s*:\s*(20\d{2})\b")
+        .ok()
+        .and_then(|re| re.captures(&out))
+        .and_then(|c| c[1].parse::<i32>().ok())
+        .filter(|y| (2018..=2050).contains(y));
     if let Ok(re_fecha) = Regex::new(
         r"(?i)\b(ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SEPTIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE)\s+(\d{1,2})\.-",
     ) {
@@ -224,7 +236,14 @@ fn expandir_abreviaciones_y_compacto(texto: &str, current_year: i32) -> String {
             .replace_all(&out, |caps: &regex::Captures| {
                 let mes = caps[1].to_lowercase();
                 let dia = &caps[2];
-                format!("{} de {} de {}", dia, mes, current_year)
+                let anio_inferido = anio_etiquetado.unwrap_or_else(|| {
+                    if hoy.month() == 1 && mes == "diciembre" {
+                        hoy.year() - 1
+                    } else {
+                        hoy.year()
+                    }
+                });
+                format!("{} de {} de {}", dia, mes, anio_inferido)
             })
             .to_string();
     }
@@ -1409,12 +1428,33 @@ REGLAS DE EXTRACCIÓN (PREFIJO BASE; SI UN HECHO, PLAYBOOK O CRITERIO DEL DEFENS
     )
 }
 
-fn construir_prompt_usuario_extraccion(
+fn instruccion_fecha_referencia_actual(hoy: NaiveDate) -> String {
+    let anio = hoy.year();
+    let mes = hoy.month();
+    let fecha_iso = hoy.format("%Y-%m-%d");
+    let regla_mes = if mes == 1 {
+        format!(
+            "Como hoy es enero de {anio}, si una audiencia ya celebrada solo indica día y mes sin año (rango mes anterior a mes actual): usa {prev} si corresponde a diciembre, o {anio} si corresponde a enero (y usa {anio} como referencia general).",
+            prev = anio - 1
+        )
+    } else {
+        format!(
+            "Como hoy es el mes {mes:02} de {anio}, si una audiencia ya celebrada solo indica día y mes sin año (rango mes anterior a mes actual), asigna el año actual {anio}."
+        )
+    };
+    format!(
+        "Fecha actual del sistema: {fecha_iso} (año actual {anio}). Si el texto o el encabezado del documento indica un año explícito, respétalo siempre; si omite el año, aplica esta regla: {regla_mes} No confundas una fecha futura de reprogramación en observaciones con la fecha real de la audiencia."
+    )
+}
+
+fn construir_prompt_usuario_extraccion_con_fecha(
     texto_preprocesado: &str,
-    current_year: i32,
+    hoy: NaiveDate,
     contexto_aprendizaje: &str,
     candidatos: Option<&CandidatosPrompt>,
 ) -> String {
+    let current_year = hoy.year();
+    let regla_fecha = instruccion_fecha_referencia_actual(hoy);
     let seccion_candidatos = formatear_candidatos_prompt(candidatos);
     let seccion_aprendizaje = if contexto_aprendizaje.trim().is_empty() {
         String::new()
@@ -1422,7 +1462,23 @@ fn construir_prompt_usuario_extraccion(
         format!("\n{}\n", contexto_aprendizaje.trim())
     };
     format!(
-        "Año de referencia si el texto omite el año: {current_year}\n{seccion_candidatos}{seccion_aprendizaje}\nTEXTO A ANALIZAR:\n\"\"\"\n{texto_preprocesado}\n\"\"\""
+        "Año de referencia si el texto omite el año: {current_year}\n{regla_fecha}\n{seccion_candidatos}{seccion_aprendizaje}\nTEXTO A ANALIZAR:\n\"\"\"\n{texto_preprocesado}\n\"\"\""
+    )
+}
+
+fn construir_prompt_usuario_extraccion(
+    texto_preprocesado: &str,
+    current_year: i32,
+    contexto_aprendizaje: &str,
+    candidatos: Option<&CandidatosPrompt>,
+) -> String {
+    let hoy = NaiveDate::from_ymd_opt(current_year, 6, 15)
+        .unwrap_or_else(|| Local::now().date_naive());
+    construir_prompt_usuario_extraccion_con_fecha(
+        texto_preprocesado,
+        hoy,
+        contexto_aprendizaje,
+        candidatos,
     )
 }
 
@@ -2044,13 +2100,18 @@ async fn enviar_peticion_openai(
         body["temperature"] = json!(0.1);
     }
 
-    let resp = http_client()
+    let timeout_secs: u64 = if max_tokens.unwrap_or(0) >= 4000 { 90 } else { 45 };
+    let mut req = http_client()
         .post("https://api.openai.com/v1/chat/completions")
         .bearer_auth(api_key.trim())
-        .json(&body)
+        .json(&body);
+    if timeout_secs > 45 {
+        req = req.timeout(Duration::from_secs(timeout_secs));
+    }
+    let resp = req
         .send()
         .await
-        .map_err(|e| formatear_error_red("OpenAI", e))?;
+        .map_err(|e| formatear_error_red("OpenAI", e, timeout_secs))?;
 
     let status = resp.status();
     let json_resp: Value = resp
@@ -2262,13 +2323,18 @@ async fn enviar_peticion_gemini(
         });
     }
 
-    let resp = http_client()
+    let timeout_secs: u64 = if max_tokens.unwrap_or(0) >= 4000 { 90 } else { 45 };
+    let mut req = http_client()
         .post(&url)
         .header("x-goog-api-key", api_key.trim())
-        .json(&body)
+        .json(&body);
+    if timeout_secs > 45 {
+        req = req.timeout(Duration::from_secs(timeout_secs));
+    }
+    let resp = req
         .send()
         .await
-        .map_err(|e| formatear_error_red("Gemini", e))?;
+        .map_err(|e| formatear_error_red("Gemini", e, timeout_secs))?;
 
     let status = resp.status();
     let json_resp: Value = resp
@@ -3839,14 +3905,26 @@ fn construir_prompt_verificacion_audiencia(
     user_prompt: &str,
     borrador_json: &Value,
     motivos: &[String],
+    fuente_documental: Option<&str>,
 ) -> String {
     let borrador_pretty =
         serde_json::to_string_pretty(borrador_json).unwrap_or_else(|_| borrador_json.to_string());
+    let bloque_fuente = fuente_documental
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|src| {
+            format!(
+                "\n\nEXTRACTO LITERAL DEL DOCUMENTO ORIGINAL (evidencia primaria independiente):\n<FUENTE_DOCUMENTAL>\n{}\n</FUENTE_DOCUMENTAL>\nContrasta el borrador contra <FUENTE_DOCUMENTAL> dando prioridad al extracto literal ante omisiones o discrepancias en radicado, nombre del procesado, fecha, hora, juzgado o realización.",
+                src
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "{}\n\nAUDITORÍA SELECTIVA DE DUDAS DETECTADAS:\nBorrador inicial:\n{}\n\nSeñales de duda detectadas para revisar con especial cuidado:\n- {}\n\nRevisa el texto original siguiendo las mismas reglas y devuelve el JSON definitivo corregido (o intacto si ya estaba bien).",
+        "{}\n\nAUDITORÍA SELECTIVA DE DUDAS DETECTADAS:\nBorrador inicial:\n{}\n\nSeñales de duda detectadas para revisar con especial cuidado:\n- {}{}\n\nRevisa el texto original siguiendo las mismas reglas y devuelve el JSON definitivo corregido (o intacto si ya estaba bien).",
         user_prompt,
         borrador_pretty,
-        motivos.join("\n- ")
+        motivos.join("\n- "),
+        bloque_fuente
     )
 }
 
@@ -3976,16 +4054,36 @@ pub async fn extraer_datos_audiencia_con_contexto(
     texto: &str,
     ctx: &ContextoExtraccionDefensor,
 ) -> Result<AiAudienciaOutput, String> {
-    if texto.trim().is_empty() {
+    extraer_datos_audiencia_con_contexto_y_fuente(texto, None, ctx).await
+}
+
+pub async fn extraer_datos_audiencia_con_contexto_y_fuente(
+    texto_extraccion: &str,
+    texto_verificacion: Option<&str>,
+    ctx: &ContextoExtraccionDefensor,
+) -> Result<AiAudienciaOutput, String> {
+    if texto_extraccion.trim().is_empty() {
         return Err("Ingresa el texto de la audiencia para procesar.".to_string());
     }
 
-    let current_year = Local::now().year();
-    let texto_pre = expandir_abreviaciones_y_compacto(texto, current_year);
+    let texto_ref = texto_verificacion
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(texto_extraccion);
+
+    let hoy = Local::now().date_naive();
+    let texto_pre = expandir_abreviaciones_y_compacto_en_fecha(texto_extraccion, hoy);
+    let fuente_difiere = !std::ptr::eq(texto_ref, texto_extraccion)
+        && texto_ref.trim() != texto_extraccion.trim();
+    let texto_ref_pre = if !fuente_difiere {
+        texto_pre.clone()
+    } else {
+        expandir_abreviaciones_y_compacto_en_fecha(texto_ref, hoy)
+    };
     let def_ref = ctx.defensor.as_deref();
     let (contexto_aprendizaje, reglas_inyectadas, ejemplos_inyectados) =
         formatear_contexto_prompt_con_detalle_para_defensor(
-            texto,
+            texto_ref,
             ctx.memoria_base,
             &ctx.memoria_local,
             Some(&ctx.modelo_actual),
@@ -3993,7 +4091,7 @@ pub async fn extraer_datos_audiencia_con_contexto(
         );
 
     let candidatos = seleccionar_candidatos_prompt_con_base_para_defensor(
-        &texto_pre,
+        &texto_ref_pre,
         ctx.memoria_base,
         &ctx.memoria_local,
         &ctx.settings,
@@ -4001,16 +4099,16 @@ pub async fn extraer_datos_audiencia_con_contexto(
         def_ref,
     );
     let motor_pred = ctx.motor.predecir_con_base_para_defensor(
-        texto,
+        texto_ref,
         ctx.memoria_base,
         &ctx.memoria_local,
         &ctx.priors,
         def_ref,
     );
 
-    let user_prompt = construir_prompt_usuario_extraccion(
+    let user_prompt = construir_prompt_usuario_extraccion_con_fecha(
         &texto_pre,
-        current_year,
+        hoy,
         &contexto_aprendizaje,
         Some(&candidatos),
     );
@@ -4028,7 +4126,7 @@ pub async fn extraer_datos_audiencia_con_contexto(
     .await?;
 
     let motivos_duda = detectar_motivos_autoverificacion(
-        texto,
+        texto_ref,
         &raw_json,
         &candidatos,
         &motor_pred,
@@ -4037,8 +4135,12 @@ pub async fn extraer_datos_audiencia_con_contexto(
     let hubo_autoverificacion = !motivos_duda.is_empty();
     let mut autoverificacion_cambio = false;
     if hubo_autoverificacion {
-        let prompt_verif =
-            construir_prompt_verificacion_audiencia(&user_prompt, &raw_json, &motivos_duda);
+        let prompt_verif = construir_prompt_verificacion_audiencia(
+            &user_prompt,
+            &raw_json,
+            &motivos_duda,
+            if fuente_difiere { Some(texto_ref) } else { None },
+        );
         if let Ok((verificado, _, uso_verif)) = consultar_json_proveedor_con_cache_y_settings(
             &prompt_verif,
             &ctx.system_prompt,
@@ -4069,7 +4171,7 @@ pub async fn extraer_datos_audiencia_con_contexto(
     }
 
     Ok(arbitrar_salida_hibrida_con_base_catalogos_pred_y_autoverif(
-        texto,
+        texto_ref,
         &raw_json,
         ctx.memoria_base,
         &ctx.memoria_local,
@@ -4083,6 +4185,167 @@ pub async fn extraer_datos_audiencia_con_contexto(
         hubo_autoverificacion,
         autoverificacion_cambio,
     ))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AudienciaPreorganizada {
+    pub fecha_orden: String,
+    pub hora_orden: String,
+    pub texto_normalizado: String,
+    pub fuente_literal: String,
+}
+
+fn esquema_preorganizacion_masivo_openai() -> Value {
+    json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "audiencias_preorganizadas",
+            "strict": true,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "audiencias": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "fecha_orden": {
+                                    "type": "string",
+                                    "description": "Fecha real de la audiencia en formato YYYY-MM-DD (o vacío si no aparece)."
+                                },
+                                "hora_orden": {
+                                    "type": "string",
+                                    "description": "Hora de la audiencia en formato 24h HH:MM (o vacío si dice Por Fijar o no aparece)."
+                                },
+                                "texto_normalizado": {
+                                    "type": "string",
+                                    "description": "Párrafo narrativo individual, fiel al documento, con los datos disponibles de esta audiencia."
+                                },
+                                "fuente_literal": {
+                                    "type": "string",
+                                    "description": "Extracto literal conciso del registro en el fragmento original (incluyendo encabezado de fecha si estaba arriba)."
+                                }
+                            },
+                            "required": ["fecha_orden", "hora_orden", "texto_normalizado", "fuente_literal"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["audiencias"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+fn esquema_preorganizacion_masivo_gemini() -> Value {
+    json!({
+        "type": "OBJECT",
+        "properties": {
+            "audiencias": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "fecha_orden": { "type": "STRING" },
+                        "hora_orden": { "type": "STRING" },
+                        "texto_normalizado": { "type": "STRING" },
+                        "fuente_literal": { "type": "STRING" }
+                    },
+                    "required": ["fecha_orden", "hora_orden", "texto_normalizado", "fuente_literal"]
+                }
+            }
+        },
+        "required": ["audiencias"]
+    })
+}
+
+const SYSTEM_PROMPT_PREORGANIZACION_MASIVO: &str = "\
+Eres un extractor y normalizador jurídico de audiencias penales de la Defensoría del Pueblo en Colombia.\n\
+Tu única misión es leer <FRAGMENTO_DOCUMENTO>, identificar TODAS las audiencias o diligencias judiciales reales que aparecen registradas en él (sin omitir ni duplicar ninguna) y devolver un JSON {\"audiencias\": [...]}.\n\n\
+REGLAS ESTRICTAS DE FIDELIDAD:\n\
+1. Extrae SOLO audiencias concretas de <FRAGMENTO_DOCUMENTO>, respetando EXACTAMENTE el mismo orden secuencial en el que aparecen en el documento (NO reordenes por fecha ni por confianza). Ignora títulos generales, resúmenes ejecutivos, tablas de estadísticas/totales (ej. 'Total de Audiencias Agendadas', porcentajes), filas de encabezados de tabla y conclusiones. Omite también notas o filas que sean únicamente gestiones de comunicación administrativa (envío de WhatsApp, llamadas telefónicas, correos de incapacidad o envío de enlaces/actas de próximas audiencias) cuando no registren ninguna audiencia judicial celebrada o fracasada.\n\
+2. Si existe <CONTEXTO_ENCABEZADOS_PREVIOS>, úsalo únicamente para conocer el año, fecha de sección o columnas que heredan las filas iniciales de <FRAGMENTO_DOCUMENTO>; NUNCA extraigas casos que solo pertenezcan al contexto previo.\n\
+3. Si el fragmento agrupa varias audiencias bajo una fecha o encabezado compartido (ej. 'Miércoles 18 de Noviembre de 2026'), asigna esa fecha completa a cada audiencia de ese grupo. Cuando el título del documento o encabezado compartido indique claramente el año vigente (ej. 2026) y el registro individual solo diga día y mes (ej. '30 octubre'), incluye ese año completo junto al día y mes tanto en 'fecha_orden' como en 'texto_normalizado'. Si ni el registro ni el documento indican el año, aplica la regla de <FECHA_ACTUAL_SISTEMA> usando el año actual del sistema (y en enero, diciembre corresponde al año inmediatamente anterior).\n\
+4. Redacta 'texto_normalizado' de manera narrativa en un único párrafo independiente respetando EXACTAMENTE este orden de información:\n\
+   (1) Número de radicado (y nombre/nombres del procesado y delito si aparecen),\n\
+   (2) Fecha,\n\
+   (3) Juzgado o despacho judicial,\n\
+   (4) Hora,\n\
+   (5) Tipo de audiencia e indicación de si fue realizada o no realizada,\n\
+   (6) Observaciones: motivo de la realización, inasistencia, suspensión o aplazamiento, circunstancias relevantes y nueva fecha, si está registrada.\n\
+   Forma de redacción:\n\
+   'Dentro del radicado [número] [nombre/nombres y/o delito], con fecha [fecha], ante el [juzgado o despacho], a las [hora], se llevó a cabo la audiencia de [tipo de audiencia], la cual fue [realizada/no realizada]. Como observación, [descripción narrativa de lo ocurrido, motivo, nueva fecha y demás información relevante].'\n\
+   Adapta la redacción a los datos realmente disponibles sin inventar ni completar información ausente, conservando todos los detalles relevantes de las observaciones.\n\
+5. PROHIBIDO expandir, adivinar o traducir siglas/abreviaciones de juzgados (ej. J2PCA, JPMSA, CTO, MPAL, FC, F.C., Promiscuo): cópialas LITERALMENTE tal como aparecen. Copia EXACTOS los números de radicado/CUI, nombres y horas.\n\
+6. 'fecha_orden': YYYY-MM-DD (vacío \"\" si falta). 'hora_orden': HH:MM 24h (vacío \"\" si falta o dice 'Por Fijar').\n\
+7. 'fuente_literal': copia fiel y concisa del registro original en <FRAGMENTO_DOCUMENTO> (con su fecha de encabezado si aplica) para auditoría humana.";
+
+pub(crate) async fn preorganizar_bloque_masivo_con_llm_con_settings(
+    bloque: &str,
+    contexto_encabezados: Option<&str>,
+    settings: &AppSettings,
+) -> Result<Vec<AudienciaPreorganizada>, String> {
+    let ctx_txt = contexto_encabezados
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("<CONTEXTO_ENCABEZADOS_PREVIOS>\n{}\n</CONTEXTO_ENCABEZADOS_PREVIOS>\n\n", s))
+        .unwrap_or_default();
+
+    let fecha_ctx = format!(
+        "<FECHA_ACTUAL_SISTEMA>\n{}\n</FECHA_ACTUAL_SISTEMA>\n\n",
+        instruccion_fecha_referencia_actual(Local::now().date_naive())
+    );
+    let prompt = format!(
+        "{fecha_ctx}{ctx_txt}<FRAGMENTO_DOCUMENTO>\n{bloque}\n</FRAGMENTO_DOCUMENTO>\n\n\
+         Extrae en JSON todas las audiencias reales que aparecen dentro de <FRAGMENTO_DOCUMENTO> respetando EXACTAMENTE el orden en el que aparecen en el documento original.",
+    );
+
+    let (val, _, _) = consultar_json_proveedor_con_opciones_y_settings(
+        &prompt,
+        SYSTEM_PROMPT_PREORGANIZACION_MASIVO,
+        Some(8192),
+        Some("low"),
+        Some(esquema_preorganizacion_masivo_openai()),
+        Some(esquema_preorganizacion_masivo_gemini()),
+        settings,
+        false,
+    )
+    .await?;
+
+    parsear_audiencias_preorganizadas_json(&val)
+}
+
+fn parsear_audiencias_preorganizadas_json(val: &Value) -> Result<Vec<AudienciaPreorganizada>, String> {
+    let arr = val
+        .get("audiencias")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            "Respuesta de pre-organización sin lista válida en el campo 'audiencias'.".to_string()
+        })?;
+    let total_entrada = arr.len();
+
+    let audiencias: Vec<AudienciaPreorganizada> = arr
+        .iter()
+        .filter_map(|item| serde_json::from_value::<AudienciaPreorganizada>(item.clone()).ok())
+        .map(|mut a| {
+            a.fecha_orden = a.fecha_orden.trim().to_string();
+            a.hora_orden = a.hora_orden.trim().to_string();
+            a.texto_normalizado = a.texto_normalizado.trim().to_string();
+            a.fuente_literal = a.fuente_literal.trim().to_string();
+            a
+        })
+        .filter(|a| !a.texto_normalizado.is_empty())
+        .collect();
+
+    if total_entrada > 0 && audiencias.is_empty() {
+        return Err(
+            "La respuesta de pre-organización no devolvió audiencias utilizables.".to_string(),
+        );
+    }
+
+    Ok(audiencias)
 }
 
 pub(crate) async fn segmentar_texto_masivo_con_llm_con_settings(
@@ -4156,7 +4419,6 @@ pub async fn extraer_datos_audiencia_ia_con_defensor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aprendizaje::obtener_contexto_prompt;
 
     #[test]
     fn test_inferencia_motivos_primera_persona_y_jerarquia() {
@@ -4216,8 +4478,14 @@ mod tests {
         );
         assert_eq!(f, "26 de septiembre de 2025");
 
-        // 4) La base embebida (aprendizaje_base.json) ya inyecta las reglas de legacy-python
-        let ctx = obtener_contexto_prompt("Audiencia en Juzgado 3 Cto Penal fracasa fiscalía");
+        // 4) La base embebida (aprendizaje_base.json) ya inyecta las reglas de legacy-python (aislado de config/ia_aprendizaje.json local)
+        let (ctx, _, _) = crate::aprendizaje::formatear_contexto_prompt_con_detalle_para_defensor(
+            "Audiencia en Juzgado 3 Cto Penal fracasa fiscalía",
+            crate::aprendizaje::memoria_base_embebida(),
+            &crate::aprendizaje::MemoriaAprendizaje::default(),
+            None,
+            None,
+        );
         assert!(ctx.contains("CTO"));
         assert!(ctx.contains("Fiscalía"));
 
@@ -6447,5 +6715,102 @@ mod tests {
         assert!(!out_mot_off
             .heuristicas_aplicadas
             .contains(&"override_local_motivo".to_string()));
+    }
+
+    #[test]
+    fn test_instruccion_fecha_referencia_enero_y_resto_del_anio() {
+        let dic = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        let msg_dic = instruccion_fecha_referencia_actual(dic);
+        assert!(msg_dic.contains("2026-12-13"));
+        assert!(msg_dic.contains("año actual 2026"));
+
+        let ene = NaiveDate::from_ymd_opt(2027, 1, 10).unwrap();
+        let msg_ene = instruccion_fecha_referencia_actual(ene);
+        assert!(msg_ene.contains("enero de 2027"));
+        assert!(msg_ene.contains("2026 si corresponde a diciembre"));
+        assert!(msg_ene.contains("2027 si corresponde a enero"));
+
+        let may = NaiveDate::from_ymd_opt(2027, 5, 15).unwrap();
+        let msg_may = instruccion_fecha_referencia_actual(may);
+        assert!(msg_may.contains("año actual 2027"));
+    }
+
+    #[test]
+    fn test_expandir_fecha_compacta_cruce_enero_diciembre() {
+        let ene = NaiveDate::from_ymd_opt(2027, 1, 10).unwrap();
+        let exp_dic_en_ene = expandir_abreviaciones_y_compacto_en_fecha(
+            "DICIEMBRE 15.- Audiencia preparatoria ante J2PCA.",
+            ene,
+        );
+        assert!(
+            exp_dic_en_ene.contains("15 de diciembre de 2026")
+                && !exp_dic_en_ene.contains("2027"),
+            "En enero de 2027, 'DICIEMBRE 15.-' debe expandirse con año 2026, obtenido: {}",
+            exp_dic_en_ene
+        );
+
+        let exp_ene_en_ene = expandir_abreviaciones_y_compacto_en_fecha(
+            "ENERO 08.- Juicio oral.",
+            ene,
+        );
+        assert!(
+            exp_ene_en_ene.contains("08 de enero de 2027"),
+            "En enero de 2027, 'ENERO 08.-' debe expandirse con año 2027, obtenido: {}",
+            exp_ene_en_ene
+        );
+
+        let dic = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        let exp_dic_en_dic = expandir_abreviaciones_y_compacto_en_fecha(
+            "DICIEMBRE 15.- Audiencia preparatoria.",
+            dic,
+        );
+        assert!(exp_dic_en_dic.contains("15 de diciembre de 2026"));
+
+        let exp_anio_etiquetado = expandir_abreviaciones_y_compacto_en_fecha(
+            "Año: 2025 | DICIEMBRE 15.- Audiencia preparatoria.",
+            dic,
+        );
+        assert!(
+            exp_anio_etiquetado.contains("15 de diciembre de 2025"),
+            "Debe respetar el año explícito heredado en 'Año: 2025 |': {}",
+            exp_anio_etiquetado
+        );
+    }
+
+    #[test]
+    fn test_prompt_verificacion_incluye_fuente_documental_cuando_difiere() {
+        let borrador = json!({ "radicado": "", "se_realizo": "SI" });
+        let motivos = vec!["El campo radicado quedó vacío.".to_string()];
+
+        let sin_fuente = construir_prompt_verificacion_audiencia("PROMPT_BASE", &borrador, &motivos, None);
+        assert!(!sin_fuente.contains("<FUENTE_DOCUMENTAL>"));
+
+        let con_fuente = construir_prompt_verificacion_audiencia(
+            "PROMPT_BASE",
+            &borrador,
+            &motivos,
+            Some("Procesado: Persona Ejemplo | 18/11/2026 | No Realizada"),
+        );
+        assert!(con_fuente.contains("<FUENTE_DOCUMENTAL>"));
+        assert!(con_fuente.contains("Procesado: Persona Ejemplo"));
+    }
+
+    #[test]
+    fn test_parsear_audiencias_preorganizadas_rechaza_sin_array_y_acepta_vacio() {
+        assert!(
+            parsear_audiencias_preorganizadas_json(&json!({})).is_err(),
+            "Objeto vacío sin campo 'audiencias' debe devolver Err para activar el respaldo"
+        );
+        assert!(
+            parsear_audiencias_preorganizadas_json(&json!({ "audiencias": "invalido" })).is_err(),
+            "Campo 'audiencias' no-array debe devolver Err"
+        );
+        assert!(
+            parsear_audiencias_preorganizadas_json(&json!({ "audiencias": [{}] })).is_err(),
+            "Lista no vacía sin elementos utilizables debe devolver Err para activar respaldo"
+        );
+        let vacio = parsear_audiencias_preorganizadas_json(&json!({ "audiencias": [] }))
+            .expect("Lista explícita vacía debe aceptarse sin error");
+        assert!(vacio.is_empty());
     }
 }
