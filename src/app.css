@@ -6452,3 +6452,14 @@ dialog.modal-overflow-visible .modal-footer {
   text-decoration: none;
 }
 
+.update-status-note {
+  padding: 10px 12px;
+  border-radius: var(--radius-ctrl);
+  border: 1px solid var(--ia-border);
+  background: var(--ia-bg);
+  color: var(--ia-text);
+  font-size: 12.5px;
+  line-height: 1.45;
+  box-shadow: none;
+}
+

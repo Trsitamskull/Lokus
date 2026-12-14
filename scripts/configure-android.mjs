@@ -53,6 +53,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Base64
 import android.view.View
 import android.webkit.JavascriptInterface
@@ -455,6 +456,113 @@ class MainActivity : TauriActivity() {
         response.toString()
       }
     }
+
+    @JavascriptInterface
+    fun installUpdateApk(fileName: String): String {
+      val response = JSONObject()
+      return try {
+        val cleanName = fileName.trim()
+        val validName = cleanName.isNotEmpty() &&
+          !cleanName.contains("..") &&
+          cleanName.lowercase().endsWith(".apk") &&
+          cleanName.all { it.isLetterOrDigit() || it == '.' || it == '_' || it == '-' }
+        if (!validName) {
+          response.put("ok", false)
+          response.put("error", "Nombre de instalador APK inválido.")
+          return response.toString()
+        }
+
+        val updatesDir = File(cacheDir, "updates").canonicalFile
+        val apkFile = File(updatesDir, cleanName).canonicalFile
+        val updatesPrefix = updatesDir.path + File.separator
+        if (!apkFile.path.startsWith(updatesPrefix) || !apkFile.isFile || apkFile.length() <= 0L) {
+          response.put("ok", false)
+          response.put("error", "No se encontró el archivo descargado para instalar.")
+          return response.toString()
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+          val openedSettings = AtomicBoolean(false)
+          val latch = CountDownLatch(1)
+          runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+              try {
+                val permIntent = Intent(
+                  Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                  Uri.parse("package:\$packageName")
+                ).apply {
+                  addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(permIntent)
+                openedSettings.set(true)
+              } catch (_: Exception) {
+              }
+            }
+            latch.countDown()
+          }
+          try {
+            latch.await(2000, TimeUnit.MILLISECONDS)
+          } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+          }
+          response.put("ok", false)
+          response.put("needsPermission", true)
+          response.put(
+            "message",
+            if (openedSettings.get()) {
+              "Activa 'Permitir desde esta fuente' para Lokus y vuelve a pulsar Descargar e instalar."
+            } else {
+              "Habilita el permiso para instalar aplicaciones en Ajustes para Lokus y vuelve a intentarlo."
+            }
+          )
+          return response.toString()
+        }
+
+        val contentUri = FileProvider.getUriForFile(
+          this@MainActivity,
+          "\${packageName}.fileprovider",
+          apkFile
+        )
+        val launched = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+        val launchErr = arrayOfNulls<String>(1)
+        runOnUiThread {
+          if (!isFinishing && !isDestroyed) {
+            try {
+              val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+              }
+              startActivity(installIntent)
+              launched.set(true)
+            } catch (e: Exception) {
+              launchErr[0] = e.message
+            }
+          }
+          latch.countDown()
+        }
+        try {
+          latch.await(2000, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+          Thread.currentThread().interrupt()
+        }
+
+        if (launched.get()) {
+          response.put("ok", true)
+        } else {
+          response.put("ok", false)
+          response.put(
+            "error",
+            launchErr[0] ?: "No se pudo abrir el instalador del sistema en Android."
+          )
+        }
+        response.toString()
+      } catch (e: Exception) {
+        response.put("ok", false)
+        response.put("error", e.message ?: "Error al iniciar la instalación en Android")
+        response.toString()
+      }
+    }
   }
 }
 `;
@@ -472,6 +580,7 @@ const FILE_PATHS_CONTENT = `<?xml version="1.0" encoding="utf-8"?>
   <external-path name="my_images" path="." />
   <cache-path name="my_cache_images" path="." />
   <cache-path name="shared_exports" path="exports/" />
+  <cache-path name="lokus_updates" path="updates/" />
   <files-path name="app_files" path="." />
 </paths>
 `;
@@ -493,6 +602,16 @@ function readCompileSdk() {
 
 function applyManifestPatch(rawXml) {
   let xml = rawXml;
+  if (!xml.includes("android.permission.REQUEST_INSTALL_PACKAGES")) {
+    if (!xml.includes("<application")) {
+      throw new Error("No se encontró `<application` en AndroidManifest.xml");
+    }
+    xml = xml.replace(
+      "<application",
+      '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <application'
+    );
+  }
+
   if (!xml.includes("android:windowSoftInputMode=")) {
     xml = xml.replace(
       /(<activity\b[^>]*android:name="\.MainActivity")/,
@@ -631,9 +750,17 @@ function checkAndroidConfig() {
   assertContains(MAIN_ACTIVITY_KT, "if (!isInBackground)", "guarda anti-duplicado de background");
   assertContains(MAIN_ACTIVITY_KT, "WindowInsetsCompat.Type.ime()", "soporte IME en insets");
   assertContains(MAIN_ACTIVITY_KT, "WindowInsetsCompat.CONSUMED", "consumo limpio de insets");
+  assertContains(MAIN_ACTIVITY_KT, "import android.provider.Settings", "import Settings");
   assertContains(MAIN_ACTIVITY_KT, "LokusAndroidBridge", "puente JS nativo");
+  assertContains(MAIN_ACTIVITY_KT, "fun installUpdateApk", "instalador APK nativo");
+  assertContains(
+    MAIN_ACTIVITY_KT,
+    "ACTION_MANAGE_UNKNOWN_APP_SOURCES",
+    "ajuste orígenes desconocidos Android"
+  );
   assertContains(PROGUARD_LOKUS, "LokusAndroidBridge", "regla ProGuard");
   assertContains(FILE_PATHS_CONTENT, 'path="exports/"', "ruta FileProvider exports");
+  assertContains(FILE_PATHS_CONTENT, 'path="updates/"', "ruta FileProvider updates");
 
   // 2. Verificar idempotencia de parches sobre AndroidManifest.xml y build.gradle.kts
   const sampleManifest = `<?xml version="1.0" encoding="utf-8"?>
@@ -654,6 +781,11 @@ function checkAndroidConfig() {
   assertContains(manifestTwice, 'android:windowSoftInputMode="adjustResize"', "windowSoftInputMode");
   assertContains(manifestTwice, 'android:launchMode="singleTask"', "launchMode");
   assertContains(manifestTwice, `android:scheme="${PACKAGE_NAME}"`, "esquema OAuth Android");
+  assertContains(
+    manifestTwice,
+    'android:name="android.permission.REQUEST_INSTALL_PACKAGES"',
+    "permiso REQUEST_INSTALL_PACKAGES"
+  );
 
   const sampleGradle = `android {
     compileSdk = 35

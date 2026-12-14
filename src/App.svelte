@@ -128,6 +128,9 @@
   let driveAvatarError = $state(false);
   let infoActualizacion = $state(null);
   let abriendoTiendaLinux = $state(false);
+  let descargandoActualizacion = $state(false);
+  let mensajeEstadoActualizacion = $state("");
+  let apkDescargadoVerificado = $state(null); // { url, nombre, sha256, archivo } | null
 
   let nombreCuentaCorto = $derived.by(() => {
     const nombre = String(driveEstado?.nombre || "").trim();
@@ -2796,6 +2799,9 @@
 
     if (e.key === "Escape") {
       if (modalActivo) {
+        if (modalActivo === "actualizacion" && descargandoActualizacion) {
+          return;
+        }
         modalActivo = null;
         return;
       }
@@ -2915,6 +2921,9 @@
     }
 
     if (modalActivo) {
+      if (modalActivo === "actualizacion" && descargandoActualizacion) {
+        return "handled";
+      }
       modalActivo = null;
       return "handled";
     }
@@ -3070,7 +3079,105 @@
 
   function abrirModalActualizacion() {
     if (!infoActualizacion?.hay_actualizacion) return;
+    if (!descargandoActualizacion) {
+      mensajeEstadoActualizacion = "";
+    }
     modalActivo = "actualizacion";
+  }
+
+  async function instalarActualizacionAndroid() {
+    if (descargandoActualizacion) return;
+    const puente = obtenerPuenteAndroid();
+    if (
+      !infoActualizacion?.apk_url ||
+      !infoActualizacion?.apk_nombre ||
+      !infoActualizacion?.apk_sha256 ||
+      typeof puente?.installUpdateApk !== "function"
+    ) {
+      mostrarToast("Abre la descarga desde GitHub para completar la actualización.", "info", 4500);
+      return;
+    }
+
+    descargandoActualizacion = true;
+    try {
+      const cacheCoincide =
+        apkDescargadoVerificado &&
+        apkDescargadoVerificado.url === infoActualizacion.apk_url &&
+        apkDescargadoVerificado.nombre === infoActualizacion.apk_nombre &&
+        apkDescargadoVerificado.sha256 === infoActualizacion.apk_sha256 &&
+        apkDescargadoVerificado.archivo;
+
+      let archivo = cacheCoincide ? apkDescargadoVerificado.archivo : null;
+      if (!archivo) {
+        mensajeEstadoActualizacion = "Descargando y verificando la integridad del instalador...";
+        archivo = await invoke("cmd_descargar_apk_actualizacion", {
+          url: infoActualizacion.apk_url,
+          nombreArchivo: infoActualizacion.apk_nombre,
+          sha256Esperado: infoActualizacion.apk_sha256,
+        });
+        apkDescargadoVerificado = {
+          url: infoActualizacion.apk_url,
+          nombre: infoActualizacion.apk_nombre,
+          sha256: infoActualizacion.apk_sha256,
+          archivo,
+        };
+      }
+
+      let raw = puente.installUpdateApk(archivo);
+      let res = null;
+      try {
+        res = typeof raw === "string" ? JSON.parse(raw) : raw;
+      } catch (_) {}
+
+      // Si el archivo cacheado ya no existiera en disco, re-descargarlo una sola vez automáticamente.
+      if (cacheCoincide && !res?.ok && !res?.needsPermission) {
+        apkDescargadoVerificado = null;
+        mensajeEstadoActualizacion = "Descargando y verificando la integridad del instalador...";
+        archivo = await invoke("cmd_descargar_apk_actualizacion", {
+          url: infoActualizacion.apk_url,
+          nombreArchivo: infoActualizacion.apk_nombre,
+          sha256Esperado: infoActualizacion.apk_sha256,
+        });
+        apkDescargadoVerificado = {
+          url: infoActualizacion.apk_url,
+          nombre: infoActualizacion.apk_nombre,
+          sha256: infoActualizacion.apk_sha256,
+          archivo,
+        };
+        raw = puente.installUpdateApk(archivo);
+        res = null;
+        try {
+          res = typeof raw === "string" ? JSON.parse(raw) : raw;
+        } catch (_) {}
+      }
+
+      if (res?.ok) {
+        apkDescargadoVerificado = null;
+        mensajeEstadoActualizacion = "";
+        mostrarToast("Abriendo instalador de Android...", "success", 4500);
+        if (modalActivo === "actualizacion") {
+          modalActivo = null;
+        }
+        return;
+      }
+      if (res?.needsPermission) {
+        const msg =
+          res.message ||
+          "Activa 'Permitir desde esta fuente' para Lokus y vuelve a pulsar Descargar e instalar.";
+        mensajeEstadoActualizacion = msg;
+        mostrarToast(msg, "info", 6000);
+        return;
+      }
+      const errMsg = res?.error || "No se pudo iniciar la instalación en Android.";
+      mensajeEstadoActualizacion = errMsg;
+      mostrarToast(errMsg, "error", 6000);
+    } catch (e) {
+      const errMsg = String(e);
+      mensajeEstadoActualizacion = errMsg;
+      mostrarToast(errMsg, "error", 6000);
+    } finally {
+      descargandoActualizacion = false;
+    }
   }
 
   async function abrirTiendaActualizacionesLinux() {
@@ -3668,8 +3775,11 @@
   onRestaurarRespaldo={solicitarRestaurarRespaldo}
   {infoActualizacion}
   {abriendoTiendaLinux}
+  {descargandoActualizacion}
+  {mensajeEstadoActualizacion}
   onAbrirTiendaLinux={abrirTiendaActualizacionesLinux}
   onAbrirDescarga={abrirDescargaActualizacion}
+  onInstalarAndroid={instalarActualizacionAndroid}
   onCopiarComandoActualizacion={copiarComandoActualizacion}
 />
 

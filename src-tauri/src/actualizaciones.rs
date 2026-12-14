@@ -6,10 +6,11 @@ const GITHUB_RELEASE_LATEST_URL: &str =
     "https://api.github.com/repos/Trsitamskull/Lokus/releases/latest";
 const RELEASES_WEB_URL: &str = "https://github.com/Trsitamskull/Lokus/releases/latest";
 const GITHUB_REPO_WEB_PREFIX: &str = "https://github.com/Trsitamskull/Lokus/";
-const GITHUB_RELEASE_ASSET_PREFIX: &str =
-    "https://github.com/Trsitamskull/Lokus/releases/download/";
+const GITHUB_REPO_PATH_PREFIX: &str = "/Trsitamskull/Lokus/";
+const GITHUB_RELEASE_ASSET_PATH_PREFIX: &str = "/Trsitamskull/Lokus/releases/download/";
 const FEDORA_DNF_UPGRADE_CMD: &str = "sudo dnf upgrade --refresh";
 const VERSION_ACTUAL: &str = env!("CARGO_PKG_VERSION");
+const MAX_APK_BYTES: usize = 120 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InfoActualizacion {
@@ -187,11 +188,8 @@ pub fn parsear_release_github_json(
         && !dto.prerelease
         && es_version_mas_reciente(&version_actual_limpia, &version_disponible);
 
-    let url_release = if dto.html_url.trim().starts_with(GITHUB_REPO_WEB_PREFIX) {
-        dto.html_url.trim().to_string()
-    } else {
-        RELEASES_WEB_URL.to_string()
-    };
+    let url_release = validar_url_release_oficial(&dto.html_url)
+        .unwrap_or_else(|_| RELEASES_WEB_URL.to_string());
 
     let notas = resumir_notas_release(dto.body.as_deref().unwrap_or(""), 900);
 
@@ -200,13 +198,15 @@ pub fn parsear_release_github_json(
 
     for asset in &dto.assets {
         let name = asset.name.trim();
-        let url = asset.browser_download_url.trim();
-        if !url.starts_with(GITHUB_RELEASE_ASSET_PREFIX) {
+        let Ok(url) = validar_url_github_con_prefijo_ruta(
+            &asset.browser_download_url,
+            GITHUB_RELEASE_ASSET_PATH_PREFIX,
+        ) else {
             continue;
-        }
+        };
         let lower = name.to_ascii_lowercase();
         if lower == "sha256sums-android.txt" {
-            url_checksums_android = Some(url.to_string());
+            url_checksums_android = Some(url);
             continue;
         }
         if lower.ends_with(".apk") {
@@ -222,7 +222,7 @@ pub fn parsear_release_github_json(
                 .map(|(p, _, _)| prioridad > *p)
                 .unwrap_or(true);
             if reemplazar {
-                apk_elegida = Some((prioridad, name.to_string(), url.to_string()));
+                apk_elegida = Some((prioridad, name.to_string(), url));
             }
         }
     }
@@ -358,6 +358,44 @@ pub fn repo_fedora_configurado_en(ruta_repo: &Path) -> bool {
     contiene_url_oficial
 }
 
+fn validar_url_github_con_prefijo_ruta(url: &str, prefijo_ruta: &str) -> Result<String, String> {
+    let limpia = url.trim();
+    if limpia.is_empty() {
+        return Err("La dirección de descarga está vacía.".to_string());
+    }
+    if limpia
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | '\\'))
+    {
+        return Err("La dirección de descarga contiene caracteres no permitidos.".to_string());
+    }
+    let baja = limpia.to_ascii_lowercase();
+    if baja.contains("..") || baja.contains("%2e") {
+        return Err(
+            "La dirección de descarga contiene segmentos de ruta no permitidos.".to_string(),
+        );
+    }
+
+    let parsed = reqwest::Url::parse(limpia)
+        .map_err(|_| "La dirección de descarga no es una URL válida.".to_string())?;
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("github.com")
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.path().starts_with(prefijo_ruta)
+    {
+        return Err(
+            "La dirección de descarga no corresponde al repositorio oficial de Lokus."
+                .to_string(),
+        );
+    }
+
+    Ok(parsed.as_str().to_string())
+}
+
 pub fn validar_url_release_oficial(url: &str) -> Result<String, String> {
     let limpia = url.trim();
     if !limpia.starts_with(GITHUB_REPO_WEB_PREFIX) {
@@ -366,13 +404,7 @@ pub fn validar_url_release_oficial(url: &str) -> Result<String, String> {
                 .to_string(),
         );
     }
-    if limpia
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || c == '\'' || c == '"')
-    {
-        return Err("La dirección de descarga contiene caracteres no permitidos.".to_string());
-    }
-    Ok(limpia.to_string())
+    validar_url_github_con_prefijo_ruta(limpia, GITHUB_REPO_PATH_PREFIX)
 }
 
 pub fn abrir_url_actualizacion(url: &str) -> Result<(), String> {
@@ -480,6 +512,210 @@ pub async fn verificar_actualizacion() -> Result<InfoActualizacion, String> {
     }
 
     Ok(info)
+}
+
+pub fn validar_solicitud_descarga_apk(
+    url: &str,
+    nombre_archivo: &str,
+    sha256_esperado: &str,
+) -> Result<(String, String, String), String> {
+    let url_limpia = validar_url_github_con_prefijo_ruta(url, GITHUB_RELEASE_ASSET_PATH_PREFIX)?;
+
+    let nombre_limpio = nombre_archivo.trim();
+    let nombre_valido = !nombre_limpio.is_empty()
+        && !nombre_limpio.contains("..")
+        && !nombre_limpio.contains('/')
+        && !nombre_limpio.contains('\\')
+        && nombre_limpio.to_ascii_lowercase().ends_with(".apk")
+        && nombre_limpio
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !nombre_valido {
+        return Err("Nombre de archivo APK inválido.".to_string());
+    }
+
+    let sha_limpio = sha256_esperado.trim().to_ascii_lowercase();
+    let sha_valido = sha_limpio.len() == 64 && sha_limpio.bytes().all(|b| b.is_ascii_hexdigit());
+    if !sha_valido {
+        return Err(
+            "Falta la huella de verificación SHA-256 válida para instalar con seguridad."
+                .to_string(),
+        );
+    }
+
+    Ok((url_limpia, nombre_limpio.to_string(), sha_limpio))
+}
+
+pub fn finalizar_apk_verificado_en(
+    carpeta_updates: &Path,
+    ruta_parcial: &Path,
+    nombre_archivo: &str,
+    total_leido: usize,
+    sha_real: &str,
+    sha256_esperado: &str,
+) -> Result<PathBuf, String> {
+    if total_leido == 0 || total_leido > MAX_APK_BYTES {
+        let _ = std::fs::remove_file(ruta_parcial);
+        return Err("El archivo descargado está vacío o supera el tamaño permitido.".to_string());
+    }
+
+    let sha_esperado_norm = sha256_esperado.trim().to_ascii_lowercase();
+    if sha_real.trim().to_ascii_lowercase() != sha_esperado_norm {
+        let _ = std::fs::remove_file(ruta_parcial);
+        return Err(
+            "La verificación de seguridad (SHA-256) falló: el archivo descargado no coincide con el original."
+                .to_string(),
+        );
+    }
+
+    if let Ok(entries) = std::fs::read_dir(carpeta_updates) {
+        for entry in entries.flatten() {
+            let ruta = entry.path();
+            if ruta == ruta_parcial || !ruta.is_file() {
+                continue;
+            }
+            let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if lower.ends_with(".apk") || lower.ends_with(".tmp") || lower.ends_with(".part") {
+                let _ = std::fs::remove_file(&ruta);
+            }
+        }
+    }
+
+    let ruta_final = carpeta_updates.join(nombre_archivo);
+    if let Err(e) = std::fs::rename(ruta_parcial, &ruta_final) {
+        let _ = std::fs::remove_file(ruta_parcial);
+        return Err(format!("No se pudo finalizar el archivo de actualización: {}", e));
+    }
+
+    Ok(ruta_final)
+}
+
+pub fn guardar_apk_verificado_en(
+    carpeta_updates: &Path,
+    nombre_archivo: &str,
+    bytes: &[u8],
+    sha256_esperado: &str,
+) -> Result<PathBuf, String> {
+    if bytes.is_empty() || bytes.len() > MAX_APK_BYTES {
+        return Err("El archivo descargado está vacío o supera el tamaño permitido.".to_string());
+    }
+
+    let sha_esperado_norm = sha256_esperado.trim().to_ascii_lowercase();
+    let sha_real = crate::ingesta::sha256_hex(bytes);
+    if sha_real != sha_esperado_norm {
+        return Err(
+            "La verificación de seguridad (SHA-256) falló: el archivo descargado no coincide con el original."
+                .to_string(),
+        );
+    }
+
+    std::fs::create_dir_all(carpeta_updates)
+        .map_err(|e| format!("No se pudo preparar la carpeta temporal de actualización: {}", e))?;
+
+    let ruta_tmp = carpeta_updates.join(format!("{}.tmp", nombre_archivo));
+    std::fs::write(&ruta_tmp, bytes)
+        .map_err(|e| format!("No se pudo guardar el instalador descargado: {}", e))?;
+
+    finalizar_apk_verificado_en(
+        carpeta_updates,
+        &ruta_tmp,
+        nombre_archivo,
+        bytes.len(),
+        &sha_real,
+        &sha_esperado_norm,
+    )
+}
+
+pub async fn descargar_apk_actualizacion(
+    url: &str,
+    nombre_archivo: &str,
+    sha256_esperado: &str,
+) -> Result<String, String> {
+    use std::io::Write;
+
+    let (url_limpia, nombre_limpio, sha_limpio) =
+        validar_solicitud_descarga_apk(url, nombre_archivo, sha256_esperado)?;
+
+    let cliente = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent(format!("Lokus/{}", VERSION_ACTUAL))
+        .build()
+        .map_err(|e| format!("No se pudo iniciar la descarga de la actualización: {}", e))?;
+
+    let mut resp = cliente
+        .get(&url_limpia)
+        .send()
+        .await
+        .map_err(|e| format!("No se pudo descargar la actualización: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "No se pudo descargar el instalador (estado {}).",
+            resp.status().as_u16()
+        ));
+    }
+
+    if let Some(len) = resp.content_length() {
+        if len > MAX_APK_BYTES as u64 {
+            return Err("El instalador excede el tamaño máximo permitido (120 MB).".to_string());
+        }
+    }
+
+    let carpeta = crate::rutas::ruta_cache_actualizaciones();
+    std::fs::create_dir_all(&carpeta)
+        .map_err(|e| format!("No se pudo preparar la carpeta temporal de actualización: {}", e))?;
+    let ruta_parcial = carpeta.join(format!("{}.{}.part", nombre_limpio, std::process::id()));
+    let mut archivo = std::fs::File::create(&ruta_parcial)
+        .map_err(|e| format!("No se pudo crear el archivo temporal de actualización: {}", e))?;
+
+    let mut hasher = crate::ingesta::Sha256Hasher::new();
+    let mut total_leido: usize = 0;
+
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let nuevo_total = total_leido.saturating_add(chunk.len());
+                if nuevo_total > MAX_APK_BYTES {
+                    drop(archivo);
+                    let _ = std::fs::remove_file(&ruta_parcial);
+                    return Err(
+                        "El instalador excede el tamaño máximo permitido (120 MB).".to_string(),
+                    );
+                }
+                if let Err(e) = archivo.write_all(&chunk) {
+                    drop(archivo);
+                    let _ = std::fs::remove_file(&ruta_parcial);
+                    return Err(format!("No se pudo escribir el instalador en disco: {}", e));
+                }
+                hasher.update(&chunk);
+                total_leido = nuevo_total;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                drop(archivo);
+                let _ = std::fs::remove_file(&ruta_parcial);
+                return Err(format!("Error recibiendo datos de la actualización: {}", e));
+            }
+        }
+    }
+
+    if let Err(e) = archivo.flush() {
+        drop(archivo);
+        let _ = std::fs::remove_file(&ruta_parcial);
+        return Err(format!("No se pudo completar la escritura del instalador: {}", e));
+    }
+    drop(archivo);
+
+    let sha_real = hasher.finalize_hex();
+    let _ruta = finalizar_apk_verificado_en(
+        &carpeta,
+        &ruta_parcial,
+        &nombre_limpio,
+        total_leido,
+        &sha_real,
+        &sha_limpio,
+    )?;
+    Ok(nombre_limpio)
 }
 
 #[cfg(test)]
@@ -701,5 +937,100 @@ mod tests {
         assert!(validar_url_release_oficial("https://evil.example.com/Trsitamskull/Lokus").is_err());
         assert!(validar_url_release_oficial("https://github.com/Trsitamskull/Lokus/a b").is_err());
         assert!(validar_url_release_oficial("https://github.com/Trsitamskull/Lokus/'test'").is_err());
+    }
+
+    #[test]
+    fn test_validar_solicitud_descarga_apk_bloquea_url_traversal_y_sha_invalido() {
+        let sha_ok = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let url_ok = "https://github.com/Trsitamskull/Lokus/releases/download/v6.2.0/Lokus_6.2.0_android_arm64.apk";
+
+        assert!(validar_solicitud_descarga_apk(
+            "https://evil.example.com/Lokus.apk",
+            "Lokus.apk",
+            sha_ok
+        )
+        .is_err());
+        assert!(validar_solicitud_descarga_apk(
+            "https://github.com/Trsitamskull/Lokus/releases/download/../../../../otro/repo/releases/download/v1/payload.apk",
+            "payload.apk",
+            sha_ok
+        )
+        .is_err());
+        assert!(validar_solicitud_descarga_apk(
+            "https://github.com/Trsitamskull/Lokus/releases/download/%2e%2e/otro/Lokus.apk",
+            "Lokus.apk",
+            sha_ok
+        )
+        .is_err());
+        assert!(validar_solicitud_descarga_apk(
+            &format!("{}?token=abc", url_ok),
+            "Lokus.apk",
+            sha_ok
+        )
+        .is_err());
+        assert!(validar_solicitud_descarga_apk(
+            "https://user@github.com/Trsitamskull/Lokus/releases/download/v6.2.0/Lokus.apk",
+            "Lokus.apk",
+            sha_ok
+        )
+        .is_err());
+        assert!(validar_solicitud_descarga_apk(url_ok, "../Lokus.apk", sha_ok).is_err());
+        assert!(validar_solicitud_descarga_apk(url_ok, "a/b.apk", sha_ok).is_err());
+        assert!(validar_solicitud_descarga_apk(url_ok, "Lokus.exe", sha_ok).is_err());
+        assert!(validar_solicitud_descarga_apk(url_ok, "Lokus.apk", "").is_err());
+        assert!(validar_solicitud_descarga_apk(url_ok, "Lokus.apk", "abc").is_err());
+
+        let (u, n, s) = validar_solicitud_descarga_apk(
+            url_ok,
+            "Lokus_6.2.0_android_arm64.apk",
+            &sha_ok.to_ascii_uppercase(),
+        )
+        .expect("solicitud válida debe aprobar");
+        assert_eq!(u, url_ok);
+        assert_eq!(n, "Lokus_6.2.0_android_arm64.apk");
+        assert_eq!(s, sha_ok);
+    }
+
+    #[test]
+    fn test_guardar_apk_verificado_verifica_sha256_y_limpia_apks_previos() {
+        let carpeta = std::env::temp_dir().join(format!(
+            "lokus_test_apk_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&carpeta).expect("crear carpeta updates");
+
+        let viejo = carpeta.join("Lokus_6.1.0_android_arm64.apk");
+        std::fs::write(&viejo, b"viejo").expect("escribir apk previo");
+
+        let contenido = b"contenido-apk-simulado";
+        let sha_real = crate::ingesta::sha256_hex(contenido);
+        let sha_malo = "0".repeat(64);
+
+        let err = guardar_apk_verificado_en(
+            &carpeta,
+            "Lokus_6.2.0_android_arm64.apk",
+            contenido,
+            &sha_malo,
+        )
+        .expect_err("hash incorrecto debe fallar");
+        assert!(err.contains("SHA-256"), "{}", err);
+        assert!(!carpeta.join("Lokus_6.2.0_android_arm64.apk").exists());
+        assert!(viejo.exists(), "no debe limpiar previos si falla el hash");
+
+        let guardado = guardar_apk_verificado_en(
+            &carpeta,
+            "Lokus_6.2.0_android_arm64.apk",
+            contenido,
+            &sha_real,
+        )
+        .expect("hash correcto debe guardar");
+        assert!(guardado.exists());
+        assert!(!viejo.exists(), "apk previo obsoleto debe limpiarse");
+
+        let _ = std::fs::remove_dir_all(&carpeta);
     }
 }

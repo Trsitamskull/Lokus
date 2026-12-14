@@ -387,6 +387,7 @@ function mockTauriInit(opts = {}) {
     drive: [],
     abrirTiendaLinux: 0,
     abrirUrlActualizacion: [],
+    descargarApkActualizacion: [],
   };
 
   window.__TAURI_INTERNALS__ = {
@@ -1974,6 +1975,9 @@ function mockTauriInit(opts = {}) {
         case "cmd_abrir_url_actualizacion":
           window.__LOKUS_TEST_CALLS__.abrirUrlActualizacion.push(args.url);
           return null;
+        case "cmd_descargar_apk_actualizacion":
+          window.__LOKUS_TEST_CALLS__.descargarApkActualizacion.push(args);
+          return args.nombreArchivo;
         default:
           return null;
       }
@@ -4916,6 +4920,99 @@ test.describe("Lokus UI smoke checks", () => {
 
     const opened = await page.evaluate(() => window.__LOKUS_ANDROID_EXTERNAL_URLS__);
     expect(opened).toEqual(["https://github.com/Trsitamskull/Lokus/releases/tag/v6.2.0"]);
+
+    expect(errors).toEqual([]);
+  });
+
+  test("Android 360x780 descarga con SHA-256, guía permiso y lanza instalador nativo", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    const shaValido = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    await page.setViewportSize({ width: 360, height: 780 });
+    await page.addInitScript(mockTauriInit, {
+      actualizacionDisponible: {
+        version_actual: "6.1.0",
+        version_disponible: "6.2.0",
+        hay_actualizacion: true,
+        notas: "Instalador directo Android.",
+        url_release: "https://github.com/Trsitamskull/Lokus/releases/tag/v6.2.0",
+        apk_url:
+          "https://github.com/Trsitamskull/Lokus/releases/download/v6.2.0/Lokus_6.2.0_android_arm64.apk",
+        apk_nombre: "Lokus_6.2.0_android_arm64.apk",
+        apk_sha256: shaValido,
+        plataforma: "android",
+        repo_fedora_configurado: false,
+        tiene_tienda_linux: false,
+        comando_actualizacion_linux: null,
+      },
+    });
+    await page.addInitScript(() => {
+      window.__LOKUS_ANDROID_INSTALL_CALLS__ = [];
+      window.LokusAndroid = {
+        isAvailable: () => true,
+        installUpdateApk: (fileName) => {
+          window.__LOKUS_ANDROID_INSTALL_CALLS__.push(fileName);
+          if (window.__LOKUS_ANDROID_INSTALL_CALLS__.length === 1) {
+            return JSON.stringify({
+              ok: false,
+              needsPermission: true,
+              message:
+                "Activa 'Permitir desde esta fuente' para Lokus y vuelve a pulsar Descargar e instalar.",
+            });
+          }
+          return JSON.stringify({ ok: true });
+        },
+      };
+    });
+    await page.goto("/");
+
+    const btnActualizar = page.locator(".update-trigger-btn");
+    await expect(btnActualizar).toBeVisible();
+    await btnActualizar.click();
+
+    const dialogo = page.locator("dialog[open]");
+    await expect(dialogo).toBeVisible();
+    const btnInstalar = dialogo.getByRole("button", { name: "Descargar e instalar" });
+    await expect(btnInstalar).toBeVisible();
+    await expect(dialogo.getByRole("button", { name: "Ver en GitHub" })).toBeVisible();
+
+    const mobileOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth
+    );
+    expect(mobileOverflow).toBe(false);
+
+    // Primera pulsación: Android pide permiso de orígenes desconocidos -> modal sigue abierto con guía
+    await btnInstalar.click();
+    await expect(dialogo).toBeVisible();
+    await expect(dialogo.locator(".update-status-note")).toContainText(
+      "Permitir desde esta fuente"
+    );
+
+    // Segunda pulsación tras conceder permiso -> reutiliza el APK ya descargado (1 sola descarga), lanza instalador y cierra modal
+    await btnInstalar.click();
+    await expect(dialogo).toBeHidden();
+    await expect(page.locator(".toast")).toContainText("Abriendo instalador de Android");
+
+    const calls = await page.evaluate(() => ({
+      descargas: window.__LOKUS_TEST_CALLS__.descargarApkActualizacion,
+      nativo: window.__LOKUS_ANDROID_INSTALL_CALLS__,
+    }));
+    expect(calls.descargas).toHaveLength(1);
+    expect(calls.descargas[0]).toEqual({
+      url: "https://github.com/Trsitamskull/Lokus/releases/download/v6.2.0/Lokus_6.2.0_android_arm64.apk",
+      nombreArchivo: "Lokus_6.2.0_android_arm64.apk",
+      sha256Esperado: shaValido,
+    });
+    expect(calls.nativo).toEqual([
+      "Lokus_6.2.0_android_arm64.apk",
+      "Lokus_6.2.0_android_arm64.apk",
+    ]);
 
     expect(errors).toEqual([]);
   });

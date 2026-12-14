@@ -931,6 +931,15 @@ fn cmd_abrir_url_actualizacion(url: String) -> Result<(), String> {
     actualizaciones::abrir_url_actualizacion(&url)
 }
 
+#[tauri::command]
+async fn cmd_descargar_apk_actualizacion(
+    url: String,
+    nombre_archivo: String,
+    sha256_esperado: String,
+) -> Result<String, String> {
+    actualizaciones::descargar_apk_actualizacion(&url, &nombre_archivo, &sha256_esperado).await
+}
+
 #[cfg(not(mobile))]
 static CIERRE_SYNC_EN_CURSO: AtomicBool = AtomicBool::new(false);
 
@@ -1072,6 +1081,7 @@ pub fn run() {
             cmd_verificar_actualizacion,
             cmd_abrir_tienda_actualizaciones_linux,
             cmd_abrir_url_actualizacion,
+            cmd_descargar_apk_actualizacion,
         ])
         .run(tauri::generate_context!())
         .expect("error al ejecutar la aplicación Tauri");

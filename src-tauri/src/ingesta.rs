@@ -253,7 +253,14 @@ struct PaqueteValidadoEntrada {
 // SHA-256 estándar (FIPS 180-4) sin dependencias externas
 // ---------------------------------------------------------------------------
 
-pub fn sha256_hex(data: &[u8]) -> String {
+pub struct Sha256Hasher {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256Hasher {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -267,21 +274,19 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0xc67178f2,
     ];
 
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0x00);
+    pub fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_bytes: 0,
+        }
     }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    fn compress_block(h: &mut [u32; 8], chunk: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             let j = i * 4;
@@ -311,7 +316,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
             let temp1 = hh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[i])
+                .wrapping_add(Self::K[i])
                 .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
@@ -337,12 +342,75 @@ pub fn sha256_hex(data: &[u8]) -> String {
         h[7] = h[7].wrapping_add(hh);
     }
 
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{:08x}", word);
+    pub fn update(&mut self, mut data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+
+        if self.buffer_len > 0 {
+            let faltante = 64 - self.buffer_len;
+            let tomar = faltante.min(data.len());
+            self.buffer[self.buffer_len..self.buffer_len + tomar].copy_from_slice(&data[..tomar]);
+            self.buffer_len += tomar;
+            data = &data[tomar..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                Self::compress_block(&mut self.state, &block);
+                self.buffer_len = 0;
+            }
+        }
+
+        while data.len() >= 64 {
+            let (cabeza, resto) = data.split_at(64);
+            let mut block = [0u8; 64];
+            block.copy_from_slice(cabeza);
+            Self::compress_block(&mut self.state, &block);
+            data = resto;
+        }
+
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffer_len = data.len();
+        }
     }
-    out
+
+    pub fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buffer[self.buffer_len] = 0x80;
+        self.buffer_len += 1;
+
+        if self.buffer_len > 56 {
+            self.buffer[self.buffer_len..64].fill(0);
+            let block = self.buffer;
+            Self::compress_block(&mut self.state, &block);
+            self.buffer_len = 0;
+        }
+
+        self.buffer[self.buffer_len..56].fill(0);
+        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buffer;
+        Self::compress_block(&mut self.state, &block);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{:08x}", word);
+        }
+        out
+    }
+}
+
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize_hex()
 }
 
 fn short_hash(s: &str) -> String {
@@ -3126,5 +3194,35 @@ mod tests {
             "Copia .lokus inst-b no debe sumar doble evidencia a J10M: alpha={}",
             j10m.alpha
         );
+    }
+
+    #[test]
+    fn test_sha256_hasher_streaming_y_vectores() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 119, 128, 257] {
+            let datos: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+            let completo = sha256_hex(&datos);
+            for paso in [1usize, 7, 13] {
+                let mut hasher = Sha256Hasher::new();
+                for chunk in datos.chunks(paso) {
+                    hasher.update(chunk);
+                }
+                assert_eq!(
+                    hasher.finalize_hex(),
+                    completo,
+                    "discrepancia streaming len={} paso={}",
+                    len,
+                    paso
+                );
+            }
+        }
     }
 }

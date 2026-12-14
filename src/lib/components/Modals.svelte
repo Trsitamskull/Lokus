@@ -149,8 +149,11 @@
     onReiniciarMemoriaAmbito = null,
     infoActualizacion = null,
     abriendoTiendaLinux = false,
+    descargandoActualizacion = false,
+    mensajeEstadoActualizacion = "",
     onAbrirTiendaLinux = () => {},
     onAbrirDescarga = () => {},
+    onInstalarAndroid = () => {},
     onCopiarComandoActualizacion = () => {},
   } = $props();
 
@@ -363,7 +366,7 @@
     aria-labelledby="dialog-heading"
     oncancel={(e) => {
       const until = Number(dialogEl?.dataset.blockCancelUntil || 0);
-      if (Date.now() <= until) {
+      if (Date.now() <= until || (modalActivo === "actualizacion" && descargandoActualizacion)) {
         e.preventDefault();
       }
     }}
@@ -1917,8 +1920,11 @@
       <UpdateModal
         {infoActualizacion}
         {abriendoTiendaLinux}
+        {descargandoActualizacion}
+        {mensajeEstadoActualizacion}
         {onAbrirTiendaLinux}
         {onAbrirDescarga}
+        {onInstalarAndroid}
         onCopiarComando={onCopiarComandoActualizacion}
         onCerrar={() => (modalActivo = null)}
       />

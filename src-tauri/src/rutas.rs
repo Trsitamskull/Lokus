@@ -29,6 +29,9 @@ static RUTAS_PRIORITARIAS: OnceLock<RutasApp> = OnceLock::new();
 /// Rutas de respaldo en escritorio en caso de que el entorno no exponga XDG / carpetas del usuario.
 static RUTAS_RESPALDO: OnceLock<RutasApp> = OnceLock::new();
 
+/// Carpeta caché prioritaria (en Android coincide con `Context.getCacheDir()` para FileProvider).
+static RUTA_CACHE_PRIORITARIA: OnceLock<PathBuf> = OnceLock::new();
+
 /// Construye el árbol de almacenamiento persistente dentro del directorio privado de la app móvil.
 pub fn rutas_desde_base_movil(base: &Path) -> RutasApp {
     RutasApp {
@@ -53,6 +56,9 @@ fn asegurar_directorios(rutas: &RutasApp) {
 ///   las rutas de Tauri como último respaldo si las variables del sistema no están disponibles.
 pub fn inicializar_rutas_tauri(app: &tauri::App) {
     let resolver = app.path();
+    if let Ok(cache_dir) = resolver.app_cache_dir() {
+        let _ = RUTA_CACHE_PRIORITARIA.set(cache_dir);
+    }
     let base = resolver
         .app_data_dir()
         .or_else(|_| resolver.app_config_dir())
@@ -112,6 +118,20 @@ pub fn ruta_descargas_respaldo() -> Option<PathBuf> {
         let _ = fs::create_dir_all(&r.descargas_dir);
         r.descargas_dir.clone()
     })
+}
+
+pub fn ruta_cache_actualizaciones_desde(base_cache: &Path) -> PathBuf {
+    base_cache.join("updates")
+}
+
+pub fn ruta_cache_actualizaciones() -> PathBuf {
+    let base = RUTA_CACHE_PRIORITARIA
+        .get()
+        .cloned()
+        .unwrap_or_else(std::env::temp_dir);
+    let carpeta = ruta_cache_actualizaciones_desde(&base);
+    let _ = fs::create_dir_all(&carpeta);
+    carpeta
 }
 
 pub fn inferir_mime_exportado(nombre: &str) -> &'static str {
@@ -327,5 +347,14 @@ mod tests {
             .expect("limpieza repetida debe ser idempotente");
 
         let _ = fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn test_ruta_cache_actualizaciones_desde() {
+        let base = PathBuf::from("/data/user/0/com.josebustamante.gestoraudiencias/cache");
+        assert_eq!(
+            ruta_cache_actualizaciones_desde(&base),
+            base.join("updates")
+        );
     }
 }

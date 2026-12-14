@@ -4,6 +4,7 @@
     ArrowUpCircle,
     ArrowRight,
     Copy,
+    Download,
     ExternalLink,
     RefreshCw,
   } from "@lucide/svelte";
@@ -14,8 +15,11 @@
   let {
     infoActualizacion,
     abriendoTiendaLinux = false,
+    descargandoActualizacion = false,
+    mensajeEstadoActualizacion = "",
     onAbrirTiendaLinux = () => {},
     onAbrirDescarga = () => {},
+    onInstalarAndroid = () => {},
     onCopiarComando = () => {},
     onCerrar = () => {},
   } = $props();
@@ -37,6 +41,16 @@
   let comandoLinux = $derived(
     String(infoActualizacion?.comando_actualizacion_linux || "sudo dnf upgrade --refresh")
   );
+  let puedeInstalarAndroidNativo = $derived(
+    esAndroid &&
+      Boolean(
+        infoActualizacion?.apk_url &&
+          infoActualizacion?.apk_nombre &&
+          infoActualizacion?.apk_sha256
+      ) &&
+      typeof window !== "undefined" &&
+      typeof window.LokusAndroid?.installUpdateApk === "function"
+  );
 </script>
 
 <div class="modal-header">
@@ -49,6 +63,7 @@
     class="mini-icon-btn"
     aria-label="Cerrar"
     onclick={onCerrar}
+    disabled={descargandoActualizacion}
   >
     <X size={15} />
   </button>
@@ -93,6 +108,13 @@
     <p class="update-hint">
       Esta copia en Linux se instaló manualmente. Abre la página oficial de descargas en GitHub para obtener la nueva versión.
     </p>
+  {:else if puedeInstalarAndroidNativo}
+    <p class="update-hint">
+      Lokus descargará el instalador oficial, comprobará su firma de seguridad (SHA-256) y abrirá la pantalla de actualización de Android automáticamente.
+    </p>
+    {#if mensajeEstadoActualizacion}
+      <div class="update-status-note" role="status">{mensajeEstadoActualizacion}</div>
+    {/if}
   {:else if esAndroid}
     <p class="update-hint">
       Ya está lista la nueva versión de Lokus para tu teléfono Android. Puedes abrir la página oficial de versiones para descargar el instalador.
@@ -105,7 +127,12 @@
 </div>
 
 <div class="modal-footer">
-  <button type="button" class="btn btn-subtle" onclick={onCerrar}>
+  <button
+    type="button"
+    class="btn btn-subtle"
+    onclick={onCerrar}
+    disabled={descargandoActualizacion}
+  >
     Más tarde
   </button>
 
@@ -127,6 +154,27 @@
       <RefreshCw size={14} />
       <span>
         {abriendoTiendaLinux ? "Abriendo tienda..." : "Abrir actualizaciones del sistema"}
+      </span>
+    </button>
+  {:else if puedeInstalarAndroidNativo}
+    <button
+      type="button"
+      class="btn btn-subtle"
+      onclick={() => onAbrirDescarga(urlDescarga)}
+      disabled={descargandoActualizacion}
+    >
+      <ExternalLink size={14} />
+      <span>Ver en GitHub</span>
+    </button>
+    <button
+      type="button"
+      class="btn btn-solid"
+      onclick={onInstalarAndroid}
+      disabled={descargandoActualizacion}
+    >
+      <Download size={14} />
+      <span>
+        {descargandoActualizacion ? "Descargando y verificando..." : "Descargar e instalar"}
       </span>
     </button>
   {:else}

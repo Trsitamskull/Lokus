@@ -4,6 +4,18 @@
 
 ---
 
+## `2026-12-14` — Parte 3 de 3: Descarga verificada por SHA-256 e instalador nativo en Android (`feat/actualizacion-nativa-android`)
+- **Descarga segura en Rust (`src-tauri/src/rutas.rs`, `src-tauri/src/actualizaciones.rs`, `src-tauri/src/ingesta.rs`, `src-tauri/src/lib.rs`):**
+  - Registrado `RUTA_CACHE_PRIORITARIA` (`app_cache_dir`) y helpers `ruta_cache_actualizaciones_desde` / `ruta_cache_actualizaciones` (`<cache>/updates`).
+  - Añadido `Sha256Hasher` incremental en `ingesta.rs` y `validar_url_github_con_prefijo_ruta` (parseo `reqwest::Url::parse`, bloqueo de `..`, `%2e`, query, credenciales, puertos y hosts externos) en `actualizaciones.rs`.
+  - Añadido `cmd_descargar_apk_actualizacion`: escribe los fragmentos de red directamente en archivo `.part` mientras calcula `SHA-256` en streaming (sin mantener dos copias del `.apk` en RAM; límite `120 MB`), limpia obsoletos tras verificar y renombra atómicamente vía `finalizar_apk_verificado_en`.
+- **Instalador nativo Android (`scripts/configure-android.mjs`, `src/App.svelte`, `src/lib/components/Modals.svelte`, `src/lib/components/UpdateModal.svelte`, `src/app.css`):**
+  - Añadido `<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />`, `<cache-path name="lokus_updates" path="updates/" />` en `file_paths.xml` y `@JavascriptInterface fun installUpdateApk(fileName)` con verificación de ruta canónica en `cacheDir/updates/`, apertura guiada de `ACTION_MANAGE_UNKNOWN_APP_SOURCES` si falta permiso e instalación mediante `FileProvider` + `Intent.ACTION_VIEW`.
+  - Conectado botón **"Descargar e instalar"** en `UpdateModal.svelte` (conservando **"Ver en GitHub"**), reutilizando `apkDescargadoVerificado` tras conceder permiso sin descargar dos veces y protegiendo el cierre con `Escape`/`Atrás`/`oncancel` y `modalActivo === "actualizacion"` durante la descarga.
+- **Pruebas:** Añadidas pruebas unitarias en Rust (`ingesta`, `rutas`, `actualizaciones`), validación `configure-android.mjs --check`, `audit_ui.py` (`18` excepciones base) y prueba E2E móvil (`360×780`) en `tests/ui.spec.mjs` (`32/32` aprobadas).
+
+---
+
 ## `2026-12-14` — Parte 2 de 3: Detector silencioso de actualizaciones en Rust y aviso discreto en la UI (`feat/aviso-actualizaciones-ui`)
 - **Backend de actualizaciones (`src-tauri/src/actualizaciones.rs`, `src-tauri/src/sync_drive.rs`, `src-tauri/src/lib.rs`):**
   - Añadido `actualizaciones::verificar_actualizacion` (consulta asíncrona silenciosa a `releases/latest` con timeout `8s`, comparación semver estricta ignorando `draft`/`prerelease`, extracción del activo `.apk` + `SHA256SUMS-android.txt`, validación estricta de URLs `https://github.com/Trsitamskull/Lokus/` y verificación real de `/etc/yum.repos.d/lokus.repo` mediante `repo_fedora_configurado_en`), `actualizaciones::abrir_tienda_actualizaciones_linux` y `actualizaciones::abrir_url_actualizacion` (reutilizando `sync_drive::abrir_url_en_navegador_sistema`).
