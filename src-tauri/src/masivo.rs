@@ -946,10 +946,14 @@ fn es_linea_inicio_caso_independiente(linea: &str) -> bool {
 }
 
 fn segmentar_por_parrafos_judiciales(texto: &str) -> Vec<String> {
+    // Las filas de resumen independientes (`Total de audiencias: 3`) se excluyen antes de
+    // agrupar para que no se unan como continuación al último caso y lo descarten.
     let lineas_no_vacias: Vec<&str> = texto
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !es_encabezado_documento_puro(l))
+        .filter(|l| {
+            !l.is_empty() && !es_encabezado_documento_puro(l) && !es_fila_resumen_sin_audiencia(l)
+        })
         .collect();
     if lineas_no_vacias.len() < 3 {
         return Vec::new();
@@ -1027,12 +1031,9 @@ fn segmentar_por_parrafos_judiciales(texto: &str) -> Vec<String> {
             .get(pos + 1)
             .copied()
             .unwrap_or(lineas_no_vacias.len());
-        let bloque = lineas_no_vacias[ini..fin]
-            .iter()
-            .copied()
-            .filter(|l| !es_encabezado_fecha_etiquetado(l))
-            .collect::<Vec<_>>()
-            .join("\n");
+        // Solo se descartan encabezados `Fecha:` compartidos (antes del primer caso);
+        // una `Fecha:` posterior es una continuación real (reprogramación) y se conserva.
+        let bloque = lineas_no_vacias[ini..fin].join("\n");
         if !bloque.is_empty() {
             casos.push(bloque);
         }
@@ -8860,6 +8861,24 @@ Audiencia de juicio oral contra Persona Ejemplo el 20/11/2026 realizada";
         let segs_pj = segmentar_casos_determinista(procesado_con_juzgado);
         assert_eq!(segs_pj.len(), 1, "Cabecera Procesado + Juzgado no debe descartarse ni perderse: {segs_pj:?}");
         assert!(segs_pj[0].contains("Procesado: Persona Ejemplo"));
+
+        let con_resumen = "\
+Acusación contra Persona Alfa el 18 de noviembre de 2026 realizada
+Preparatoria contra Persona Beta el 19 de noviembre de 2026 realizada
+Legalización contra Persona Gamma el 20 de noviembre de 2026 realizada
+Total de audiencias: 3";
+        let segs_res = segmentar_casos_determinista(con_resumen);
+        assert_eq!(segs_res.len(), 3, "El resumen no debe fusionarse ni descartar la última audiencia: {segs_res:?}");
+        assert!(segs_res.iter().all(|s| !s.to_lowercase().contains("total de audiencias")));
+
+        let con_fecha_reprogramada = "\
+Audiencia de acusación contra Persona Alfa el 18/11/2026 realizada
+Fecha: 20/12/2026 reprogramada
+Audiencia preparatoria contra Persona Beta el 19/11/2026 realizada
+Audiencia de juicio oral contra Persona Gamma el 20/11/2026 realizada";
+        let segs_fr = segmentar_casos_determinista(con_fecha_reprogramada);
+        assert_eq!(segs_fr.len(), 3, "{segs_fr:?}");
+        assert!(segs_fr[0].contains("Fecha: 20/12/2026 reprogramada"));
     }
 
     #[test]

@@ -8,7 +8,8 @@
 - **Segmentación determinista por párrafos (`src-tauri/src/masivo.rs`):**
   - Extraído `es_cuerpo_audiencia_completa` como criterio compartido entre `es_parrafo_independiente_para_segmentar` y `segmentar_por_parrafos_judiciales`.
   - Cuando todas las líneas etiquetadas no-fecha comparten una única etiqueta repetida de cabecera completa (`Audiencia:`, `Juzgado:`, `Despacho:` o `Despacho judicial:`) y cada una describe una audiencia completa (`>= 3`), `segmentar_por_parrafos_judiciales` las separa en casos individuales mientras mantiene bloqueadas las fichas con etiquetas mixtas (`Audiencia:` + `Juzgado:` + `Observaciones:`).
-  - Cada segmento agrupado en `segmentar_por_parrafos_judiciales` conserva debajo todas sus líneas de continuación u observación (`indices_inicio[pos]..fin`, excluyendo únicamente encabezados compartidos `Fecha:`/`Día:`) unidas con `"\n"`.
+  - Cada segmento agrupado en `segmentar_por_parrafos_judiciales` conserva debajo todas sus líneas de continuación u observación (`indices_inicio[pos]..fin`) unidas con `"\n"`; solo se omite un encabezado `Fecha:`/`Día:` compartido situado antes del primer caso, de modo que una `Fecha: ... reprogramada` posterior se conserva. Las filas de resumen independientes (`Total de audiencias: N`) se excluyen antes de agrupar.
+  - Límite conocido: la separación exige que los inicios de caso sean al menos la mitad de las líneas no vacías; con muchas más continuaciones que audiencias el bloque se delega a los demás divisores.
   - `es_cabecera_sujeto_solo` deja de excluir `juzgado`/`despacho` para proteger cabeceras `Procesado: ... - Juzgado ...` sin radicado ni resultado cuando anteceden a líneas judiciales.
 - **Verificación:** `cargo test --manifest-path src-tauri/Cargo.toml --offline`: **`204` unitarias + `8` integración = `212` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]`).
 
