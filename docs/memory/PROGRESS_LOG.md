@@ -5,13 +5,14 @@
 ---
 
 ## `2026-12-14` — Parte 3 de 3: Descarga verificada por SHA-256 e instalador nativo en Android (`feat/actualizacion-nativa-android`)
-- **Descarga segura en Rust (`src-tauri/src/rutas.rs`, `src-tauri/src/actualizaciones.rs`, `src-tauri/src/lib.rs`):**
+- **Descarga segura en Rust (`src-tauri/src/rutas.rs`, `src-tauri/src/actualizaciones.rs`, `src-tauri/src/ingesta.rs`, `src-tauri/src/lib.rs`):**
   - Registrado `RUTA_CACHE_PRIORITARIA` (`app_cache_dir`) y helpers `ruta_cache_actualizaciones_desde` / `ruta_cache_actualizaciones` (`<cache>/updates`).
-  - Añadido `cmd_descargar_apk_actualizacion` (`validar_solicitud_descarga_apk` restringido a `releases/download/` oficial, nombre `.apk` sin traversal y SHA-256 de 64 hex obligatorio; descarga por streaming con tope `120 MB`; verificación con `crate::ingesta::sha256_hex` y escritura atómica + limpieza de APKs previos en `guardar_apk_verificado_en`).
+  - Añadido `Sha256Hasher` incremental en `ingesta.rs` y `validar_url_github_con_prefijo_ruta` (parseo `reqwest::Url::parse`, bloqueo de `..`, `%2e`, query, credenciales, puertos y hosts externos) en `actualizaciones.rs`.
+  - Añadido `cmd_descargar_apk_actualizacion`: escribe los fragmentos de red directamente en archivo `.part` mientras calcula `SHA-256` en streaming (sin mantener dos copias del `.apk` en RAM; límite `120 MB`), limpia obsoletos tras verificar y renombra atómicamente vía `finalizar_apk_verificado_en`.
 - **Instalador nativo Android (`scripts/configure-android.mjs`, `src/App.svelte`, `src/lib/components/Modals.svelte`, `src/lib/components/UpdateModal.svelte`, `src/app.css`):**
   - Añadido `<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />`, `<cache-path name="lokus_updates" path="updates/" />` en `file_paths.xml` y `@JavascriptInterface fun installUpdateApk(fileName)` con verificación de ruta canónica en `cacheDir/updates/`, apertura guiada de `ACTION_MANAGE_UNKNOWN_APP_SOURCES` si falta permiso e instalación mediante `FileProvider` + `Intent.ACTION_VIEW`.
-  - Conectado botón **"Descargar e instalar"** en `UpdateModal.svelte` cuando el puente nativo y la huella SHA-256 están disponibles (conservando también **"Ver en GitHub"**), con bloque `.update-status-note`.
-- **Pruebas:** Añadidas 3 pruebas unitarias en Rust (`rutas` + `actualizaciones`), validación `configure-android.mjs --check`, `audit_ui.py` (`18` excepciones base) y prueba E2E móvil (`360×780`) en `tests/ui.spec.mjs` (`32/32` aprobadas).
+  - Conectado botón **"Descargar e instalar"** en `UpdateModal.svelte` (conservando **"Ver en GitHub"**), reutilizando `apkDescargadoVerificado` tras conceder permiso sin descargar dos veces y protegiendo el cierre con `Escape`/`Atrás`/`oncancel` y `modalActivo === "actualizacion"` durante la descarga.
+- **Pruebas:** Añadidas pruebas unitarias en Rust (`ingesta`, `rutas`, `actualizaciones`), validación `configure-android.mjs --check`, `audit_ui.py` (`18` excepciones base) y prueba E2E móvil (`360×780`) en `tests/ui.spec.mjs` (`32/32` aprobadas).
 
 ---
 
@@ -23,6 +24,28 @@
   - Verificación no bloqueante al iniciar (`onMount`): solo si hay versión nueva muestra `.update-trigger-btn` en `.header-right` (ubicada antes de las `@container` queries para conservar exactamente `40px × 40px` en `< 520px` sin desbordamiento horizontal en `360x780`), que abre `UpdateModal.svelte` con versiones, novedades, apertura nativa del navegador (`cmd_abrir_url_actualizacion` o `LokusAndroid.openExternalAuthUrl` sin `target="_blank"`), acceso siempre disponible a GitHub Releases, apertura de tienda del sistema solo cuando `repo_fedora_configurado` es `true`, y restauración automática de foco al cerrar.
 - **Pruebas:** Añadidas 3 pruebas E2E en `tests/ui.spec.mjs` (escritorio con repo configurado, escritorio sin repo configurado y móvil `360x780` verificando `40×40` y puente Android).
 - **Pendiente (Parte 3 de 3 en PR separado):** descarga verificada por SHA-256 + instalador nativo Android en `scripts/configure-android.mjs`, `actualizaciones.rs`, `rutas.rs` y `App.svelte`.
+
+---
+
+## `2026-12-14` — Cierre diferido de PR #31 (`umya-spreadsheet` 3.x) y nota de borde de año (`main`)
+- **Cierre de PR #31 y migración pendiente (`umya-spreadsheet` `2.3.3` → `3.1.1`):**
+  - Se cerró el PR #31 de Dependabot (`@dependabot ignore this major version`) para mantener estable `umya-spreadsheet = "2.3.3"` sin reabrir alertas por cambios mayores incompatibles.
+  - Cuando se decida migrar a `3.x` en un PR dedicado sobre [`src-tauri/src/excel.rs`](../../src-tauri/src/excel.rs) y [`src-tauri/src/sync_drive.rs`](../../src-tauri/src/sync_drive.rs), habrá que adaptar:
+    1. `Spreadsheet` → `Workbook` (`E0432`).
+    2. Retornos `Option` → `Result` en accesores de hoja (`.ok_or_else(...)` → `.map_err(...)`, `E0599`).
+    3. Valores `u32` devueltos por valor en lugar de referencia en pruebas (`E0614`).
+    4. Limpieza de llamadas marcadas `deprecated` (`get_cell_mut`, `get_sheet_mut`, `get_value` → `cell_mut`, `sheet_mut`, `value`).
+- **Pendiente opcional menor tras PR #35 (`src-tauri/src/masivo.rs`):** sin credenciales de IA, si un documento histórico lleva `"Año documento: 2026"` junto a una audiencia sin año explícito (ej. `"18 de noviembre"`) y se procesa en un año posterior (ej. marzo de 2027), `recortar_antes_de_observacion` recorta la línea de contexto y la fecha hereda el año de referencia actual en lugar de `2026`; cubrir en un micro-fix aparte con prueba de fecha de referencia fija si llega a requerirse.
+
+---
+
+## `2026-12-14` — Patrón positivo estricto para resúmenes y conservación de prefijo previo al primer caso (`fix/masivo-filtro-resumen-positivo`)
+- **Filtro único de resúmenes sin falsos positivos (`src-tauri/src/masivo.rs`):**
+  - Unificado `es_fila_resumen_sin_audiencia` con patrón positivo estricto (`es_encabezado_resumen_kpi_positivo` al inicio de línea —incluyendo `Porcentaje (%): ...` antes de normalizar— o fila tabular con `|` + `%` + etiqueta KPI inequívoca sin señales de tipo de audiencia) y rechazo inmediato ante radicados o señales de caso (`radicado`, `procesado`, `seguido contra`, ` contra `, o continuación de audiencia), eliminando la función duplicada `es_linea_total_resumen_estricto`.
+  - Con ello se conservan observaciones legítimas (como `"Se acordó el porcentaje de rebaja de pena..."`, incluso en filas con `|` y `%`) sin credenciales de IA, mientras se siguen excluyendo totales y KPIs (`"Total de audiencias: 3"`, `"Total de audiencias del Juzgado 2: 3"`, `"Porcentaje (%): 42.1%"`, filas de tabla KPI).
+- **Conservación del prefijo previo al primer caso (`segmentar_por_parrafos_judiciales`):**
+  - Las líneas anteriores a `indices_inicio[0]` (salvo encabezados compartidos `Fecha:`/`Día:`) se conservan: la que inicia una audiencia pendiente (`parece_parrafo_caso_judicial` / `es_inicio_caso_previo_adicional`) permanece como caso propio al inicio con sus continuaciones inmediatamente siguientes adjuntas (`casos.last_mut()`), y el contexto previo sin audiencia antecedente se anexa al primer caso bajo `"Contexto del documento: ..."` (recortado por `recortar_antes_de_observacion` antes de extraer `fecha_orden` para no pisar la fecha real de la audiencia).
+- **Pruebas:** Añadidas pruebas de conservación en ruta completa sin credenciales (`test_conservacion_observacion_porcentaje_y_prefijo_sin_credenciales`) y casos unitarios en `test_ficha_multilinea_no_se_divide_en_multiples_casos`; verificación con `cargo test --manifest-path src-tauri/Cargo.toml`: **`205` unitarias + `8` integración = `213` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]`).
 
 ---
 

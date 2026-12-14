@@ -366,7 +366,7 @@
     aria-labelledby="dialog-heading"
     oncancel={(e) => {
       const until = Number(dialogEl?.dataset.blockCancelUntil || 0);
-      if (Date.now() <= until) {
+      if (Date.now() <= until || (modalActivo === "actualizacion" && descargandoActualizacion)) {
         e.preventDefault();
       }
     }}

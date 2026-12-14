@@ -4814,7 +4814,7 @@ test.describe("Lokus UI smoke checks", () => {
     expect(errors).toEqual([]);
   });
 
-  test("Linux sin repo configurado ofrece descarga nativa en GitHub y guía para configurar Fedora", async ({
+  test("Linux sin repo configurado ofrece descarga nativa en GitHub sin abrir tienda del sistema", async ({
     page,
   }) => {
     const errors = [];
@@ -4844,7 +4844,8 @@ test.describe("Lokus UI smoke checks", () => {
     await page.locator(".update-trigger-btn").click();
     const dialogo = page.locator("dialog[open]");
     await expect(dialogo).toBeVisible();
-    await expect(dialogo).toContainText("/etc/yum.repos.d/lokus.repo");
+    await expect(dialogo).toContainText("Esta copia en Linux se instaló manualmente");
+    await expect(dialogo).not.toContainText("curl");
     await expect(
       dialogo.getByRole("button", { name: "Abrir actualizaciones del sistema" })
     ).toHaveCount(0);
@@ -4993,7 +4994,7 @@ test.describe("Lokus UI smoke checks", () => {
       "Permitir desde esta fuente"
     );
 
-    // Segunda pulsación tras conceder permiso -> lanza instalador y cierra modal
+    // Segunda pulsación tras conceder permiso -> reutiliza el APK ya descargado (1 sola descarga), lanza instalador y cierra modal
     await btnInstalar.click();
     await expect(dialogo).toBeHidden();
     await expect(page.locator(".toast")).toContainText("Abriendo instalador de Android");
@@ -5002,7 +5003,7 @@ test.describe("Lokus UI smoke checks", () => {
       descargas: window.__LOKUS_TEST_CALLS__.descargarApkActualizacion,
       nativo: window.__LOKUS_ANDROID_INSTALL_CALLS__,
     }));
-    expect(calls.descargas).toHaveLength(2);
+    expect(calls.descargas).toHaveLength(1);
     expect(calls.descargas[0]).toEqual({
       url: "https://github.com/Trsitamskull/Lokus/releases/download/v6.2.0/Lokus_6.2.0_android_arm64.apk",
       nombreArchivo: "Lokus_6.2.0_android_arm64.apk",

@@ -11,8 +11,6 @@
 
   const RELEASES_FALLBACK_URL = "https://github.com/Trsitamskull/Lokus/releases/latest";
   const GITHUB_REPO_PREFIX = "https://github.com/Trsitamskull/Lokus/";
-  const FEDORA_REPO_SETUP_CMD =
-    "sudo curl -fsSL https://trsitamskull.github.io/Lokus/lokus.repo -o /etc/yum.repos.d/lokus.repo";
 
   let {
     infoActualizacion,
@@ -108,21 +106,8 @@
     </div>
   {:else if esLinux}
     <p class="update-hint">
-      Parece que esta copia en Linux se instaló manualmente. Descarga la nueva versión desde GitHub o activa una única vez el repositorio de Fedora para que el sistema actualice Lokus automáticamente:
+      Esta copia en Linux se instaló manualmente. Abre la página oficial de descargas en GitHub para obtener la nueva versión.
     </p>
-    <div class="update-cmd-row">
-      <code class="update-cmd-code">{FEDORA_REPO_SETUP_CMD}</code>
-      <button
-        type="button"
-        class="btn btn-subtle update-copy-btn"
-        onclick={() => onCopiarComando(FEDORA_REPO_SETUP_CMD)}
-        title="Copiar comando"
-        aria-label="Copiar comando de configuración de repositorio"
-      >
-        <Copy size={14} />
-        <span>Copiar</span>
-      </button>
-    </div>
   {:else if puedeInstalarAndroidNativo}
     <p class="update-hint">
       Lokus descargará el instalador oficial, comprobará su firma de seguridad (SHA-256) y abrirá la pantalla de actualización de Android automáticamente.
