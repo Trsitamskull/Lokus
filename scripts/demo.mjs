@@ -47,13 +47,20 @@ export function parseDemoArgs(argv = []) {
       opts.page = String(argv[++i]).trim();
     } else if (arg === "--pages" && argv[i + 1]) {
       const raw = String(argv[++i]).trim();
-      opts.pages =
-        raw.toLowerCase() === "all"
-          ? [...ALL_PAGE_IDS]
-          : raw
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean);
+      if (raw.toLowerCase() === "all") {
+        opts.pages = [...ALL_PAGE_IDS];
+      } else {
+        const parsedPages = raw
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (parsedPages.length === 0) {
+          throw new Error(
+            "Debes indicar al menos un escenario en --pages (o usar --pages all)."
+          );
+        }
+        opts.pages = parsedPages;
+      }
     } else if (arg === "--theme" && argv[i + 1]) {
       const raw = String(argv[++i]).trim().toLowerCase();
       opts.theme = raw === "light" ? "light" : "dark";
@@ -144,6 +151,40 @@ function runChecks() {
   assert.equal(statsNov.total_audiencias, 4);
   assert.equal(statsNov.meses_disponibles.length, 2);
 
+  // Agrupación por fecha del registro (una audiencia de 01/2027 en planilla de nov cuenta en Enero 2027)
+  const estadoFechaMix = crearEstadoInicialDemo({ empty: false });
+  estadoFechaMix.registrosPorArchivo[novKey].push({
+    _demo_id: "nov-extra",
+    numero: 5,
+    fila_excel: 15,
+    radicado: "DEMO FECHA FUTURA - 110016000000202700001",
+    tipo: "Audiencia preliminar",
+    fecha: "15/01/2027",
+    hora: "10:00",
+    juzgado: "Juzgado 1 Penal del Circuito Demo",
+    realizada: "SI",
+    motivo: "",
+    observaciones: "",
+  });
+  const statsEne2027 = construirEstadisticasDemo(estadoFechaMix, {
+    anio: 2027,
+    mes: 1,
+  });
+  assert.equal(statsEne2027.total_audiencias, 1);
+  assert.ok(
+    statsEne2027.meses_disponibles.some((m) => m.anio === 2027 && m.mes === 1)
+  );
+
+  // Filtro explícito __SIN_ASIGNAR__
+  estadoFechaMix.defensoresPorArchivo[novKey] = "";
+  const statsSinAsignar = construirEstadisticasDemo(estadoFechaMix, {
+    defensor: "__SIN_ASIGNAR__",
+  });
+  assert.equal(statsSinAsignar.total_planillas, 1);
+  assert.equal(statsSinAsignar.total_audiencias, 5);
+
+  assert.throws(() => parseDemoArgs(["--shot", "--pages", ","]), /--pages/);
+
   const estadoVacio = crearEstadoInicialDemo({ empty: true, theme: "light" });
   validarPrivacidadFixtures(estadoVacio);
   assert.equal(estadoVacio.archivos.length, 0);
@@ -173,16 +214,37 @@ function runChecks() {
   );
 }
 
-function puertoResponde(port) {
+function inspeccionarPuerto(port) {
   return new Promise((resolve) => {
     const req = http.get(`http://localhost:${port}/`, (res) => {
-      res.resume();
-      resolve(res.statusCode >= 200 && res.statusCode < 500);
+      let body = "";
+      let finished = false;
+      const concluir = () => {
+        if (finished) return;
+        finished = true;
+        const esLokus =
+          res.statusCode === 200 &&
+          body.includes("<title>Lokus — Gestor de Audiencias Judiciales</title>") &&
+          body.includes("src/main.js");
+        resolve(esLokus ? "lokus" : "ocupado");
+      };
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        if (body.length < 65536) {
+          body += chunk.slice(0, 65536 - body.length);
+        }
+        if (body.length >= 65536) {
+          req.destroy();
+          concluir();
+        }
+      });
+      res.on("end", concluir);
+      res.on("close", concluir);
     });
-    req.on("error", () => resolve(false));
+    req.on("error", () => resolve("libre"));
     req.setTimeout(800, () => {
       req.destroy();
-      resolve(false);
+      resolve("libre");
     });
   });
 }
@@ -190,10 +252,10 @@ function puertoResponde(port) {
 async function esperarServidor(port, timeoutMs = 20000) {
   const inicio = Date.now();
   while (Date.now() - inicio < timeoutMs) {
-    if (await puertoResponde(port)) return;
+    if ((await inspeccionarPuerto(port)) === "lokus") return;
     await new Promise((r) => setTimeout(r, 200));
   }
-  throw new Error(`El servidor Vite de demo no respondió en http://localhost:${port}`);
+  throw new Error(`El servidor Vite de Lokus no respondió en http://localhost:${port}`);
 }
 
 function arrancarVite(port, quiet = false) {
@@ -238,8 +300,13 @@ function abrirEnNavegador(url) {
 }
 
 async function runInteractiveDemo(opts) {
-  const yaActivo = await puertoResponde(opts.port);
-  const viteProc = yaActivo ? null : arrancarVite(opts.port, false);
+  const estadoPuerto = await inspeccionarPuerto(opts.port);
+  if (estadoPuerto === "ocupado") {
+    throw new Error(
+      `El puerto ${opts.port} está ocupado por otro servicio (no es Lokus). Usa --port <otro>.`
+    );
+  }
+  const viteProc = estadoPuerto === "lokus" ? null : arrancarVite(opts.port, false);
 
   const cerrarVite = () => {
     if (viteProc && !viteProc.killed) {
@@ -281,13 +348,31 @@ async function runInteractiveDemo(opts) {
 }
 
 async function runScreenshots(opts) {
-  const { chromium } = await import("@playwright/test");
-  const yaActivo = await puertoResponde(opts.port);
-  const viteProc = yaActivo ? null : arrancarVite(opts.port, true);
-
-  let browser = null;
+  if (!Array.isArray(opts.pages) || opts.pages.length === 0) {
+    throw new Error("Debes indicar al menos un escenario en --pages.");
+  }
+  for (const pageId of opts.pages) {
+    if (!ALL_PAGE_IDS.includes(pageId)) {
+      throw new Error(`Escenario demo desconocido: ${pageId}`);
+    }
+  }
   const outDir = path.resolve(opts.out);
   fs.mkdirSync(outDir, { recursive: true });
+  if (!fs.statSync(outDir).isDirectory()) {
+    throw new Error(`La ruta de salida no es un directorio válido: ${outDir}`);
+  }
+
+  const estadoPuerto = await inspeccionarPuerto(opts.port);
+  if (estadoPuerto === "ocupado") {
+    throw new Error(
+      `El puerto ${opts.port} está ocupado por otro servicio (no es Lokus). Usa --port <otro>.`
+    );
+  }
+
+  const { chromium } = await import("@playwright/test");
+  const viteProc = estadoPuerto === "lokus" ? null : arrancarVite(opts.port, true);
+
+  let browser = null;
   const resumen = [];
 
   try {
@@ -295,9 +380,6 @@ async function runScreenshots(opts) {
     browser = await chromium.launch({ headless: true });
 
     for (const pageId of opts.pages) {
-      if (!ALL_PAGE_IDS.includes(pageId)) {
-        throw new Error(`Escenario demo desconocido: ${pageId}`);
-      }
       for (const theme of opts.themes) {
         for (const viewportName of opts.viewports) {
           const viewport =

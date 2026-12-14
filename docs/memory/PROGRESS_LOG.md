@@ -15,6 +15,18 @@
 
 ---
 
+## `2026-12-14` — Cierre diferido de PR #31 (`umya-spreadsheet` 3.x) y nota de borde de año (`main`)
+- **Cierre de PR #31 y migración pendiente (`umya-spreadsheet` `2.3.3` → `3.1.1`):**
+  - Se cerró el PR #31 de Dependabot (`@dependabot ignore this major version`) para mantener estable `umya-spreadsheet = "2.3.3"` sin reabrir alertas por cambios mayores incompatibles.
+  - Cuando se decida migrar a `3.x` en un PR dedicado sobre [`src-tauri/src/excel.rs`](../../src-tauri/src/excel.rs) y [`src-tauri/src/sync_drive.rs`](../../src-tauri/src/sync_drive.rs), habrá que adaptar:
+    1. `Spreadsheet` → `Workbook` (`E0432`).
+    2. Retornos `Option` → `Result` en accesores de hoja (`.ok_or_else(...)` → `.map_err(...)`, `E0599`).
+    3. Valores `u32` devueltos por valor en lugar de referencia en pruebas (`E0614`).
+    4. Limpieza de llamadas marcadas `deprecated` (`get_cell_mut`, `get_sheet_mut`, `get_value` → `cell_mut`, `sheet_mut`, `value`).
+- **Pendiente opcional menor tras PR #35 (`src-tauri/src/masivo.rs`):** sin credenciales de IA, si un documento histórico lleva `"Año documento: 2026"` junto a una audiencia sin año explícito (ej. `"18 de noviembre"`) y se procesa en un año posterior (ej. marzo de 2027), `recortar_antes_de_observacion` recorta la línea de contexto y la fecha hereda el año de referencia actual en lugar de `2026`; cubrir en un micro-fix aparte con prueba de fecha de referencia fija si llega a requerirse.
+
+---
+
 ## `2026-12-14` — Patrón positivo estricto para resúmenes y conservación de prefijo previo al primer caso (`fix/masivo-filtro-resumen-positivo`)
 - **Filtro único de resúmenes sin falsos positivos (`src-tauri/src/masivo.rs`):**
   - Unificado `es_fila_resumen_sin_audiencia` con patrón positivo estricto (`es_encabezado_resumen_kpi_positivo` al inicio de línea —incluyendo `Porcentaje (%): ...` antes de normalizar— o fila tabular con `|` + `%` + etiqueta KPI inequívoca sin señales de tipo de audiencia) y rechazo inmediato ante radicados o señales de caso (`radicado`, `procesado`, `seguido contra`, ` contra `, o continuación de audiencia), eliminando la función duplicada `es_linea_total_resumen_estricto`.

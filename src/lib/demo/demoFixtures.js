@@ -68,6 +68,21 @@ export function calcularTotalesRegistros(registros = []) {
   };
 }
 
+const MESES_ES = [
+  "Enero",
+  "Febrero",
+  "Marzo",
+  "Abril",
+  "Mayo",
+  "Junio",
+  "Julio",
+  "Agosto",
+  "Septiembre",
+  "Octubre",
+  "Noviembre",
+  "Diciembre",
+];
+
 function extraerMesDeArchivoDemo(nombreArchivo) {
   const lower = String(nombreArchivo || "").toLowerCase();
   if (lower.includes("octubre")) {
@@ -77,6 +92,20 @@ function extraerMesDeArchivoDemo(nombreArchivo) {
     return { anio: 2026, mes: 11, etiqueta: "Noviembre 2026" };
   }
   return { anio: 2026, mes: 12, etiqueta: "Diciembre 2026" };
+}
+
+function extraerMesDeFechaDemo(fecha, archivoFallback) {
+  const m = String(fecha || "")
+    .trim()
+    .match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (m) {
+    const mes = Number(m[2]);
+    const anio = Number(m[3]);
+    if (mes >= 1 && mes <= 12 && anio >= 2000 && anio <= 2100) {
+      return { anio, mes, etiqueta: `${MESES_ES[mes - 1]} ${anio}` };
+    }
+  }
+  return extraerMesDeArchivoDemo(archivoFallback);
 }
 
 export function construirEstadisticasDemo(estado, filtros = {}) {
@@ -89,32 +118,48 @@ export function construirEstadisticasDemo(estado, filtros = {}) {
   const mesesMap = new Map();
   const planillasResumen = [];
   const porDefensorMap = new Map();
+  const tieneFiltroMes = Boolean(filtros.anio && filtros.mes);
+  const claveFiltroMes = tieneFiltroMes
+    ? `${filtros.anio}-${String(filtros.mes).padStart(2, "0")}`
+    : "";
 
   for (const archivo of estado.archivos || []) {
     const defensor = String(estado.defensoresPorArchivo?.[archivo] || "").trim();
     const registros = estado.registrosPorArchivo?.[archivo] || [];
-    const mesInfo = extraerMesDeArchivoDemo(archivo);
-    const claveMes = `${mesInfo.anio}-${String(mesInfo.mes).padStart(2, "0")}`;
 
     if (filtros.archivo && filtros.archivo !== archivo) continue;
-    if (
-      filtros.defensor &&
-      normalizarClaveDefensorDemo(filtros.defensor) !==
+    if (filtros.defensor) {
+      if (filtros.defensor === "__SIN_ASIGNAR__") {
+        if (defensor !== "") continue;
+      } else if (
+        normalizarClaveDefensorDemo(filtros.defensor) !==
         normalizarClaveDefensorDemo(defensor)
-    ) {
+      ) {
+        continue;
+      }
+    }
+
+    for (const reg of registros) {
+      const mesInfo = extraerMesDeFechaDemo(reg?.fecha, archivo);
+      const claveMes = `${mesInfo.anio}-${String(mesInfo.mes).padStart(2, "0")}`;
+      const prevMes = mesesMap.get(claveMes) || { ...mesInfo, cantidad: 0 };
+      prevMes.cantidad += 1;
+      mesesMap.set(claveMes, prevMes);
+    }
+
+    const registrosFiltrados = tieneFiltroMes
+      ? registros.filter((reg) => {
+          const mesInfo = extraerMesDeFechaDemo(reg?.fecha, archivo);
+          const claveMes = `${mesInfo.anio}-${String(mesInfo.mes).padStart(2, "0")}`;
+          return claveMes === claveFiltroMes;
+        })
+      : registros;
+
+    if (tieneFiltroMes && registrosFiltrados.length === 0) {
       continue;
     }
 
-    const tot = calcularTotalesRegistros(registros);
-    const prevMes = mesesMap.get(claveMes) || { ...mesInfo, cantidad: 0 };
-    prevMes.cantidad += tot.num_registros;
-    mesesMap.set(claveMes, prevMes);
-
-    if (filtros.anio && filtros.mes) {
-      const claveFiltro = `${filtros.anio}-${String(filtros.mes).padStart(2, "0")}`;
-      if (claveMes !== claveFiltro) continue;
-    }
-
+    const tot = calcularTotalesRegistros(registrosFiltrados);
     totalAudiencias += tot.num_registros;
     totalSi += tot.total_si;
     totalNo += tot.total_no;
@@ -181,6 +226,10 @@ export function construirEstadisticasDemo(estado, filtros = {}) {
     };
   });
 
+  const meses_disponibles = Array.from(mesesMap.values()).sort(
+    (a, b) => b.anio - a.anio || b.mes - a.mes
+  );
+
   return {
     total_audiencias: totalAudiencias,
     total_si: totalSi,
@@ -193,7 +242,7 @@ export function construirEstadisticasDemo(estado, filtros = {}) {
     total_planillas: planillasResumen.length,
     total_planillas_con_datos: totalPlanillasConDatos,
     total_archivadas: 0,
-    meses_disponibles: Array.from(mesesMap.values()),
+    meses_disponibles,
     planillas: planillasResumen,
     defensores_disponibles: [...(estado.defensores || [])],
     por_defensor,
@@ -203,6 +252,7 @@ export function construirEstadisticasDemo(estado, filtros = {}) {
 function crearRegistrosNoviembreDemo() {
   return [
     {
+      _demo_id: "nov-r1",
       numero: 1,
       fila_excel: 11,
       radicado: "CARLOS DEMO PRUEBA - 110016000000202600101",
@@ -215,6 +265,7 @@ function crearRegistrosNoviembreDemo() {
       observaciones: "Se practicaron testimonios y continuó el debate probatorio.",
     },
     {
+      _demo_id: "nov-r2",
       numero: 2,
       fila_excel: 12,
       radicado: "LUCÍA MODELO RUIZ - 110016000000202600102",
@@ -227,6 +278,7 @@ function crearRegistrosNoviembreDemo() {
       observaciones: "Aplazada por solicitud de la Fiscalía.",
     },
     {
+      _demo_id: "nov-r3",
       numero: 3,
       fila_excel: 13,
       radicado: "MARTÍN FICCIÓN LÓPEZ - 110016000000202600103",
@@ -239,6 +291,7 @@ function crearRegistrosNoviembreDemo() {
       observaciones: "Reprogramada por cruce en la agenda del despacho.",
     },
     {
+      _demo_id: "nov-r4",
       numero: 4,
       fila_excel: 14,
       radicado: "SOFÍA EJEMPLO DÍAZ - 110016000000202600104",
@@ -256,6 +309,7 @@ function crearRegistrosNoviembreDemo() {
 function crearRegistrosOctubreDemo() {
   return [
     {
+      _demo_id: "oct-r1",
       numero: 1,
       fila_excel: 11,
       radicado: "PEDRO SINTÉTICO VERA - 110016000000202600081",
@@ -268,6 +322,7 @@ function crearRegistrosOctubreDemo() {
       observaciones: "Legalización de captura e imputación de cargos.",
     },
     {
+      _demo_id: "oct-r2",
       numero: 2,
       fila_excel: 12,
       radicado: "VALERIA PRUEBA CANO - 110016000000202600082",
@@ -282,17 +337,16 @@ function crearRegistrosOctubreDemo() {
   ];
 }
 
-function crearLoteMasivoDemo(destino) {
-  return {
-    id: "lote-demo-1",
-    creado: "2026-11-18T08:30:00-05:00",
-    archivo_destino: destino,
-    defensor: "Dra. Elena Vargas",
-    fuente_nombre: "relacion_audiencias_demo.docx",
-    total_casos: 6,
-    procesados: 6,
-    ediciones_desde_ultima_reevaluacion: 0,
-    casos: [
+export function crearLoteMasivoDemo(
+  destino,
+  {
+    incluirEnviado = false,
+    defensor = "Dra. Elena Vargas",
+    loteId = "lote-demo-1",
+    fuenteNombre = "relacion_audiencias_demo.docx",
+  } = {}
+) {
+  const casosBase = [
       {
         id: "demo-c1",
         indice: 0,
@@ -454,7 +508,7 @@ function crearLoteMasivoDemo(destino) {
       {
         id: "demo-c6",
         indice: 5,
-        fuente_documento: "relacion_audiencias_demo.docx",
+        fuente_documento: fuenteNombre,
         texto_original:
           "Radicado 110016000000202600104 SOFÍA EJEMPLO DÍAZ, 15/11/2026 09:15 a. m., Juzgado Promiscuo Municipal Demo, audiencia concentrada realizada.",
         texto_organizado:
@@ -468,7 +522,7 @@ function crearLoteMasivoDemo(destino) {
         posible_falta_info: false,
         pregunta_falta_info: "",
         fila_excel: 14,
-        huella_excel: "demo-h6",
+        huella_excel: "nov-r4",
         archivo_destino: destino,
         prediccion: {
           radicado: "SOFÍA EJEMPLO DÍAZ - 110016000000202600104",
@@ -481,7 +535,18 @@ function crearLoteMasivoDemo(destino) {
           observaciones: "Instalada y surtida en su totalidad sin novedades.",
         },
       },
-    ],
+  ];
+  const casos = incluirEnviado ? casosBase : casosBase.slice(0, 5);
+  return {
+    id: loteId,
+    creado: "2026-11-18T08:30:00-05:00",
+    archivo_destino: destino,
+    defensor,
+    fuente_nombre: fuenteNombre,
+    total_casos: casos.length,
+    procesados: casos.length,
+    ediciones_desde_ultima_reevaluacion: 0,
+    casos: casos.map((c) => ({ ...c, fuente_documento: fuenteNombre })),
   };
 }
 
@@ -626,6 +691,15 @@ export function crearEstadoInicialDemo({
     },
   ];
 
+  const respaldosPorArchivo = empty
+    ? {}
+    : {
+        "2026/Noviembre/audiencias_noviembre_demo.xlsx":
+          crearRegistrosNoviembreDemo(),
+        "2026/Octubre/audiencias_octubre_demo.xlsx":
+          crearRegistrosOctubreDemo(),
+      };
+
   return {
     provider: "openai",
     openaiModel: "gpt-6-luna",
@@ -646,9 +720,12 @@ export function crearEstadoInicialDemo({
     archivos,
     defensoresPorArchivo,
     registrosPorArchivo,
+    respaldosPorArchivo,
     loteMasivo: empty
       ? null
-      : crearLoteMasivoDemo("2026/Noviembre/audiencias_noviembre_demo.xlsx"),
+      : crearLoteMasivoDemo("2026/Noviembre/audiencias_noviembre_demo.xlsx", {
+          incluirEnviado: true,
+        }),
     aciertos: 18,
     totalCorrecciones: 3,
     totalReglas: 4,

@@ -4,6 +4,7 @@ import {
   calcularTotalesRegistros,
   construirEstadisticasDemo,
   crearEstadoInicialDemo,
+  crearLoteMasivoDemo,
 } from "./demoFixtures.js";
 
 const VALID_PAGE_IDS = new Set(DEMO_PAGES.map((p) => p.id));
@@ -331,7 +332,88 @@ function extraerAudienciaOfflineDemo(texto = "") {
   };
 }
 
-function agregarRegistroDemoEnPlanilla(estado, nombreArchivo, datos) {
+function crearStorageMemoriaDemo(inicial = {}) {
+  const store = new Map(
+    Object.entries(inicial).map(([k, v]) => [String(k), String(v)])
+  );
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key) {
+      const k = String(key);
+      return store.has(k) ? store.get(k) : null;
+    },
+    key(index) {
+      const i = Number(index);
+      if (!Number.isInteger(i) || i < 0 || i >= store.size) return null;
+      return Array.from(store.keys())[i] ?? null;
+    },
+    removeItem(key) {
+      store.delete(String(key));
+    },
+    setItem(key, value) {
+      store.set(String(key), String(value));
+    },
+  };
+}
+
+function sincronizarLotePorRutas(estado, mapearRuta) {
+  if (!estado.loteMasivo) return;
+  const nuevoDestinoLote = mapearRuta(String(estado.loteMasivo.archivo_destino || ""));
+  if (nuevoDestinoLote === null) {
+    estado.loteMasivo = null;
+    return;
+  }
+  estado.loteMasivo = {
+    ...estado.loteMasivo,
+    archivo_destino: nuevoDestinoLote,
+    casos: estado.loteMasivo.casos.map((c) => {
+      const dest = String(c.archivo_destino || "");
+      const mapeado = dest ? mapearRuta(dest) : nuevoDestinoLote;
+      return mapeado === null ? c : { ...c, archivo_destino: mapeado };
+    }),
+  };
+}
+
+function clonarRegistrosDemo(registros = []) {
+  return registros.map((r) => ({ ...r }));
+}
+
+function limpiarRegistroParaUi(reg) {
+  const { _demo_id: _omit, ...resto } = reg;
+  return resto;
+}
+
+function sincronizarFilasCasosEnviados(estado, nombreArchivo) {
+  if (!estado.loteMasivo) return;
+  const regs = estado.registrosPorArchivo[nombreArchivo] || [];
+  const filaPorId = new Map();
+  for (const r of regs) {
+    if (r._demo_id) filaPorId.set(r._demo_id, r.fila_excel);
+  }
+  estado.loteMasivo = {
+    ...estado.loteMasivo,
+    casos: estado.loteMasivo.casos.map((c) => {
+      if (
+        c.estado !== "enviado" ||
+        (c.archivo_destino || estado.loteMasivo.archivo_destino) !== nombreArchivo
+      ) {
+        return c;
+      }
+      if (c.huella_excel && filaPorId.has(c.huella_excel)) {
+        return { ...c, fila_excel: filaPorId.get(c.huella_excel) };
+      }
+      const { fila_excel: _f, huella_excel: _h, ...resto } = c;
+      return resto;
+    }),
+  };
+}
+
+function agregarRegistroDemoEnPlanilla(estado, nombreArchivo, datos, demoId) {
   const actual = estado.registrosPorArchivo[nombreArchivo] || [];
   const nextNum = actual.length + 1;
   const nextFila = 11 + actual.length;
@@ -340,6 +422,7 @@ function agregarRegistroDemoEnPlanilla(estado, nombreArchivo, datos) {
       ? String(datos?.tipo_otra || "Otra").trim()
       : String(datos?.tipo || "Audiencia preliminar").trim();
   const nuevoRegistro = {
+    _demo_id: demoId,
     numero: nextNum,
     fila_excel: nextFila,
     radicado: String(datos?.radicado || "REGISTRO DEMO").trim(),
@@ -639,8 +722,11 @@ export function iniciarModoDemo(searchOrParams) {
   });
 
   try {
-    localStorage.setItem("color-scheme", opts.theme);
-    localStorage.removeItem("sidebar-collapsed");
+    const memoriaStorage = crearStorageMemoriaDemo({ "color-scheme": opts.theme });
+    Object.defineProperty(window, "localStorage", {
+      value: memoriaStorage,
+      configurable: true,
+    });
   } catch (_) {}
   document.documentElement.setAttribute("data-theme", opts.theme);
   delete document.documentElement.dataset.lokusDemoReady;
@@ -648,6 +734,9 @@ export function iniciarModoDemo(searchOrParams) {
   const callbacks = new Map();
   let nextCallbackId = 1;
   let seqHechoDemo = estado.hechosSemanticos.length;
+  let seqRegistroDemo = 100;
+  let seqImportDemo = 0;
+  let seqLoteDemo = 1;
   const eventListeners = new Map();
 
   function emitirEvento(eventName, payload) {
@@ -776,21 +865,16 @@ export function iniciarModoDemo(searchOrParams) {
           }
           estado.coloresCarpetas = nuevosColores;
 
-          if (estado.loteMasivo) {
-            const dest = String(estado.loteMasivo.archivo_destino || "");
-            estado.loteMasivo = {
-              ...estado.loteMasivo,
-              archivo_destino: dest.startsWith(pref)
-                ? `${nueva}/${dest.slice(pref.length)}`
-                : dest,
-              casos: estado.loteMasivo.casos.map((c) => {
-                const cd = String(c.archivo_destino || "");
-                return cd.startsWith(pref)
-                  ? { ...c, archivo_destino: `${nueva}/${cd.slice(pref.length)}` }
-                  : c;
-              }),
-            };
+          const nuevosRespaldos = {};
+          for (const [k, v] of Object.entries(estado.respaldosPorArchivo || {})) {
+            const nk = k.startsWith(pref) ? `${nueva}/${k.slice(pref.length)}` : k;
+            nuevosRespaldos[nk] = v;
           }
+          estado.respaldosPorArchivo = nuevosRespaldos;
+
+          sincronizarLotePorRutas(estado, (dest) =>
+            dest.startsWith(pref) ? `${nueva}/${dest.slice(pref.length)}` : dest
+          );
           return nueva;
         }
         case "cmd_eliminar_carpeta": {
@@ -810,6 +894,12 @@ export function iniciarModoDemo(searchOrParams) {
           for (const k of Object.keys(estado.coloresCarpetas)) {
             if (k === ruta || k.startsWith(pref)) delete estado.coloresCarpetas[k];
           }
+          for (const k of Object.keys(estado.respaldosPorArchivo || {})) {
+            if (k.startsWith(pref)) delete estado.respaldosPorArchivo[k];
+          }
+          sincronizarLotePorRutas(estado, (dest) =>
+            dest.startsWith(pref) ? null : dest
+          );
           return null;
         }
         case "cmd_crear_archivo": {
@@ -840,6 +930,13 @@ export function iniciarModoDemo(searchOrParams) {
             delete estado.registrosPorArchivo[actual];
             estado.defensoresPorArchivo[nuevaRuta] = estado.defensoresPorArchivo[actual] || "";
             delete estado.defensoresPorArchivo[actual];
+            if (estado.respaldosPorArchivo?.[actual]) {
+              estado.respaldosPorArchivo[nuevaRuta] = estado.respaldosPorArchivo[actual];
+              delete estado.respaldosPorArchivo[actual];
+            }
+            sincronizarLotePorRutas(estado, (dest) =>
+              dest === actual ? nuevaRuta : dest
+            );
           }
           return nuevaRuta;
         }
@@ -854,6 +951,13 @@ export function iniciarModoDemo(searchOrParams) {
             delete estado.registrosPorArchivo[actual];
             estado.defensoresPorArchivo[nuevaRuta] = estado.defensoresPorArchivo[actual] || "";
             delete estado.defensoresPorArchivo[actual];
+            if (estado.respaldosPorArchivo?.[actual]) {
+              estado.respaldosPorArchivo[nuevaRuta] = estado.respaldosPorArchivo[actual];
+              delete estado.respaldosPorArchivo[actual];
+            }
+            sincronizarLotePorRutas(estado, (destRuta) =>
+              destRuta === actual ? nuevaRuta : destRuta
+            );
           }
           return nuevaRuta;
         }
@@ -862,6 +966,12 @@ export function iniciarModoDemo(searchOrParams) {
           estado.archivos = estado.archivos.filter((a) => a !== nombre);
           delete estado.registrosPorArchivo[nombre];
           delete estado.defensoresPorArchivo[nombre];
+          if (estado.respaldosPorArchivo) {
+            delete estado.respaldosPorArchivo[nombre];
+          }
+          sincronizarLotePorRutas(estado, (dest) =>
+            dest === nombre ? null : dest
+          );
           return null;
         }
         case "cmd_descargar_archivo":
@@ -870,7 +980,7 @@ export function iniciarModoDemo(searchOrParams) {
           const nombre = String(args.nombre || "");
           const registros = estado.registrosPorArchivo[nombre] || [];
           return {
-            registros,
+            registros: registros.map(limpiarRegistroParaUi),
             totales: calcularTotalesRegistros(registros),
             defensor: estado.defensoresPorArchivo[nombre] || "",
           };
@@ -883,7 +993,12 @@ export function iniciarModoDemo(searchOrParams) {
         }
         case "cmd_guardar_audiencia": {
           const target = String(args.nombreArchivo || estado.archivos[0] || "");
-          return agregarRegistroDemoEnPlanilla(estado, target, args.datos).totales;
+          return agregarRegistroDemoEnPlanilla(
+            estado,
+            target,
+            args.datos,
+            `demo-reg-${++seqRegistroDemo}`
+          ).totales;
         }
         case "cmd_actualizar_audiencia": {
           const target = String(args.nombreArchivo || estado.archivos[0] || "");
@@ -917,23 +1032,33 @@ export function iniciarModoDemo(searchOrParams) {
             .filter((r) => r.fila_excel !== fila)
             .map((r, idx) => ({ ...r, numero: idx + 1, fila_excel: 11 + idx }));
           estado.registrosPorArchivo[target] = filtrados;
+          sincronizarFilasCasosEnviados(estado, target);
           return calcularTotalesRegistros(filtrados);
         }
-        case "cmd_listar_respaldos":
+        case "cmd_listar_respaldos": {
+          const nombre = String(args.nombreArchivo || "");
+          if (!estado.respaldosPorArchivo?.[nombre]) {
+            return [];
+          }
           return [
             {
-              archivo: "respaldo_demo_20261115.xlsx",
+              archivo: "respaldo_demo_inicial.xlsx",
               fecha_legible: "15/11/2026 14:20",
               tamano_bytes: 24576,
             },
           ];
-        case "cmd_restaurar_respaldo":
-          return {
-            num_registros: (estado.registrosPorArchivo[args.nombreArchivo] || []).length,
-            total_si: 0,
-            total_no: 0,
-            totales_motivos: [0, 0, 0, 0, 0, 0, 0, 0],
-          };
+        }
+        case "cmd_restaurar_respaldo": {
+          const nombre = String(args.nombreArchivo || "");
+          const respaldo = estado.respaldosPorArchivo?.[nombre];
+          if (!respaldo) {
+            throw "No hay respaldo disponible para esta planilla en el modo demo.";
+          }
+          const restaurados = clonarRegistrosDemo(respaldo);
+          estado.registrosPorArchivo[nombre] = restaurados;
+          sincronizarFilasCasosEnviados(estado, nombre);
+          return calcularTotalesRegistros(restaurados);
+        }
         case "cmd_obtener_estadisticas":
           return construirEstadisticasDemo(estado, args);
         case "cmd_eliminar_estadistica_archivada":
@@ -1192,10 +1317,43 @@ export function iniciarModoDemo(searchOrParams) {
             ia_perfiles_actualizables: 0,
             ia_ya_sincronizada: false,
           };
-        case "cmd_importar_paquete":
+        case "cmd_importar_paquete": {
+          seqImportDemo += 1;
+          let carpetasCreadas = 0;
+          for (const carpeta of ["2026", "2026/Noviembre"]) {
+            if (!estado.carpetas.includes(carpeta)) {
+              estado.carpetas.push(carpeta);
+              estado.ordenCarpetas.push(carpeta);
+              estado.coloresCarpetas[carpeta] = carpeta === "2026" ? "azul" : "amber";
+              carpetasCreadas += 1;
+            }
+          }
+          const rutaImportada = `2026/Noviembre/importada_demo_${seqImportDemo}.xlsx`;
+          if (!estado.archivos.includes(rutaImportada)) {
+            estado.archivos.unshift(rutaImportada);
+          }
+          const defensorImport = estado.defensores[0] || "Dra. Elena Vargas";
+          estado.defensoresPorArchivo[rutaImportada] = defensorImport;
+          const regsImport = [
+            {
+              _demo_id: `demo-reg-${++seqRegistroDemo}`,
+              numero: 1,
+              fila_excel: 11,
+              radicado: "PAQUETE DEMO IMPORTADO - 110016000000202600901",
+              tipo: "Audiencia de acusación",
+              fecha: "19/11/2026",
+              hora: "10:30",
+              juzgado: "Juzgado 2 Penal Municipal Demo",
+              realizada: "SI",
+              motivo: "",
+              observaciones: "Registro sintético incorporado desde paquete demo.",
+            },
+          ];
+          estado.registrosPorArchivo[rutaImportada] = regsImport;
+          estado.respaldosPorArchivo[rutaImportada] = clonarRegistrosDemo(regsImport);
           return {
             tipo_paquete: "completo",
-            carpetas_creadas: 1,
+            carpetas_creadas: carpetasCreadas,
             planillas_importadas: 1,
             planillas_reemplazadas: 0,
             planillas_omitidas: 0,
@@ -1212,6 +1370,7 @@ export function iniciarModoDemo(searchOrParams) {
             ia_perfiles_actualizados: 0,
             ia_consolidaciones_nuevas: 0,
           };
+        }
         case "cmd_obtener_estado_drive":
           return construirEstadoDriveDemo(estado);
         case "cmd_guardar_config_drive":
@@ -1267,15 +1426,25 @@ export function iniciarModoDemo(searchOrParams) {
           return estado.loteMasivo;
         case "cmd_preparar_lote_masivo": {
           const destino = String(args.archivoDestino || estado.archivos[0] || "");
+          if (!destino || !estado.archivos.includes(destino)) {
+            throw "La planilla de destino seleccionada no existe.";
+          }
           emitirEvento("masivo://preparacion", {
             mensaje: "Simulando organización previa de audiencias...",
             bloque_actual: 1,
             total_bloques: 1,
           });
+          const nuevoLote = crearLoteMasivoDemo(destino, {
+            incluirEnviado: false,
+            defensor:
+              estado.defensoresPorArchivo[destino] ||
+              estado.defensores[0] ||
+              "Dra. Elena Vargas",
+            loteId: `lote-demo-${++seqLoteDemo}`,
+            fuenteNombre: args.archivoNombre || "Texto pegado (Demo)",
+          });
           estado.loteMasivo = {
-            ...crearEstadoInicialDemo({ theme: opts.theme }).loteMasivo,
-            archivo_destino: destino,
-            fuente_nombre: args.archivoNombre || "Texto pegado (Demo)",
+            ...nuevoLote,
             procesados: 0,
           };
           return estado.loteMasivo;
@@ -1295,11 +1464,19 @@ export function iniciarModoDemo(searchOrParams) {
         }
         case "cmd_enviar_caso_masivo": {
           if (!estado.loteMasivo) throw "No hay lote masivo activo.";
-          const target = estado.loteMasivo.archivo_destino || estado.archivos[0];
+          const casoObj = estado.loteMasivo.casos.find((c) => c.id === args.casoId);
+          const target =
+            casoObj?.archivo_destino ||
+            estado.loteMasivo.archivo_destino ||
+            estado.archivos[0];
+          if (!target || !estado.archivos.includes(target)) {
+            throw "La planilla de destino ya no existe.";
+          }
           const { registro, totales } = agregarRegistroDemoEnPlanilla(
             estado,
             target,
-            args.datosFinales
+            args.datosFinales,
+            `demo-reg-${++seqRegistroDemo}`
           );
           estado.loteMasivo = {
             ...estado.loteMasivo,
@@ -1312,7 +1489,7 @@ export function iniciarModoDemo(searchOrParams) {
                     ...c,
                     estado: "enviado",
                     fila_excel: registro.fila_excel,
-                    huella_excel: `demo-h-${c.id}`,
+                    huella_excel: registro._demo_id,
                     prediccion: args.datosFinales,
                     comentario_usuario: args.comentarioUsuario || c.comentario_usuario || "",
                   }
@@ -1392,27 +1569,34 @@ export function iniciarModoDemo(searchOrParams) {
             casoPrev?.archivo_destino ||
             estado.loteMasivo.archivo_destino ||
             estado.archivos[0];
-          const filaObjetivo = Number(casoPrev?.fila_excel || 0);
-          if (filaObjetivo > 0 && Array.isArray(estado.registrosPorArchivo[target])) {
-            estado.registrosPorArchivo[target] = estado.registrosPorArchivo[target].map((r) =>
-              r.fila_excel === filaObjetivo
-                ? {
-                    ...r,
-                    radicado: String(args.datosFinales?.radicado || r.radicado),
-                    tipo:
-                      args.datosFinales?.tipo === "Otra"
-                        ? String(args.datosFinales?.tipo_otra || r.tipo)
-                        : String(args.datosFinales?.tipo || r.tipo),
-                    fecha: String(args.datosFinales?.fecha || r.fecha),
-                    hora: String(args.datosFinales?.hora || ""),
-                    juzgado: String(args.datosFinales?.juzgado || ""),
-                    realizada: String(args.datosFinales?.realizada || r.realizada),
-                    motivo: String(args.datosFinales?.motivo || ""),
-                    observaciones: String(args.datosFinales?.observaciones || ""),
-                  }
-                : r
-            );
+          if (!target || !estado.archivos.includes(target)) {
+            throw "La planilla de destino ya no existe.";
           }
+          const regs = estado.registrosPorArchivo[target] || [];
+          const idxReg = casoPrev?.huella_excel
+            ? regs.findIndex((r) => r._demo_id === casoPrev.huella_excel)
+            : -1;
+          if (idxReg < 0) {
+            throw "El registro enviado ya no existe en la planilla.";
+          }
+          estado.registrosPorArchivo[target] = regs.map((r, idx) =>
+            idx === idxReg
+              ? {
+                  ...r,
+                  radicado: String(args.datosFinales?.radicado || r.radicado),
+                  tipo:
+                    args.datosFinales?.tipo === "Otra"
+                      ? String(args.datosFinales?.tipo_otra || r.tipo)
+                      : String(args.datosFinales?.tipo || r.tipo),
+                  fecha: String(args.datosFinales?.fecha || r.fecha),
+                  hora: String(args.datosFinales?.hora || ""),
+                  juzgado: String(args.datosFinales?.juzgado || ""),
+                  realizada: String(args.datosFinales?.realizada || r.realizada),
+                  motivo: String(args.datosFinales?.motivo || ""),
+                  observaciones: String(args.datosFinales?.observaciones || ""),
+                }
+              : r
+          );
           estado.loteMasivo = {
             ...estado.loteMasivo,
             casos: estado.loteMasivo.casos.map((c) =>
@@ -1446,12 +1630,19 @@ export function iniciarModoDemo(searchOrParams) {
             casoDeshecho?.archivo_destino ||
             estado.loteMasivo.archivo_destino ||
             estado.archivos[0];
-          const filaEliminada = Number(casoDeshecho?.fila_excel || 0);
-          if (filaEliminada > 0 && Array.isArray(estado.registrosPorArchivo[target])) {
-            estado.registrosPorArchivo[target] = estado.registrosPorArchivo[target]
-              .filter((r) => r.fila_excel !== filaEliminada)
-              .map((r, idx) => ({ ...r, numero: idx + 1, fila_excel: 11 + idx }));
+          if (!target || !estado.archivos.includes(target)) {
+            throw "La planilla de destino ya no existe.";
           }
+          const regs = estado.registrosPorArchivo[target] || [];
+          const existeRegistro = casoDeshecho?.huella_excel
+            ? regs.some((r) => r._demo_id === casoDeshecho.huella_excel)
+            : false;
+          if (!existeRegistro) {
+            throw "El registro enviado ya no existe en la planilla.";
+          }
+          estado.registrosPorArchivo[target] = regs
+            .filter((r) => r._demo_id !== casoDeshecho.huella_excel)
+            .map((r, idx) => ({ ...r, numero: idx + 1, fila_excel: 11 + idx }));
           estado.loteMasivo = {
             ...estado.loteMasivo,
             casos: estado.loteMasivo.casos.map((c) => {
@@ -1459,17 +1650,10 @@ export function iniciarModoDemo(searchOrParams) {
                 const { fila_excel: _f, huella_excel: _h, ...resto } = c;
                 return { ...resto, estado: "por_revisar" };
               }
-              if (
-                filaEliminada > 0 &&
-                c.estado === "enviado" &&
-                (c.archivo_destino || estado.loteMasivo.archivo_destino) === target &&
-                Number(c.fila_excel || 0) > filaEliminada
-              ) {
-                return { ...c, fila_excel: Number(c.fila_excel) - 1 };
-              }
               return c;
             }),
           };
+          sincronizarFilasCasosEnviados(estado, target);
           const totales = calcularTotalesRegistros(
             estado.registrosPorArchivo[target] || []
           );
