@@ -7,13 +7,35 @@
 ## `2026-12-14` — Parte 1 de 3: Repositorio RPM automático para Fedora (GNOME y KDE) en GitHub Pages (`feat/fedora-rpm-repo-auto-update`)
 - **Constructor de repositorio DNF/RPM (`scripts/build-fedora-rpm-repo.mjs`):**
   - Generador ESM con funciones puras verificables (`normalizarBaseUrl`, `escaparHtml`, `renderRepoFile`, `renderIndexHtml`) y bandera `--check` con pruebas unitarias integradas (`node:assert/strict`).
-  - Toma el paquete `.rpm` generado por Tauri, construye metadatos `repodata/` vía `createrepo_c`, genera `lokus.repo`, `index.html` y `.nojekyll`, y soporta firma GPG opcional mediante `LOKUS_RPM_GPG_PRIVATE_KEY` / `LOKUS_RPM_GPG_PASSPHRASE` (usando directorio temporal `0o700` limpiado siempre en `finally`, llave pública `RPM-GPG-KEY-lokus` y `repomd.xml.asc`; si no hay llave configurada, publica sobre HTTPS con `gpgcheck=0` y `repo_gpgcheck=0`).
+  - Toma el paquete `.rpm` generado por Tauri, construye metadatos `repodata/` vía `createrepo_c --error-exit-val`, genera `lokus.repo`, `index.html`, `repo-manifest.json` y `.nojekyll`, y soporta firma GPG opcional mediante `LOKUS_RPM_GPG_PRIVATE_KEY` / `LOKUS_RPM_GPG_PASSPHRASE` (usando directorio temporal `0o700` limpiado siempre en `finally`, llave pública `RPM-GPG-KEY-lokus` y `repomd.xml.asc`; si no hay llave configurada, publica sobre HTTPS con `gpgcheck=0` y `repo_gpgcheck=0`).
 - **Pipelines CI y Release (`.github/workflows/ci.yml`, `.github/workflows/release-windows-linux.yml`, `docs/DISTRIBUCION_Y_RELEASE.md`):**
   - Añadido `node scripts/build-fedora-rpm-repo.mjs --check` tanto en `ci.yml` como en el gate `verify` de `release-windows-linux.yml`.
-  - Añadido job `publish-fedora-rpm-repo` (`ubuntu-24.04`, `permissions: { pages: write, id-token: write }`) que publica el repositorio DNF en GitHub Pages para **GNOME Software**, **KDE Discover** y `dnf`, protegiendo rutas solapadas (`validarRutasNoSolapadas`), normalizando `.rpm` en minúsculas con `createrepo_c --error-exit-val`, conservando hasta 3 RPMs previos sin alterar sus bytes (`repo-manifest.json`) para evitar 404 durante la caché de 1h y omitiendo despliegues si una ejecución antigua intenta degradar versión (`--skip-if-older`), además de `concurrency.cancel-in-progress: false`.
+  - Añadido job `publish-fedora-rpm-repo` (`ubuntu-24.04`, `permissions: { pages: write, id-token: write }`) que publica el repositorio DNF en GitHub Pages para **GNOME Software**, **KDE Discover** y `dnf`, protegiendo rutas solapadas (`validarRutasNoSolapadas`), normalizando `.rpm` en minúsculas, ordenando y conservando hasta 3 RPMs previos más recientes (`repo-manifest.json` / semver descendente) sin alterar sus bytes, exigiendo descarga válida del manifiesto/RPMs (tolerando solo `404` de primer despliegue) y omitiendo despliegues si la versión es inferior o no comparable de forma estable (`--skip-if-older`), además de `concurrency.cancel-in-progress: false`.
 - **Pendiente (Partes 2 y 3 en PRs separados):**
   - Parte 2: detector silencioso de actualizaciones en Rust (`src-tauri/src/actualizaciones.rs`), lanzador de tienda Linux (GNOME Software / KDE Discover) y aviso/botón discreto en la UI.
   - Parte 3: descarga verificada por SHA-256 + instalador nativo Android en `scripts/configure-android.mjs`, `actualizaciones.rs` y `App.svelte`.
+
+---
+
+## `2026-12-14` — Cierre diferido de PR #31 (`umya-spreadsheet` 3.x) y nota de borde de año (`main`)
+- **Cierre de PR #31 y migración pendiente (`umya-spreadsheet` `2.3.3` → `3.1.1`):**
+  - Se cerró el PR #31 de Dependabot (`@dependabot ignore this major version`) para mantener estable `umya-spreadsheet = "2.3.3"` sin reabrir alertas por cambios mayores incompatibles.
+  - Cuando se decida migrar a `3.x` en un PR dedicado sobre [`src-tauri/src/excel.rs`](../../src-tauri/src/excel.rs) y [`src-tauri/src/sync_drive.rs`](../../src-tauri/src/sync_drive.rs), habrá que adaptar:
+    1. `Spreadsheet` → `Workbook` (`E0432`).
+    2. Retornos `Option` → `Result` en accesores de hoja (`.ok_or_else(...)` → `.map_err(...)`, `E0599`).
+    3. Valores `u32` devueltos por valor en lugar de referencia en pruebas (`E0614`).
+    4. Limpieza de llamadas marcadas `deprecated` (`get_cell_mut`, `get_sheet_mut`, `get_value` → `cell_mut`, `sheet_mut`, `value`).
+- **Pendiente opcional menor tras PR #35 (`src-tauri/src/masivo.rs`):** sin credenciales de IA, si un documento histórico lleva `"Año documento: 2026"` junto a una audiencia sin año explícito (ej. `"18 de noviembre"`) y se procesa en un año posterior (ej. marzo de 2027), `recortar_antes_de_observacion` recorta la línea de contexto y la fecha hereda el año de referencia actual en lugar de `2026`; cubrir en un micro-fix aparte con prueba de fecha de referencia fija si llega a requerirse.
+
+---
+
+## `2026-12-14` — Patrón positivo estricto para resúmenes y conservación de prefijo previo al primer caso (`fix/masivo-filtro-resumen-positivo`)
+- **Filtro único de resúmenes sin falsos positivos (`src-tauri/src/masivo.rs`):**
+  - Unificado `es_fila_resumen_sin_audiencia` con patrón positivo estricto (`es_encabezado_resumen_kpi_positivo` al inicio de línea —incluyendo `Porcentaje (%): ...` antes de normalizar— o fila tabular con `|` + `%` + etiqueta KPI inequívoca sin señales de tipo de audiencia) y rechazo inmediato ante radicados o señales de caso (`radicado`, `procesado`, `seguido contra`, ` contra `, o continuación de audiencia), eliminando la función duplicada `es_linea_total_resumen_estricto`.
+  - Con ello se conservan observaciones legítimas (como `"Se acordó el porcentaje de rebaja de pena..."`, incluso en filas con `|` y `%`) sin credenciales de IA, mientras se siguen excluyendo totales y KPIs (`"Total de audiencias: 3"`, `"Total de audiencias del Juzgado 2: 3"`, `"Porcentaje (%): 42.1%"`, filas de tabla KPI).
+- **Conservación del prefijo previo al primer caso (`segmentar_por_parrafos_judiciales`):**
+  - Las líneas anteriores a `indices_inicio[0]` (salvo encabezados compartidos `Fecha:`/`Día:`) se conservan: la que inicia una audiencia pendiente (`parece_parrafo_caso_judicial` / `es_inicio_caso_previo_adicional`) permanece como caso propio al inicio con sus continuaciones inmediatamente siguientes adjuntas (`casos.last_mut()`), y el contexto previo sin audiencia antecedente se anexa al primer caso bajo `"Contexto del documento: ..."` (recortado por `recortar_antes_de_observacion` antes de extraer `fecha_orden` para no pisar la fecha real de la audiencia).
+- **Pruebas:** Añadidas pruebas de conservación en ruta completa sin credenciales (`test_conservacion_observacion_porcentaje_y_prefijo_sin_credenciales`) y casos unitarios en `test_ficha_multilinea_no_se_divide_en_multiples_casos`; verificación con `cargo test --manifest-path src-tauri/Cargo.toml`: **`205` unitarias + `8` integración = `213` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]`).
 
 ---
 

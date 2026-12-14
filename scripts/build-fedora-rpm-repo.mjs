@@ -288,6 +288,45 @@ function prepararArchivoPassphrase(gnupgHome, passphrase) {
   return passFile;
 }
 
+export function ordenarRpmsPreviosRecientes(rutasRpms, manifestRpms = []) {
+  const ordenManifiesto = new Map();
+  if (Array.isArray(manifestRpms)) {
+    manifestRpms.forEach((nombre, idx) => {
+      if (typeof nombre === "string" && nombre.trim()) {
+        try {
+          ordenManifiesto.set(normalizarNombreRpm(nombre), idx);
+        } catch {}
+      }
+    });
+  }
+
+  const extraerSemverNombre = (nombre) => {
+    const m = nombre.match(/(\d+\.\d+\.\d+)/);
+    return m ? m[1] : "";
+  };
+
+  return [...rutasRpms].sort((a, b) => {
+    const na = normalizarNombreRpm(path.basename(a));
+    const nb = normalizarNombreRpm(path.basename(b));
+    const ia = ordenManifiesto.has(na) ? ordenManifiesto.get(na) : Number.MAX_SAFE_INTEGER;
+    const ib = ordenManifiesto.has(nb) ? ordenManifiesto.get(nb) : Number.MAX_SAFE_INTEGER;
+    if (ia !== ib) return ia - ib;
+
+    const va = extraerSemverNombre(na);
+    const vb = extraerSemverNombre(nb);
+    if (va && vb) {
+      const cmp = compararSemver(vb, va);
+      if (cmp !== null && cmp !== 0) return cmp;
+    } else if (vb && !va) {
+      return 1;
+    } else if (va && !vb) {
+      return -1;
+    }
+
+    return nb.localeCompare(na);
+  });
+}
+
 export function buildFedoraRpmRepo({
   rpmDir,
   outputDir,
@@ -295,6 +334,7 @@ export function buildFedoraRpmRepo({
   version = "",
   existingRpmDir = "",
   existingVersion = "",
+  existingManifestPath = "",
   skipIfOlder = false,
   maxPreservedRpms = 3,
 }) {
@@ -313,7 +353,18 @@ export function buildFedoraRpmRepo({
 
   if (skipIfOlder && existingVersion) {
     const cmp = compararSemver(existingVersion, resolvedVersion);
-    if (cmp !== null && cmp > 0) {
+    if (cmp === null) {
+      return {
+        skipped: true,
+        reason: `No se pudo comparar versiones de forma segura (v${resolvedVersion} frente a publicada v${existingVersion}).`,
+        outputDir: absOutputDir,
+        packageName: "lokus",
+        version: resolvedVersion,
+        gpgEnabled: false,
+        rpmFilenames: [],
+      };
+    }
+    if (cmp > 0) {
       return {
         skipped: true,
         reason: `La versión ya publicada (v${existingVersion}) es más reciente que v${resolvedVersion}.`,
@@ -351,9 +402,19 @@ export function buildFedoraRpmRepo({
   const copiedNewRpms = newRpmFilenames.map((name) => path.join(rpmOutDir, name));
   const packageName = detectarNombrePaqueteRpm(copiedNewRpms[0]);
 
+  let manifestRpms = [];
+  if (existingManifestPath && fs.existsSync(path.resolve(existingManifestPath))) {
+    try {
+      const m = JSON.parse(fs.readFileSync(path.resolve(existingManifestPath), "utf8"));
+      if (Array.isArray(m?.rpms)) {
+        manifestRpms = m.rpms;
+      }
+    } catch {}
+  }
+
   const preservedFilenames = [];
   if (absExistingDir && fs.existsSync(absExistingDir) && maxPreservedRpms > 0) {
-    const prevRpms = buscarRpmsRecursivo(absExistingDir);
+    const prevRpms = ordenarRpmsPreviosRecientes(buscarRpmsRecursivo(absExistingDir), manifestRpms);
     for (const prevSrc of prevRpms) {
       if (preservedFilenames.length >= maxPreservedRpms) break;
       const baseName = normalizarNombreRpm(path.basename(prevSrc));
@@ -617,6 +678,38 @@ function runChecks() {
     });
     assert.equal(skippedRes.skipped, true);
     assert.equal(fs.readFileSync(path.join(outProtegido, "marcador.txt"), "utf8"), "intacto");
+
+    const skippedPrerelease = buildFedoraRpmRepo({
+      rpmDir: path.join(tmpEmpty, "in"),
+      outputDir: outProtegido,
+      version: "6.1.0-beta.1",
+      existingVersion: "6.2.0",
+      skipIfOlder: true,
+    });
+    assert.equal(skippedPrerelease.skipped, true);
+
+    const ordenSinManifest = ordenarRpmsPreviosRecientes([
+      "/tmp/Lokus-6.1.0-1.x86_64.rpm",
+      "/tmp/Lokus-6.10.0-1.x86_64.rpm",
+      "/tmp/Lokus-6.2.0-1.x86_64.rpm",
+    ]);
+    assert.deepEqual(ordenSinManifest, [
+      "/tmp/Lokus-6.10.0-1.x86_64.rpm",
+      "/tmp/Lokus-6.2.0-1.x86_64.rpm",
+      "/tmp/Lokus-6.1.0-1.x86_64.rpm",
+    ]);
+
+    const ordenConManifest = ordenarRpmsPreviosRecientes(
+      [
+        "/tmp/Lokus-6.1.0-1.x86_64.rpm",
+        "/tmp/Lokus-6.2.0-1.x86_64.rpm",
+      ],
+      ["Lokus-6.2.0-1.x86_64.rpm", "Lokus-6.1.0-1.x86_64.rpm"]
+    );
+    assert.deepEqual(ordenConManifest, [
+      "/tmp/Lokus-6.2.0-1.x86_64.rpm",
+      "/tmp/Lokus-6.1.0-1.x86_64.rpm",
+    ]);
   } finally {
     fs.rmSync(tmpEmpty, { recursive: true, force: true });
   }
@@ -632,6 +725,7 @@ function parseArgs(argv) {
     version: "",
     existingRpmDir: "",
     existingVersion: "",
+    existingManifestPath: "",
     skipIfOlder: false,
     maxPreservedRpms: 3,
     check: false,
@@ -654,6 +748,8 @@ function parseArgs(argv) {
       opts.existingRpmDir = argv[++i];
     } else if (arg === "--existing-version" && argv[i + 1]) {
       opts.existingVersion = argv[++i];
+    } else if (arg === "--existing-manifest" && argv[i + 1]) {
+      opts.existingManifestPath = argv[++i];
     } else if (arg === "--max-preserved-rpms" && argv[i + 1]) {
       const parsed = Number(argv[++i]);
       if (Number.isInteger(parsed) && parsed >= 0) {
@@ -684,6 +780,7 @@ if (isMain) {
       version: opts.version,
       existingRpmDir: opts.existingRpmDir,
       existingVersion: opts.existingVersion,
+      existingManifestPath: opts.existingManifestPath,
       skipIfOlder: opts.skipIfOlder,
       maxPreservedRpms: opts.maxPreservedRpms,
     });

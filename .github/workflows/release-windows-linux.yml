@@ -254,34 +254,44 @@ jobs:
         env:
           BASE_URL: ${{ steps.pages.outputs.base_url }}
         run: |
+          set -euo pipefail
           mkdir -p prev-rpm-repo
           base="${BASE_URL%/}"
           if [ -z "$base" ]; then
             base="https://trsitamskull.github.io/Lokus"
           fi
           existing_version=""
-          if curl -fsSL "$base/repo-manifest.json" -o prev-manifest.json; then
+          http_code=$(curl -sS -L -o prev-manifest.json -w '%{http_code}' "$base/repo-manifest.json")
+          if [ "$http_code" = "404" ]; then
+            rm -f prev-manifest.json
+            echo "Primer despliegue RPM: no existe repo-manifest.json previo (HTTP 404)."
+          elif [ "$http_code" = "200" ]; then
             existing_version=$(node -e '
               const fs = require("fs");
-              try {
-                const m = JSON.parse(fs.readFileSync("prev-manifest.json", "utf8"));
-                if (typeof m.version === "string") process.stdout.write(m.version.trim());
-              } catch {}
+              const m = JSON.parse(fs.readFileSync("prev-manifest.json", "utf8"));
+              if (typeof m.version !== "string" || !m.version.trim()) {
+                throw new Error("repo-manifest.json inválido: falta version");
+              }
+              process.stdout.write(m.version.trim());
             ')
             mapfile -t PREV_RPMS < <(node -e '
               const fs = require("fs");
-              try {
-                const m = JSON.parse(fs.readFileSync("prev-manifest.json", "utf8"));
-                for (const name of (Array.isArray(m.rpms) ? m.rpms.slice(0, 3) : [])) {
-                  if (typeof name === "string" && /^[A-Za-z0-9._-]+\.rpm$/.test(name)) {
-                    console.log(name);
-                  }
+              const m = JSON.parse(fs.readFileSync("prev-manifest.json", "utf8"));
+              if (!Array.isArray(m.rpms)) {
+                throw new Error("repo-manifest.json inválido: falta lista rpms");
+              }
+              for (const name of m.rpms.slice(0, 3)) {
+                if (typeof name === "string" && /^[A-Za-z0-9._-]+\.rpm$/.test(name)) {
+                  console.log(name);
                 }
-              } catch {}
+              }
             ')
             for rpm in "${PREV_RPMS[@]}"; do
-              curl -fsSL "$base/rpm/$rpm" -o "prev-rpm-repo/$rpm" || rm -f "prev-rpm-repo/$rpm"
+              curl -fsSL "$base/rpm/$rpm" -o "prev-rpm-repo/$rpm"
             done
+          else
+            echo "Error al consultar $base/repo-manifest.json (HTTP $http_code); se detiene para no pisar versiones ni provocar 404." >&2
+            exit 1
           fi
           echo "existing_version=$existing_version" >> "$GITHUB_OUTPUT"
 
@@ -297,6 +307,7 @@ jobs:
             --base-url "${{ steps.pages.outputs.base_url }}" \
             --existing-rpm-dir prev-rpm-repo \
             --existing-version "${{ steps.prev_repo.outputs.existing_version }}" \
+            --existing-manifest prev-manifest.json \
             --skip-if-older
 
       - name: Subir artefacto de GitHub Pages
