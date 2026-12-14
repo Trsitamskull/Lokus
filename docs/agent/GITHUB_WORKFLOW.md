@@ -35,8 +35,8 @@ Antes de pedir permiso, el agente presenta siempre:
 | **Seguridad estática (CodeQL v4)** | `.github/workflows/codeql.yml` | Escaneo semanal y en PRs para `rust` y `javascript-typescript` |
 | **Dependabot** | `.github/dependabot.yml` + alertas nativas GitHub | Avisos de seguridad y actualizaciones semanales agrupadas (`npm`, `cargo`, `github-actions`) |
 | **Secret Scanning + Push Protection** | Seguridad nativa GitHub | Bloquea el envío accidental de claves API o tokens |
-| **CodeRabbit** | `.coderabbit.yaml` | Revisor IA línea por línea en español (`es-ES`), resumen del PR y control de hilos |
-| **Greptile** | `.greptile/config.json` + `.greptile/rules.md` | Revisor IA con contexto completo del repo enfocado en lógica y sintaxis en español |
+| **CodeRabbit** | `.coderabbit.yaml` | Revisor IA en español (`profile: quiet`, pausa automática tras `2` commits revisados), enfocado en fallos graves |
+| **Greptile** | `.greptile/config.json` + `.greptile/rules.md` | Revisor IA en español (`strictness: 3`), enfocado únicamente en errores críticos (`P0`/`P1`) |
 | **Releases automáticos** | `release-windows-linux.yml` / `release-android.yml` | Compilación y firma de instaladores y `.apk`/`.aab` al etiquetar versión |
 
 *(Para que CodeRabbit y Greptile comenten en los PRs, el dueño del repositorio solo debe autorizarlos una vez en GitHub).*
@@ -52,10 +52,10 @@ Antes de pedir permiso, el agente presenta siempre:
 ## 4. Ciclo iterativo de revisión dentro de un Pull Request
 
 1. Abrir el PR en una rama aparte usando `.github/pull_request_template.md`.
-2. Leer las pruebas automáticas (`ci.yml`, `codeql.yml`) y los hilos abiertos por CodeRabbit y Greptile, priorizando errores reales de lógica/seguridad (`P0`/`P1`/`P2`).
-3. **Traducir al usuario en español claro:** resumir qué fallos reales encontraron los bots y qué avisos son falsas alarmas.
-4. **Corregir en la misma rama del PR** con commits pequeños, volver a verificar localmente (`npm run build`, `cargo test --manifest-path src-tauri/Cargo.toml --offline`, `npm run test:ui`) y subir para que los bots marquen los hilos como resueltos.
-5. **Cierre estándar:** cuando CI/CodeQL estén en verde, **CodeRabbit y Greptile hayan terminado su revisión** del último cambio y no queden hilos críticos sin resolver, pedir autorización final al usuario para fusionar (`merge`).
+2. Leer las pruebas automáticas (`ci.yml`, `codeql.yml`) y los hilos abiertos por CodeRabbit y Greptile, atendiendo **únicamente errores reales graves** (`Major`/`P0`/`P1`, pérdida de datos o seguridad en producción) e ignorando detalles menores cuando CI está en verde.
+3. **Traducir al usuario en español claro:** resumir qué fallos reales encontraron los bots y qué avisos son falsas alarmas o detalles menores no bloqueantes.
+4. **Corregir en la misma rama del PR** en **1 ronda (máximo 2)** con commits pequeños, volver a verificar localmente (`npm run build`, `cargo test --manifest-path src-tauri/Cargo.toml --offline`, `npm run test:ui`) y subir.
+5. **Cierre estándar:** cuando CI/CodeQL estén en verde, se hayan cerrado los fallos reales graves de la ronda y no queden hilos críticos sin resolver, pedir autorización final al usuario para fusionar (`merge`) sin perseguir comentarios menores.
 
 ### Vía alternativa para PRs que solo tocan archivos excluidos (ej. `Cargo.lock` o `package-lock.json`)
 Si un Pull Request (como una actualización automática de Dependabot) modifica **únicamente** archivos excluidos por `.coderabbit.yaml` y `.greptile/config.json`:

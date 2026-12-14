@@ -4,15 +4,20 @@ language: "es-ES"
 early_access: false
 
 reviews:
-  profile: "chill"
+  profile: "quiet"
   request_changes_workflow: false
   high_level_summary: true
   poem: false
-  collapse_walkthrough: false
+  collapse_walkthrough: true
+  changed_files_summary: false
+  sequence_diagrams: false
+  related_issues: false
   review_status: true
   auto_review:
     enabled: true
     drafts: false
+    auto_incremental_review: true
+    auto_pause_after_reviewed_commits: 2
   path_filters:
     - "!dist/**"
     - "!node_modules/**"
@@ -21,9 +26,13 @@ reviews:
     - "!src-tauri/Cargo.lock"
     - "!archivos_creados/**"
     - "!config/settings.json"
+    - "!docs/**"
+    - "!**/*.md"
+    - "!src/lib/demo/**"
   path_instructions:
     - path: "src-tauri/src/**"
       instructions: |
+        Prioriza únicamente fallos reales graves (lógica, pérdida de datos, seguridad o regresiones en producción); omite detalles menores, cosméticos o casos límite hipotéticos.
         Backend en Rust 2021 + Tauri v2 para Lokus.
         - Todo comando Tauri en lib.rs debe devolver Result<T, String> con mensajes claros en español.
         - Prohibido usar .unwrap() en entradas de usuario, archivos Excel, rutas o respuestas de red.
@@ -32,6 +41,7 @@ reviews:
         - En ia/aprendizaje y masivo respetar el aislamiento por defensor y la invariante de confianza 100% (confianza_porcentaje == 100 <=> verificado_100 && banda_confianza == "verificado_100" && posible_duplicado.is_none()).
     - path: "src/**"
       instructions: |
+        Prioriza únicamente fallos reales graves (lógica, pérdida de datos, seguridad o regresiones en producción); omite detalles menores, cosméticos o casos límite hipotéticos.
         Frontend en Svelte 5 (Runes exclusivamente) + Vite 6 + CSS Variables nativas en src/app.css.
         - Prohibido introducir Tailwind CSS, emojis Unicode como iconos o sintaxis Svelte 3/4 (export let, $:).
         - Usar tokens CSS var(--...) compatibles con Tema Oscuro y Tema Claro.

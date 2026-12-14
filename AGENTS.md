@@ -157,7 +157,7 @@ Cuando el desarrollador deje comentarios `// TODO (AI): ...` o marque una funci�
    - Más de `~10` archivos o más de un módulo con responsabilidades distintas.
    - Mezcla de tipos de cambio no relacionados (funcionalidad nueva + refactor amplio + migración + reglas/documentación no vinculada).
    - Lo pospuesto se anota en [`docs/memory/PROGRESS_LOG.md`](docs/memory/PROGRESS_LOG.md) como pendiente con su limitación conocida.
-6. **Convergencia de revisiones:** Si tras **3 rondas seguidas** de revisión (humana o por bots) siguen apareciendo hallazgos de la misma clase en el mismo cambio, el agente **deja de parchar**, resume la causa común al usuario y propone un cambio de diseño, un invariante verificable o sacar la mejora a un PR pequeño aparte.
+6. **Convergencia de revisiones y criterio ante comentarios menores:** En cada Pull Request se atienden **únicamente fallos reales graves** (`Major`, `P0`, `P1`, pérdida de datos, regresiones o seguridad en producción) en **1 ronda (máximo 2)**. Los comentarios menores/cosméticos no bloquean el merge si CI y las pruebas están en verde; si tras 2–3 rondas siguen apareciendo hallazgos de la misma clase en el mismo cambio, el agente **deja de parchar**, resume la causa común al usuario y propone un cambio de diseño o dividir el ajuste.
 7. **Invariantes sobre pérdida de datos:** Ante la duda en segmentación, filtros o saneamiento, conservar el contenido y marcarlo para revisión en lugar de descartarlo en silencio. Todo filtro que descarte texto o registros debe basarse en un patrón positivo estricto e incluir una prueba automática que demuestre que no elimina contenido legítimo fuera del patrón exacto que excluye.
 
 ---

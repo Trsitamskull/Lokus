@@ -4,6 +4,15 @@
 
 ---
 
+## `2026-12-14` — Ajuste de revisores de GitHub a modo tranquilo (`chore/relajar-bots-revision`)
+- **Configuración anti-ruido (`/.coderabbit.yaml`, `/.greptile/config.json`):**
+  - Configurado CodeRabbit en `profile: "quiet"` con `collapse_walkthrough: true`, `changed_files_summary: false`, `sequence_diagrams: false`, `related_issues: false`, `auto_pause_after_reviewed_commits: 2` y exclusión de `docs/**`, `*.md` y `src/lib/demo/**`.
+  - Configurado Greptile en `strictness: 3` (solo errores críticos `P0`/`P1`) excluyendo igualmente `docs/**`, `*.md` y `src/lib/demo/**`.
+- **Regla operativa (`AGENTS.md`, `docs/agent/GITHUB_WORKFLOW.md`):** limitado el ciclo de revisión a **1 ronda (máximo 2)** enfocada únicamente en fallos graves (lógica, pérdida de datos, regresiones o seguridad), dejando sin efecto bloqueante avisos `Minor`/cosméticos cuando CI pasa en verde.
+- **Siguiente PR planificado (Parte 2):** botón `"No es audiencia"` en Procesos Masivos + ajuste del rescatador automático en `masivo.rs` para no reintroducir portadas/introducciones/conclusiones, verificado con el Modo Demo.
+
+---
+
 ## `2026-12-14` — Parte 3 de 3: Descarga verificada por SHA-256 e instalador nativo en Android (`feat/actualizacion-nativa-android`)
 - **Descarga segura en Rust (`src-tauri/src/rutas.rs`, `src-tauri/src/actualizaciones.rs`, `src-tauri/src/ingesta.rs`, `src-tauri/src/lib.rs`):**
   - Registrado `RUTA_CACHE_PRIORITARIA` (`app_cache_dir`) y helpers `ruta_cache_actualizaciones_desde` / `ruta_cache_actualizaciones` (`<cache>/updates`).
