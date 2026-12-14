@@ -128,6 +128,8 @@
   let driveAvatarError = $state(false);
   let infoActualizacion = $state(null);
   let abriendoTiendaLinux = $state(false);
+  let descargandoActualizacion = $state(false);
+  let mensajeEstadoActualizacion = $state("");
 
   let nombreCuentaCorto = $derived.by(() => {
     const nombre = String(driveEstado?.nombre || "").trim();
@@ -3070,7 +3072,64 @@
 
   function abrirModalActualizacion() {
     if (!infoActualizacion?.hay_actualizacion) return;
+    if (!descargandoActualizacion) {
+      mensajeEstadoActualizacion = "";
+    }
     modalActivo = "actualizacion";
+  }
+
+  async function instalarActualizacionAndroid() {
+    if (descargandoActualizacion) return;
+    const puente = obtenerPuenteAndroid();
+    if (
+      !infoActualizacion?.apk_url ||
+      !infoActualizacion?.apk_nombre ||
+      !infoActualizacion?.apk_sha256 ||
+      typeof puente?.installUpdateApk !== "function"
+    ) {
+      mostrarToast("Abre la descarga desde GitHub para completar la actualización.", "info", 4500);
+      return;
+    }
+
+    descargandoActualizacion = true;
+    mensajeEstadoActualizacion = "Descargando y verificando la integridad del instalador...";
+    try {
+      const archivo = await invoke("cmd_descargar_apk_actualizacion", {
+        url: infoActualizacion.apk_url,
+        nombreArchivo: infoActualizacion.apk_nombre,
+        sha256Esperado: infoActualizacion.apk_sha256,
+      });
+
+      const raw = puente.installUpdateApk(archivo);
+      let res = null;
+      try {
+        res = typeof raw === "string" ? JSON.parse(raw) : raw;
+      } catch (_) {}
+
+      if (res?.ok) {
+        mensajeEstadoActualizacion = "";
+        mostrarToast("Abriendo instalador de Android...", "success", 4500);
+        modalActivo = null;
+        return;
+      }
+      if (res?.needsPermission) {
+        const msg =
+          res.message ||
+          "Activa 'Permitir desde esta fuente' para Lokus y vuelve a pulsar Descargar e instalar.";
+        mensajeEstadoActualizacion = msg;
+        mostrarToast(msg, "info", 6000);
+        return;
+      }
+      const errMsg = res?.error || "No se pudo iniciar la instalación en Android.";
+      mensajeEstadoActualizacion = errMsg;
+      mostrarToast(errMsg, "error", 6000);
+    } catch (e) {
+      const errMsg = String(e);
+      mensajeEstadoActualizacion = errMsg;
+      mostrarToast(errMsg, "error", 6000);
+    } finally {
+      descargandoActualizacion = false;
+    }
   }
 
   async function abrirTiendaActualizacionesLinux() {
@@ -3668,8 +3727,11 @@
   onRestaurarRespaldo={solicitarRestaurarRespaldo}
   {infoActualizacion}
   {abriendoTiendaLinux}
+  {descargandoActualizacion}
+  {mensajeEstadoActualizacion}
   onAbrirTiendaLinux={abrirTiendaActualizacionesLinux}
   onAbrirDescarga={abrirDescargaActualizacion}
+  onInstalarAndroid={instalarActualizacionAndroid}
   onCopiarComandoActualizacion={copiarComandoActualizacion}
 />
 

@@ -149,8 +149,11 @@
     onReiniciarMemoriaAmbito = null,
     infoActualizacion = null,
     abriendoTiendaLinux = false,
+    descargandoActualizacion = false,
+    mensajeEstadoActualizacion = "",
     onAbrirTiendaLinux = () => {},
     onAbrirDescarga = () => {},
+    onInstalarAndroid = () => {},
     onCopiarComandoActualizacion = () => {},
   } = $props();
 
@@ -1917,8 +1920,11 @@
       <UpdateModal
         {infoActualizacion}
         {abriendoTiendaLinux}
+        {descargandoActualizacion}
+        {mensajeEstadoActualizacion}
         {onAbrirTiendaLinux}
         {onAbrirDescarga}
+        {onInstalarAndroid}
         onCopiarComando={onCopiarComandoActualizacion}
         onCerrar={() => (modalActivo = null)}
       />

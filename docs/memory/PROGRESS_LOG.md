@@ -4,6 +4,17 @@
 
 ---
 
+## `2026-12-14` — Parte 3 de 3: Descarga verificada por SHA-256 e instalador nativo en Android (`feat/actualizacion-nativa-android`)
+- **Descarga segura en Rust (`src-tauri/src/rutas.rs`, `src-tauri/src/actualizaciones.rs`, `src-tauri/src/lib.rs`):**
+  - Registrado `RUTA_CACHE_PRIORITARIA` (`app_cache_dir`) y helpers `ruta_cache_actualizaciones_desde` / `ruta_cache_actualizaciones` (`<cache>/updates`).
+  - Añadido `cmd_descargar_apk_actualizacion` (`validar_solicitud_descarga_apk` restringido a `releases/download/` oficial, nombre `.apk` sin traversal y SHA-256 de 64 hex obligatorio; descarga por streaming con tope `120 MB`; verificación con `crate::ingesta::sha256_hex` y escritura atómica + limpieza de APKs previos en `guardar_apk_verificado_en`).
+- **Instalador nativo Android (`scripts/configure-android.mjs`, `src/App.svelte`, `src/lib/components/Modals.svelte`, `src/lib/components/UpdateModal.svelte`, `src/app.css`):**
+  - Añadido `<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />`, `<cache-path name="lokus_updates" path="updates/" />` en `file_paths.xml` y `@JavascriptInterface fun installUpdateApk(fileName)` con verificación de ruta canónica en `cacheDir/updates/`, apertura guiada de `ACTION_MANAGE_UNKNOWN_APP_SOURCES` si falta permiso e instalación mediante `FileProvider` + `Intent.ACTION_VIEW`.
+  - Conectado botón **"Descargar e instalar"** en `UpdateModal.svelte` cuando el puente nativo y la huella SHA-256 están disponibles (conservando también **"Ver en GitHub"**), con bloque `.update-status-note`.
+- **Pruebas:** Añadidas 3 pruebas unitarias en Rust (`rutas` + `actualizaciones`), validación `configure-android.mjs --check`, `audit_ui.py` (`18` excepciones base) y prueba E2E móvil (`360×780`) en `tests/ui.spec.mjs` (`32/32` aprobadas).
+
+---
+
 ## `2026-12-14` — Parte 2 de 3: Detector silencioso de actualizaciones en Rust y aviso discreto en la UI (`feat/aviso-actualizaciones-ui`)
 - **Backend de actualizaciones (`src-tauri/src/actualizaciones.rs`, `src-tauri/src/sync_drive.rs`, `src-tauri/src/lib.rs`):**
   - Añadido `actualizaciones::verificar_actualizacion` (consulta asíncrona silenciosa a `releases/latest` con timeout `8s`, comparación semver estricta ignorando `draft`/`prerelease`, extracción del activo `.apk` + `SHA256SUMS-android.txt`, validación estricta de URLs `https://github.com/Trsitamskull/Lokus/` y verificación real de `/etc/yum.repos.d/lokus.repo` mediante `repo_fedora_configurado_en`), `actualizaciones::abrir_tienda_actualizaciones_linux` y `actualizaciones::abrir_url_actualizacion` (reutilizando `sync_drive::abrir_url_en_navegador_sistema`).
