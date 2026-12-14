@@ -274,21 +274,25 @@ jobs:
               }
               process.stdout.write(m.version.trim());
             ')
-            mapfile -t PREV_RPMS < <(node -e '
+            prev_rpms_raw=$(node -e '
               const fs = require("fs");
               const m = JSON.parse(fs.readFileSync("prev-manifest.json", "utf8"));
               if (!Array.isArray(m.rpms)) {
                 throw new Error("repo-manifest.json inválido: falta lista rpms");
               }
               for (const name of m.rpms.slice(0, 3)) {
-                if (typeof name === "string" && /^[A-Za-z0-9._-]+\.rpm$/.test(name)) {
-                  console.log(name);
+                if (typeof name !== "string" || !/^[A-Za-z0-9._-]+\.rpm$/.test(name)) {
+                  throw new Error(`Nombre de RPM inválido en repo-manifest.json: ${String(name)}`);
                 }
+                console.log(name);
               }
             ')
-            for rpm in "${PREV_RPMS[@]}"; do
-              curl -fsSL "$base/rpm/$rpm" -o "prev-rpm-repo/$rpm"
-            done
+            if [ -n "$prev_rpms_raw" ]; then
+              mapfile -t PREV_RPMS <<< "$prev_rpms_raw"
+              for rpm in "${PREV_RPMS[@]}"; do
+                curl -fsSL "$base/rpm/$rpm" -o "prev-rpm-repo/$rpm"
+              done
+            fi
           else
             echo "Error al consultar $base/repo-manifest.json (HTTP $http_code); se detiene para no pisar versiones ni provocar 404." >&2
             exit 1
