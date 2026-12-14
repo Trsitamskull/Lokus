@@ -959,7 +959,7 @@ fn construir_url_autorizacion(
     format!("{}?{}", GOOGLE_AUTH_ENDPOINT, query)
 }
 
-fn abrir_navegador_sistema(url: &str) -> Result<(), String> {
+pub(crate) fn abrir_url_en_navegador_sistema(url: &str, contexto: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -983,12 +983,7 @@ fn abrir_navegador_sistema(url: &str) -> Result<(), String> {
                     .spawn()
             })
             .map(|_| ())
-            .map_err(|e| {
-                format!(
-                    "No se pudo abrir el navegador para iniciar sesión con Google: {}",
-                    e
-                )
-            });
+            .map_err(|e| format!("No se pudo abrir el navegador {}: {}", contexto, e));
     }
 
     #[cfg(target_os = "macos")]
@@ -1000,7 +995,11 @@ fn abrir_navegador_sistema(url: &str) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     resultado
         .map(|_| ())
-        .map_err(|e| format!("No se pudo abrir el navegador para iniciar sesión con Google: {}", e))
+        .map_err(|e| format!("No se pudo abrir el navegador {}: {}", contexto, e))
+}
+
+fn abrir_navegador_sistema(url: &str) -> Result<(), String> {
+    abrir_url_en_navegador_sistema(url, "para iniciar sesión con Google")
 }
 
 fn responder_html_oauth(stream: &mut std::net::TcpStream, status: &str, titulo: &str, detalle: &str) {

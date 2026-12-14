@@ -4,6 +4,17 @@
 
 ---
 
+## `2026-12-14` — Parte 2 de 3: Detector silencioso de actualizaciones en Rust y aviso discreto en la UI (`feat/aviso-actualizaciones-ui`)
+- **Backend de actualizaciones (`src-tauri/src/actualizaciones.rs`, `src-tauri/src/sync_drive.rs`, `src-tauri/src/lib.rs`):**
+  - Añadido `actualizaciones::verificar_actualizacion` (consulta asíncrona silenciosa a `releases/latest` con timeout `8s`, comparación semver estricta ignorando `draft`/`prerelease`, extracción del activo `.apk` + `SHA256SUMS-android.txt`, validación estricta de URLs `https://github.com/Trsitamskull/Lokus/` y verificación real de `/etc/yum.repos.d/lokus.repo` mediante `repo_fedora_configurado_en`), `actualizaciones::abrir_tienda_actualizaciones_linux` y `actualizaciones::abrir_url_actualizacion` (reutilizando `sync_drive::abrir_url_en_navegador_sistema`).
+  - Expuestos `cmd_verificar_actualizacion`, `cmd_abrir_tienda_actualizaciones_linux` y `cmd_abrir_url_actualizacion` sin `.unwrap()` en rutas de red/IO, cubiertos con 8 pruebas unitarias multiplataforma.
+- **Aviso discreto y modal (`src/lib/components/UpdateModal.svelte`, `src/lib/components/Modals.svelte`, `src/App.svelte`, `src/app.css`, `DESIGN.md`, `docs/memory/ui/README.md`):**
+  - Verificación no bloqueante al iniciar (`onMount`): solo si hay versión nueva muestra `.update-trigger-btn` en `.header-right` (ubicada antes de las `@container` queries para conservar exactamente `40px × 40px` en `< 520px` sin desbordamiento horizontal en `360x780`), que abre `UpdateModal.svelte` con versiones, novedades, apertura nativa del navegador (`cmd_abrir_url_actualizacion` o `LokusAndroid.openExternalAuthUrl` sin `target="_blank"`), acceso siempre disponible a GitHub Releases, apertura de tienda del sistema solo cuando `repo_fedora_configurado` es `true`, y restauración automática de foco al cerrar.
+- **Pruebas:** Añadidas 3 pruebas E2E en `tests/ui.spec.mjs` (escritorio con repo configurado, escritorio sin repo configurado y móvil `360x780` verificando `40×40` y puente Android).
+- **Pendiente (Parte 3 de 3 en PR separado):** descarga verificada por SHA-256 + instalador nativo Android en `scripts/configure-android.mjs`, `actualizaciones.rs`, `rutas.rs` y `App.svelte`.
+
+---
+
 ## `2026-12-14` — Parte 1 de 3: Repositorio RPM automático para Fedora (GNOME y KDE) en GitHub Pages (`feat/fedora-rpm-repo-auto-update`)
 - **Constructor de repositorio DNF/RPM (`scripts/build-fedora-rpm-repo.mjs`):**
   - Generador ESM con funciones puras verificables (`normalizarBaseUrl`, `escaparHtml`, `renderRepoFile`, `renderIndexHtml`) y bandera `--check` con pruebas unitarias integradas (`node:assert/strict`).

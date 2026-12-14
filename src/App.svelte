@@ -16,6 +16,7 @@
     User,
     Pencil,
     Settings,
+    ArrowUpCircle,
   } from "@lucide/svelte";
   import {
     TIPOS_AUDIENCIA,
@@ -125,6 +126,8 @@
   let errorDrive = $state("");
   let driveClientIdDraft = $state("");
   let driveAvatarError = $state(false);
+  let infoActualizacion = $state(null);
+  let abriendoTiendaLinux = $state(false);
 
   let nombreCuentaCorto = $derived.by(() => {
     const nombre = String(driveEstado?.nombre || "").trim();
@@ -3054,6 +3057,74 @@
     };
   });
 
+  async function verificarActualizacionSilenciosa() {
+    try {
+      const res = await invoke("cmd_verificar_actualizacion");
+      if (res?.hay_actualizacion) {
+        infoActualizacion = res;
+      }
+    } catch (_) {
+      // Verificación silenciosa: si no hay conexión o falla GitHub, no interrumpe al usuario.
+    }
+  }
+
+  function abrirModalActualizacion() {
+    if (!infoActualizacion?.hay_actualizacion) return;
+    modalActivo = "actualizacion";
+  }
+
+  async function abrirTiendaActualizacionesLinux() {
+    if (abriendoTiendaLinux) return;
+    abriendoTiendaLinux = true;
+    try {
+      const msg = await invoke("cmd_abrir_tienda_actualizaciones_linux");
+      mostrarToast(msg || "Abriendo actualizaciones del sistema...", "success", 4500);
+      modalActivo = null;
+    } catch (e) {
+      mostrarToast(String(e), "error", 6000);
+    } finally {
+      abriendoTiendaLinux = false;
+    }
+  }
+
+  async function copiarComandoActualizacion(comando) {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(comando);
+        mostrarToast("Comando copiado al portapapeles", "success", 3000);
+        return;
+      }
+      mostrarToast("Copia manualmente el comando mostrado en pantalla", "info", 4000);
+    } catch (_) {
+      mostrarToast("No se pudo copiar automáticamente; selecciona y copia el comando", "info", 4000);
+    }
+  }
+
+  async function abrirDescargaActualizacion(url) {
+    const raw = String(url || "").trim();
+    const urlSegura = raw.startsWith("https://github.com/Trsitamskull/Lokus/")
+      ? raw
+      : "https://github.com/Trsitamskull/Lokus/releases/latest";
+
+    const puente = obtenerPuenteAndroid();
+    if (typeof puente?.openExternalAuthUrl === "function") {
+      const abrio = puente.openExternalAuthUrl(urlSegura);
+      if (abrio) {
+        mostrarToast("Abriendo página oficial de descarga en el navegador...", "info", 4000);
+      } else {
+        mostrarToast("No se pudo abrir el navegador en este teléfono.", "error", 5000);
+      }
+      return;
+    }
+
+    try {
+      await invoke("cmd_abrir_url_actualizacion", { url: urlSegura });
+      mostrarToast("Abriendo página oficial de descarga en el navegador...", "info", 4000);
+    } catch (e) {
+      mostrarToast(String(e), "error", 5500);
+    }
+  }
+
   onMount(async () => {
     try {
       sidebarColapsada = localStorage.getItem("sidebar-collapsed") === "true";
@@ -3066,6 +3137,7 @@
       await recargarArchivoActual();
     }
     cargarLoteMasivoActivo();
+    void verificarActualizacionSilenciosa();
     if (typeof window !== "undefined" && typeof window.__TAURI_INTERNALS__?.transformCallback === "function") {
       try {
         tauriListen("masivo://preparacion", (event) => {
@@ -3223,6 +3295,20 @@
       </div>
 
       <div class="header-right">
+        {#if infoActualizacion?.hay_actualizacion}
+          <button
+            type="button"
+            class="update-trigger-btn"
+            onclick={abrirModalActualizacion}
+            title={`Nueva versión v${infoActualizacion.version_disponible} disponible`}
+            aria-label={`Nueva versión v${infoActualizacion.version_disponible} disponible`}
+          >
+            <ArrowUpCircle size={15} />
+            <span class="update-trigger-label">Actualizar</span>
+            <span class="update-trigger-dot" aria-hidden="true"></span>
+          </button>
+        {/if}
+
         <button
           type="button"
           class="mini-icon-btn share-learning-btn"
@@ -3580,6 +3666,11 @@
   onRenombrarDefensorDirecto={renombrarDefensorDirecto}
   onEliminarDefensorDirecto={eliminarDefensorDirecto}
   onRestaurarRespaldo={solicitarRestaurarRespaldo}
+  {infoActualizacion}
+  {abriendoTiendaLinux}
+  onAbrirTiendaLinux={abrirTiendaActualizacionesLinux}
+  onAbrirDescarga={abrirDescargaActualizacion}
+  onCopiarComandoActualizacion={copiarComandoActualizacion}
 />
 
 {#if toast && !modalActivo}

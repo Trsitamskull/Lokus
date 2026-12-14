@@ -1,3 +1,4 @@
+pub mod actualizaciones;
 pub mod ai;
 pub mod aprendizaje;
 pub mod config;
@@ -915,6 +916,21 @@ async fn cmd_limpiar_lote_masivo() -> Result<(), String> {
     ejecutar_en_hilo_io(masivo::limpiar_lote_masivo).await
 }
 
+#[tauri::command]
+async fn cmd_verificar_actualizacion() -> Result<actualizaciones::InfoActualizacion, String> {
+    actualizaciones::verificar_actualizacion().await
+}
+
+#[tauri::command]
+fn cmd_abrir_tienda_actualizaciones_linux() -> Result<String, String> {
+    actualizaciones::abrir_tienda_actualizaciones_linux()
+}
+
+#[tauri::command]
+fn cmd_abrir_url_actualizacion(url: String) -> Result<(), String> {
+    actualizaciones::abrir_url_actualizacion(&url)
+}
+
 #[cfg(not(mobile))]
 static CIERRE_SYNC_EN_CURSO: AtomicBool = AtomicBool::new(false);
 
@@ -1053,6 +1069,9 @@ pub fn run() {
             cmd_editar_recien_enviado_masivo,
             cmd_deshacer_envio_masivo,
             cmd_limpiar_lote_masivo,
+            cmd_verificar_actualizacion,
+            cmd_abrir_tienda_actualizaciones_linux,
+            cmd_abrir_url_actualizacion,
         ])
         .run(tauri::generate_context!())
         .expect("error al ejecutar la aplicación Tauri");
