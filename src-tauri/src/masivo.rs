@@ -2333,16 +2333,29 @@ fn es_fila_resumen_sin_audiencia(texto: &str) -> bool {
             || low_raw.contains("porcentaje(%)"))
 }
 
-/// Detector positivo estricto para títulos de informe, introducciones metodológicas y
-/// conclusiones estadísticas agregadas que no representan una audiencia individual.
-/// Respeta la invariante de conservación: ante cualquier señal de audiencia real (CUI,
-/// radicado corto, juzgado numerado/sigla, parte procesada o resultado singular), retorna `false`.
-fn es_texto_narrativo_informe_sin_audiencia(texto: &str) -> bool {
+/// Guardias positivas de conservación de audiencias reales. Evalúa las reglas que dependen
+/// de puntuación (`:`, `-`, `/`) sobre el texto con puntuación intacta tras quitar tildes,
+/// y las reglas léxicas sobre texto con espacios colapsados.
+fn texto_tiene_senales_audiencia_real(texto: &str) -> bool {
     let t = texto.trim();
-    if t.is_empty() || !extraer_numeros_radicado(t).is_empty() {
+    if t.is_empty() {
         return false;
     }
-    let norm = normalizar_texto_sin_tildes(t)
+    let cuerpo = Regex::new(r"(?i)^fecha\s*:[^|\n]+\|\s*")
+        .ok()
+        .map(|re| re.replace(t, ""))
+        .unwrap_or_else(|| std::borrow::Cow::Borrowed(t));
+    let cuerpo = cuerpo.trim();
+    if cuerpo.is_empty() {
+        return false;
+    }
+
+    if !extraer_numeros_radicado(cuerpo).is_empty() {
+        return true;
+    }
+
+    let low_punt = crate::aprendizaje::quitar_tildes(&cuerpo.to_lowercase());
+    let norm = normalizar_texto_sin_tildes(cuerpo)
         .to_lowercase()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -2352,9 +2365,9 @@ fn es_texto_narrativo_informe_sin_audiencia(texto: &str) -> bool {
         r"(?i)\b(?:19|20)\d{2}[-/]\d{3,6}\b|\bradicado\s*(?:no\.?|n°|n\.°|#|:)\s*\d",
     )
     .ok()
-    .is_some_and(|re| re.is_match(&norm));
+    .is_some_and(|re| re.is_match(&low_punt));
     if tiene_radicado_corto {
-        return false;
+        return true;
     }
 
     let tiene_despacho_concreto = Regex::new(
@@ -2363,16 +2376,25 @@ fn es_texto_narrativo_informe_sin_audiencia(texto: &str) -> bool {
     .ok()
     .is_some_and(|re| re.is_match(&norm));
     if tiene_despacho_concreto {
-        return false;
+        return true;
     }
 
-    let tiene_parte_procesada = Regex::new(
-        r"(?i)\b(?:procesado|imputado|acusado|indiciado|usuario)\s*[:\-]|\bseguido\s+contra\b|\ben\s+contra\s+de\b|\bcontra\s+(?:el|la)\s+(?:senor|senora)\b",
+    let tiene_parte_punt = Regex::new(
+        r"(?i)\b(?:procesado|imputado|acusado|indiciado|usuario)\s*[:\-]",
+    )
+    .ok()
+    .is_some_and(|re| re.is_match(&low_punt));
+    let tiene_parte_espacio = Regex::new(
+        r"(?i)\bseguido\s+contra\b|\ben\s+contra\s+de\b|\bcontra\s+(?:el|la)\s+(?:senor|senora)\b",
     )
     .ok()
     .is_some_and(|re| re.is_match(&norm));
-    if tiene_parte_procesada {
-        return false;
+    let tiene_parte_nombre_cap =
+        Regex::new(r"\b(?:[Pp]rocesad[oa]|[Ii]mputad[oa]|[Aa]cusad[oa])\s+\p{Lu}\p{L}{2,}")
+            .ok()
+            .is_some_and(|re| re.is_match(cuerpo));
+    if tiene_parte_punt || tiene_parte_espacio || tiene_parte_nombre_cap {
+        return true;
     }
 
     let tiene_resultado_singular = [
@@ -2392,8 +2414,39 @@ fn es_texto_narrativo_informe_sin_audiencia(texto: &str) -> bool {
     .iter()
     .any(|kw| norm.contains(kw));
     if tiene_resultado_singular {
+        return true;
+    }
+
+    let tiene_tipo_concreto = Regex::new(
+        r"(?i)\baudiencia\s+(?:de\s+)?(?:juicio\s+oral|acusacion|imputacion|preparatoria|legalizacion|preclusion|concentrada|preacuerdo|sentencia|preliminar|lectura\s+de\s+fallo|sentido\s+del?\s+fallo)\b",
+    )
+    .ok()
+    .is_some_and(|re| re.is_match(&norm));
+    let tiene_estado_concreto = Regex::new(
+        r"(?i)\b(?:realizada|no\s+realizada|aplazada|suspendida|pendiente|reprogramada|fallida|instalada)\b",
+    )
+    .ok()
+    .is_some_and(|re| re.is_match(&norm));
+    tiene_tipo_concreto && tiene_estado_concreto
+}
+
+/// Detector positivo estricto para títulos de informe, introducciones metodológicas y
+/// conclusiones estadísticas agregadas que no representan una audiencia individual.
+/// Respeta la invariante de conservación: ante cualquier señal de audiencia real, retorna `false`.
+fn es_texto_narrativo_informe_sin_audiencia(texto: &str) -> bool {
+    let t = texto.trim();
+    if t.is_empty() || texto_tiene_senales_audiencia_real(t) {
         return false;
     }
+    let low_punt = crate::aprendizaje::quitar_tildes(&t.to_lowercase())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let norm = normalizar_texto_sin_tildes(t)
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
 
     const PATRONES_PROSA_INFORME: &[&str] = &[
         "relacion cronologica completa de audiencias",
@@ -2418,9 +2471,9 @@ fn es_texto_narrativo_informe_sin_audiencia(texto: &str) -> bool {
         r"(?i)^(?:fecha\s*:[^|\n]+\|\s*)?(?:\d{1,2}\.\s+)?(?:prevalencia|analisis|conclusion|conclusiones|resumen|balance|estadisticas|indicadores|hallazgos|recomendaciones)\b",
     )
     .ok()
-    .is_some_and(|re| re.is_match(&norm));
+    .is_some_and(|re| re.is_match(&low_punt));
     encabezado_analitico
-        && (norm.contains('%')
+        && (low_punt.contains('%')
             || norm.contains("por ciento")
             || norm.contains("totalidad de las diligencias")
             || norm.contains("en terminos generales")
@@ -2434,7 +2487,7 @@ fn es_bloque_omitible_en_ventana(
     es_fila_resumen_sin_audiencia(seg)
         || es_gestion_contacto_sin_audiencia(seg)
         || es_texto_narrativo_informe_sin_audiencia(seg)
-        || (extraer_numeros_radicado(seg).is_empty()
+        || (!texto_tiene_senales_audiencia_real(seg)
             && coincide_con_ejemplo_no_audiencia(seg, ejemplos_no_audiencia))
 }
 
@@ -4129,7 +4182,7 @@ pub async fn preorganizar_y_segmentar_casos_con_settings_y_ejemplos(
             .filter(|s| {
                 !es_fila_resumen_sin_audiencia(s)
                     && !es_texto_narrativo_informe_sin_audiencia(s)
-                    && !(extraer_numeros_radicado(s).is_empty()
+                    && !(!texto_tiene_senales_audiencia_real(s)
                         && coincide_con_ejemplo_no_audiencia(s, ejemplos_no_audiencia))
             })
             .map(|frag| {
@@ -9567,6 +9620,61 @@ Capítulo metodológico de cobertura anual de la defensoría sin diligencias jud
             res_aprendido.len(),
             1,
             "El bloque aprendido como no-audiencia no debe reinyectarse: {res_aprendido:?}"
+        );
+
+        // Casos reportados en revisión:
+        // 1) Coincidencia aprendida NO oculta audiencias reales con juzgado o resultado aunque compartan términos
+        let ruta_mem_2 = base_tmp.join("ia_aprendizaje_2.json");
+        crate::aprendizaje::registrar_descarte_no_audiencia_en(
+            &ruta_mem_2,
+            "Metodologia aplicada seguimiento institucional revision integral expedientes penales trimestre.",
+            Some("Dra. Elena Vargas"),
+            None,
+        )
+        .unwrap();
+        let ejs_met = crate::aprendizaje::cargar_ejemplos_no_audiencia_en(
+            &ruta_mem_2,
+            Some("Dra. Elena Vargas"),
+        );
+        let win_mix_aprendido = VentanaDocumento {
+            texto: "\
+Metodologia aplicada seguimiento institucional revision integral expedientes penales trimestre.
+
+Metodologia aplicada seguimiento institucional revision integral expedientes penales trimestre. Audiencia de juicio oral realizada en Juzgado Primero Penal.
+
+21 de noviembre de 2026, ante el Juzgado 1 Penal Municipal, procesado Persona Demo Delta, audiencia preparatoria realizada.".into(),
+            contexto_encabezados: None,
+        };
+        let items_base_2 = vec![AudienciaPreorganizada {
+            fecha_orden: "2026-11-21".into(),
+            hora_orden: String::new(),
+            texto_normalizado: "21 de noviembre de 2026, ante el Juzgado 1 Penal Municipal, procesado Persona Demo Delta, audiencia preparatoria realizada.".into(),
+            fuente_literal: String::new(),
+        }];
+        let res_mix = recuperar_audiencias_omitidas_de_ventana_con_ejemplos(
+            items_base_2,
+            &win_mix_aprendido,
+            hoy,
+            &ejs_met,
+        );
+        assert_eq!(
+            res_mix.len(),
+            2,
+            "Solo debe omitirse el bloque metodológico puro, conservando la audiencia con juzgado y resultado: {res_mix:?}"
+        );
+
+        // 2) Introducción pegada sin línea en blanco a audiencia real sin CUI debe conservarse
+        let pegado_intro = "El presente informe consolida las diligencias del periodo.\n18 de noviembre de 2026, procesado Persona Demo, audiencia de juicio oral realizada.";
+        assert!(
+            !es_texto_narrativo_informe_sin_audiencia(pegado_intro),
+            "No debe descartar una audiencia pegada a frase introductoria"
+        );
+
+        // 3) Procesado: + recomendaciones finales debe conservarse siempre (incluso en detector directo)
+        let proc_rec = "Procesado: Persona Demo. Audiencia de juicio oral pendiente de fijar fecha. Observaciones: recomendaciones finales de la defensa.";
+        assert!(
+            !es_texto_narrativo_informe_sin_audiencia(proc_rec),
+            "Debe detectar 'Procesado:' antes de quitar puntuación y conservar la audiencia"
         );
         let _ = fs::remove_dir_all(&base_tmp);
     }

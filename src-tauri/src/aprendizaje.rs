@@ -13200,7 +13200,15 @@ pub fn preparar_snapshot_memoria_para_paquete_en(
     };
     let mut memoria = cargar_memoria_en(ruta);
     asegurar_instancia_y_contadores(&mut memoria);
-    if raw_sin_inst || (!existia_en_disco && memoria_tiene_actividad(&memoria)) {
+    let mut saneado_no_aud = false;
+    for ej in &mut memoria.ejemplos_no_audiencia {
+        let antes = ej.clone();
+        sanear_ejemplo_no_audiencia(ej);
+        if *ej != antes {
+            saneado_no_aud = true;
+        }
+    }
+    if raw_sin_inst || saneado_no_aud || (!existia_en_disco && memoria_tiene_actividad(&memoria)) {
         guardar_memoria_en(ruta, &memoria)?;
     }
     Ok(memoria)
@@ -13767,6 +13775,27 @@ pub fn registrar_confirmacion_duplicado(
 
 const MAX_EJEMPLOS_NO_AUDIENCIA: usize = 40;
 
+fn es_hash_token_no_audiencia(tok: &str) -> bool {
+    let Some(hex) = tok.strip_prefix("h:") else {
+        return false;
+    };
+    hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn hash_token_no_audiencia(tok: &str) -> String {
+    if es_hash_token_no_audiencia(tok) {
+        return tok.to_string();
+    }
+    let dig = crate::ingesta::sha256_hex(format!("lokus:noaud:v1:{}", tok).as_bytes());
+    format!("h:{}", &dig[..16])
+}
+
+fn huella_firma_no_audiencia(tokens: &[String]) -> String {
+    let joined = tokens.join(",");
+    let dig = crate::ingesta::sha256_hex(format!("lokus:noaud_firma:v1:{}", joined).as_bytes());
+    format!("f:{}", &dig[..20])
+}
+
 fn construir_firma_tokens_no_audiencia(texto: &str) -> (Vec<String>, String) {
     const STOPWORDS_ES: &[&str] = &[
         "ante", "bajo", "cada", "como", "cual", "cuando", "contra", "cuya", "cuyo", "desde",
@@ -13781,11 +13810,34 @@ fn construir_firma_tokens_no_audiencia(texto: &str) -> (Vec<String>, String) {
         if raw.len() < 4 || STOPWORDS_ES.contains(&raw) {
             continue;
         }
-        unicos.insert(raw.to_string());
+        unicos.insert(hash_token_no_audiencia(raw));
     }
     let tokens: Vec<String> = unicos.into_iter().take(24).collect();
-    let prefijo = tokens.iter().take(10).cloned().collect::<Vec<_>>().join(" ");
+    let prefijo = if tokens.is_empty() {
+        String::new()
+    } else {
+        huella_firma_no_audiencia(&tokens)
+    };
     (tokens, prefijo)
+}
+
+fn sanear_ejemplo_no_audiencia(ej: &mut EjemploNoAudiencia) {
+    ej.ambito = alcance_canonico(&ej.ambito);
+    let mut normalizados: BTreeSet<String> = BTreeSet::new();
+    for tok in &ej.tokens_firma {
+        if es_hash_token_no_audiencia(tok) {
+            normalizados.insert(tok.clone());
+        } else {
+            let (hashed, _) = construir_firma_tokens_no_audiencia(tok);
+            normalizados.extend(hashed);
+        }
+    }
+    ej.tokens_firma = normalizados.into_iter().take(24).collect();
+    ej.prefijo_norm = if ej.tokens_firma.is_empty() {
+        String::new()
+    } else {
+        huella_firma_no_audiencia(&ej.tokens_firma)
+    };
 }
 
 fn jaccard_tokens_no_audiencia(a: &[String], b: &[String]) -> (usize, f64, f64) {
@@ -13806,21 +13858,9 @@ fn fusionar_ejemplo_no_audiencia_en_vec(
     mut candidato: EjemploNoAudiencia,
     incrementar_uso: bool,
 ) -> bool {
+    sanear_ejemplo_no_audiencia(&mut candidato);
     if candidato.tokens_firma.len() < 3 {
         return false;
-    }
-    candidato.ambito = alcance_canonico(&candidato.ambito);
-    candidato.tokens_firma.sort();
-    candidato.tokens_firma.dedup();
-    candidato.tokens_firma.truncate(24);
-    if candidato.prefijo_norm.trim().is_empty() {
-        candidato.prefijo_norm = candidato
-            .tokens_firma
-            .iter()
-            .take(10)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" ");
     }
 
     if let Some(pos) = dest.iter().position(|e| {
@@ -13919,6 +13959,10 @@ pub fn cargar_ejemplos_no_audiencia_en(
         .filter(|e| {
             let amb = alcance_canonico(&e.ambito);
             amb == "*" || (!def_clave.is_empty() && amb == def_clave)
+        })
+        .map(|mut e| {
+            sanear_ejemplo_no_audiencia(&mut e);
+            e
         })
         .collect()
 }
@@ -20529,7 +20573,7 @@ mod tests {
 
         let resumen = registrar_descarte_no_audiencia_en(
             &ruta,
-            "1. Resumen Ejecutivo de Gestión y Control Procesal\nEl presente informe consolida la totalidad de las diligencias judiciales.",
+            "1. Resumen Ejecutivo de Gestión y Control Procesal\nCARLOS MENDOZA\nEl presente informe consolida la totalidad de las diligencias judiciales.",
             Some("Dra. Elena Vargas"),
             None,
         )
@@ -20537,17 +20581,25 @@ mod tests {
         assert_eq!(resumen.aciertos, 0);
         assert_eq!(resumen.total_correcciones, 0);
 
+        let raw_disco = fs::read_to_string(&ruta).unwrap().to_lowercase();
+        assert!(!raw_disco.contains("carlos") && !raw_disco.contains("mendoza"));
+
         let mem = cargar_memoria_en(&ruta);
         assert!(mem.perfil_completitud_defensor.is_empty());
         assert_eq!(mem.calibrador_confianza.muestras_confianza, 0);
         assert_eq!(mem.ejemplos_no_audiencia.len(), 1);
         assert_eq!(mem.ejemplos_no_audiencia[0].ambito, "elena vargas");
+        assert!(mem.ejemplos_no_audiencia[0].prefijo_norm.starts_with("f:"));
         assert!(
             mem.ejemplos_no_audiencia[0]
                 .tokens_firma
                 .iter()
-                .all(|t| !t.chars().any(|c| c.is_ascii_digit()))
+                .all(|t| es_hash_token_no_audiencia(t))
         );
+
+        let snap = preparar_snapshot_memoria_para_paquete_en(&ruta).unwrap();
+        let snap_json = serde_json::to_string(&snap).unwrap().to_lowercase();
+        assert!(!snap_json.contains("carlos") && !snap_json.contains("mendoza"));
 
         let ejs_elena = cargar_ejemplos_no_audiencia_en(&ruta, Some("Elena Vargas"));
         assert_eq!(ejs_elena.len(), 1);

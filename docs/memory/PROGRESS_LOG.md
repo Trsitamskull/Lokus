@@ -13,7 +13,10 @@
   - Unificado `descartar_caso_simple_en` (`Duplicado` / `NoAudiencia`) exponiendo `descartar_no_audiencia_caso_masivo[_en]` y `cmd_descartar_no_audiencia_masivo` (`estado = "descartado_no_audiencia"`).
 - **Interfaz Svelte 5 y estreno del Modo Demo (`ProcesosMasivosView.svelte`, `App.svelte`, `app.css`, `demoFixtures.js`, `demoRuntime.js`, `scripts/demo.mjs`, `tests/ui.spec.mjs`):**
   - Agregado botón sutil `No es audiencia` (`Ban` de Lucide + `.masivo-not-hearing-btn`) en cada tarjeta pendiente y soporte IPC/demo completo (`demo-c7` en `crearLoteMasivoDemo`).
-  - **Verificación local completa:** `cargo test --manifest-path src-tauri/Cargo.toml --offline` (`219` unitarias + `8` integración en verde, incluidas las nuevas pruebas de aislamiento/conservación), `npm run build` (`dist/` sin código demo), `audit_ui.py` (`18` excepciones base), `npm run demo:check`, `npm run test:ui` (`34/34` en verde) e inspección visual directa con `npm run demo:shot` en escritorio `1280×800` y móvil `360×780` (temas oscuro y claro).
+  - **Ajustes tras revisión de bots (PR #40):**
+  - Hasheadas de forma irreversible (`SHA-256`, `h:<16hex>` / `f:<20hex>`) las firmas de `ejemplos_no_audiencia` (con saneamiento automático al exportar `.lokus.json` en `preparar_snapshot_memoria_para_paquete_en`) para no persistir ni exportar nombres en texto plano (`CWE-359`).
+  - Unificado `texto_tiene_senales_audiencia_real` (preservando puntuación `:`, `-`, `/`, `%` y detectando pares tipo+estado y `procesado Nombre`) como guardia común antes de aplicar `es_texto_narrativo_informe_sin_audiencia` o `coincide_con_ejemplo_no_audiencia`, evitando ocultar audiencias reales sin CUI aunque compartan vocabulario o estén pegadas a introducciones.
+- **Verificación local completa:** `cargo test --manifest-path src-tauri/Cargo.toml --offline` (`219` unitarias + `8` integración en verde, incluidas las nuevas pruebas de aislamiento/conservación/hash), `npm run build` (`dist/` sin código demo), `audit_ui.py` (`18` excepciones base), `npm run demo:check`, `npm run test:ui` (`34/34` en verde) e inspección visual directa con `npm run demo:shot` en escritorio `1280×800` y móvil `360×780` (temas oscuro y claro).
 
 ---
 
