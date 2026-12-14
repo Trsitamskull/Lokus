@@ -1409,12 +1409,33 @@ REGLAS DE EXTRACCIÓN (PREFIJO BASE; SI UN HECHO, PLAYBOOK O CRITERIO DEL DEFENS
     )
 }
 
-fn construir_prompt_usuario_extraccion(
+fn instruccion_fecha_referencia_actual(hoy: NaiveDate) -> String {
+    let anio = hoy.year();
+    let mes = hoy.month();
+    let fecha_iso = hoy.format("%Y-%m-%d");
+    let regla_mes = if mes == 1 {
+        format!(
+            "Como hoy es enero de {anio}, si una audiencia ya celebrada solo indica día y mes sin año (rango mes anterior a mes actual): usa {prev} si corresponde a diciembre, o {anio} si corresponde a enero (y usa {anio} como referencia general).",
+            prev = anio - 1
+        )
+    } else {
+        format!(
+            "Como hoy es el mes {mes:02} de {anio}, si una audiencia ya celebrada solo indica día y mes sin año (rango mes anterior a mes actual), asigna el año actual {anio}."
+        )
+    };
+    format!(
+        "Fecha actual del sistema: {fecha_iso} (año actual {anio}). Si el texto o el encabezado del documento indica un año explícito, respétalo siempre; si omite el año, aplica esta regla: {regla_mes} No confundas una fecha futura de reprogramación en observaciones con la fecha real de la audiencia."
+    )
+}
+
+fn construir_prompt_usuario_extraccion_con_fecha(
     texto_preprocesado: &str,
-    current_year: i32,
+    hoy: NaiveDate,
     contexto_aprendizaje: &str,
     candidatos: Option<&CandidatosPrompt>,
 ) -> String {
+    let current_year = hoy.year();
+    let regla_fecha = instruccion_fecha_referencia_actual(hoy);
     let seccion_candidatos = formatear_candidatos_prompt(candidatos);
     let seccion_aprendizaje = if contexto_aprendizaje.trim().is_empty() {
         String::new()
@@ -1422,7 +1443,23 @@ fn construir_prompt_usuario_extraccion(
         format!("\n{}\n", contexto_aprendizaje.trim())
     };
     format!(
-        "Año de referencia si el texto omite el año: {current_year}\n{seccion_candidatos}{seccion_aprendizaje}\nTEXTO A ANALIZAR:\n\"\"\"\n{texto_preprocesado}\n\"\"\""
+        "Año de referencia si el texto omite el año: {current_year}\n{regla_fecha}\n{seccion_candidatos}{seccion_aprendizaje}\nTEXTO A ANALIZAR:\n\"\"\"\n{texto_preprocesado}\n\"\"\""
+    )
+}
+
+fn construir_prompt_usuario_extraccion(
+    texto_preprocesado: &str,
+    current_year: i32,
+    contexto_aprendizaje: &str,
+    candidatos: Option<&CandidatosPrompt>,
+) -> String {
+    let hoy = NaiveDate::from_ymd_opt(current_year, 6, 15)
+        .unwrap_or_else(|| Local::now().date_naive());
+    construir_prompt_usuario_extraccion_con_fecha(
+        texto_preprocesado,
+        hoy,
+        contexto_aprendizaje,
+        candidatos,
     )
 }
 
@@ -4016,9 +4053,9 @@ pub async fn extraer_datos_audiencia_con_contexto(
         def_ref,
     );
 
-    let user_prompt = construir_prompt_usuario_extraccion(
+    let user_prompt = construir_prompt_usuario_extraccion_con_fecha(
         &texto_pre,
-        current_year,
+        Local::now().date_naive(),
         &contexto_aprendizaje,
         Some(&candidatos),
     );
@@ -4173,7 +4210,7 @@ Tu única misión es leer <FRAGMENTO_DOCUMENTO>, identificar TODAS las audiencia
 REGLAS ESTRICTAS DE FIDELIDAD:\n\
 1. Extrae SOLO audiencias concretas de <FRAGMENTO_DOCUMENTO>. Ignora títulos generales, resúmenes ejecutivos, tablas de estadísticas/totales (ej. 'Total de Audiencias Agendadas', porcentajes), filas de encabezados de tabla y conclusiones.\n\
 2. Si existe <CONTEXTO_ENCABEZADOS_PREVIOS>, úsalo únicamente para conocer el año, fecha de sección o columnas que heredan las filas iniciales de <FRAGMENTO_DOCUMENTO>; NUNCA extraigas casos que solo pertenezcan al contexto previo.\n\
-3. Si el fragmento agrupa varias audiencias bajo una fecha o encabezado compartido (ej. 'Miércoles 18 de Noviembre de 2026'), asigna esa fecha completa a cada audiencia de ese grupo. Cuando el título del documento o encabezado compartido indique claramente el año vigente (ej. 2026) y el registro individual solo diga día y mes (ej. '30 octubre'), incluye ese año completo junto al día y mes tanto en 'fecha_orden' como en 'texto_normalizado' (sin inventar año si no aparece ni en el documento ni en el encabezado).\n\
+3. Si el fragmento agrupa varias audiencias bajo una fecha o encabezado compartido (ej. 'Miércoles 18 de Noviembre de 2026'), asigna esa fecha completa a cada audiencia de ese grupo. Cuando el título del documento o encabezado compartido indique claramente el año vigente (ej. 2026) y el registro individual solo diga día y mes (ej. '30 octubre'), incluye ese año completo junto al día y mes tanto en 'fecha_orden' como en 'texto_normalizado'. Si ni el registro ni el documento indican el año, aplica la regla de <FECHA_ACTUAL_SISTEMA> usando el año actual del sistema (y en enero, diciembre corresponde al año inmediatamente anterior).\n\
 4. Redacta 'texto_normalizado' de manera narrativa en un único párrafo independiente respetando EXACTAMENTE este orden de información:\n\
    (1) Número de radicado (y nombre/nombres del procesado y delito si aparecen),\n\
    (2) Fecha,\n\
@@ -4199,8 +4236,12 @@ pub(crate) async fn preorganizar_bloque_masivo_con_llm_con_settings(
         .map(|s| format!("<CONTEXTO_ENCABEZADOS_PREVIOS>\n{}\n</CONTEXTO_ENCABEZADOS_PREVIOS>\n\n", s))
         .unwrap_or_default();
 
+    let fecha_ctx = format!(
+        "<FECHA_ACTUAL_SISTEMA>\n{}\n</FECHA_ACTUAL_SISTEMA>\n\n",
+        instruccion_fecha_referencia_actual(Local::now().date_naive())
+    );
     let prompt = format!(
-        "{ctx_txt}<FRAGMENTO_DOCUMENTO>\n{bloque}\n</FRAGMENTO_DOCUMENTO>\n\n\
+        "{fecha_ctx}{ctx_txt}<FRAGMENTO_DOCUMENTO>\n{bloque}\n</FRAGMENTO_DOCUMENTO>\n\n\
          Extrae en JSON todas las audiencias reales que aparecen dentro de <FRAGMENTO_DOCUMENTO> en orden cronológico ascendente.",
     );
 
@@ -6604,5 +6645,23 @@ mod tests {
         assert!(!out_mot_off
             .heuristicas_aplicadas
             .contains(&"override_local_motivo".to_string()));
+    }
+
+    #[test]
+    fn test_instruccion_fecha_referencia_enero_y_resto_del_anio() {
+        let dic = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        let msg_dic = instruccion_fecha_referencia_actual(dic);
+        assert!(msg_dic.contains("2026-12-13"));
+        assert!(msg_dic.contains("año actual 2026"));
+
+        let ene = NaiveDate::from_ymd_opt(2027, 1, 10).unwrap();
+        let msg_ene = instruccion_fecha_referencia_actual(ene);
+        assert!(msg_ene.contains("enero de 2027"));
+        assert!(msg_ene.contains("2026 si corresponde a diciembre"));
+        assert!(msg_ene.contains("2027 si corresponde a enero"));
+
+        let may = NaiveDate::from_ymd_opt(2027, 5, 15).unwrap();
+        let msg_may = instruccion_fecha_referencia_actual(may);
+        assert!(msg_may.contains("año actual 2027"));
     }
 }

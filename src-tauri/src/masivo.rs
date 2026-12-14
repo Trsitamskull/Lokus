@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use chrono::Local;
+use chrono::{Datelike, Local, NaiveDate};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
@@ -1232,7 +1232,19 @@ fn recortar_antes_de_observacion(texto: &str) -> &str {
     texto.trim()
 }
 
+fn inferir_anio_sin_anio_en(mes: u32, hoy: NaiveDate) -> i32 {
+    if hoy.month() == 1 && mes == 12 {
+        hoy.year() - 1
+    } else {
+        hoy.year()
+    }
+}
+
 fn normalizar_fecha_iso(raw: &str) -> String {
+    normalizar_fecha_iso_con_referencia(raw, Local::now().date_naive())
+}
+
+fn normalizar_fecha_iso_con_referencia(raw: &str, hoy: NaiveDate) -> String {
     let raw_trim = raw.trim();
     if raw_trim.is_empty() {
         return String::new();
@@ -1281,11 +1293,24 @@ fn normalizar_fecha_iso(raw: &str) -> String {
         }
     }
 
-    candidatos
-        .into_iter()
-        .min_by_key(|(pos, _)| *pos)
-        .map(|(_, iso)| iso)
-        .unwrap_or_default()
+    if let Some((_, iso)) = candidatos.into_iter().min_by_key(|(pos, _)| *pos) {
+        return iso;
+    }
+
+    if let Ok(re_sin_anio) = Regex::new(
+        r"(?i)\b(0?[1-9]|[12]\d|3[01])\s+(?:de\s+)?(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)\b",
+    ) {
+        if let Some(c) = re_sin_anio.captures(raw_trim) {
+            let d: u32 = c[1].parse().unwrap_or(0);
+            let m: u32 = mes_espanol_a_num(&c[2]).unwrap_or(0);
+            let y = inferir_anio_sin_anio_en(m, hoy);
+            if (2018..=2050).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+                return format!("{:04}-{:02}-{:02}", y, m, d);
+            }
+        }
+    }
+
+    String::new()
 }
 
 fn normalizar_hora_24(raw: &str) -> String {
@@ -5349,5 +5374,38 @@ Total de Audiencias Agendadas | 38 | 100.0%
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_normalizar_fecha_sin_anio_regla_enero_y_actual() {
+        let dic = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        assert_eq!(
+            normalizar_fecha_iso_con_referencia("30 de octubre", dic),
+            "2026-10-30"
+        );
+        assert_eq!(
+            normalizar_fecha_iso_con_referencia("12 diciembre", dic),
+            "2026-12-12"
+        );
+
+        let ene = NaiveDate::from_ymd_opt(2027, 1, 10).unwrap();
+        assert_eq!(
+            normalizar_fecha_iso_con_referencia("15 de diciembre", ene),
+            "2026-12-15"
+        );
+        assert_eq!(
+            normalizar_fecha_iso_con_referencia("8 de enero", ene),
+            "2027-01-08"
+        );
+        assert_eq!(
+            normalizar_fecha_iso_con_referencia("15 de diciembre de 2025", ene),
+            "2025-12-15"
+        );
+
+        let jun = NaiveDate::from_ymd_opt(2027, 6, 15).unwrap();
+        assert_eq!(
+            normalizar_fecha_iso_con_referencia("20 de mayo", jun),
+            "2027-05-20"
+        );
     }
 }
