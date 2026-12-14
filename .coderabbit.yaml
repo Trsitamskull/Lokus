@@ -5,7 +5,7 @@ early_access: false
 
 reviews:
   profile: "quiet"
-  request_changes_workflow: false
+  request_changes_workflow: true
   high_level_summary: true
   poem: false
   collapse_walkthrough: true
@@ -17,7 +17,7 @@ reviews:
     enabled: true
     drafts: false
     auto_incremental_review: true
-    auto_pause_after_reviewed_commits: 2
+    auto_pause_after_reviewed_commits: 3
   path_filters:
     - "!dist/**"
     - "!node_modules/**"

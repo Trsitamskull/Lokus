@@ -35,8 +35,8 @@ Antes de pedir permiso, el agente presenta siempre:
 | **Seguridad estática (CodeQL v4)** | `.github/workflows/codeql.yml` | Escaneo semanal y en PRs para `rust` y `javascript-typescript` |
 | **Dependabot** | `.github/dependabot.yml` + alertas nativas GitHub | Avisos de seguridad y actualizaciones semanales agrupadas (`npm`, `cargo`, `github-actions`) |
 | **Secret Scanning + Push Protection** | Seguridad nativa GitHub | Bloquea el envío accidental de claves API o tokens |
-| **CodeRabbit** | `.coderabbit.yaml` | Revisor IA en español (`profile: quiet`, pausa automática tras `2` commits revisados), enfocado en fallos graves |
-| **Greptile** | `.greptile/config.json` + `.greptile/rules.md` | Revisor IA en español (`strictness: 3`), enfocado únicamente en errores críticos (`P0`/`P1`) |
+| **CodeRabbit** | `.coderabbit.yaml` | Revisor IA en español (`profile: quiet`, `request_changes_workflow: true` para auto-resolver y aprobar al corregir, pausa tras `3` commits revisados), enfocado en fallos graves |
+| **Greptile** | `.greptile/config.json` + `.greptile/rules.md` | Revisor IA en español (`strictness: 3`, `autoApprove` activo hasta riesgo `medium`), enfocado únicamente en errores críticos (`P0`/`P1`) |
 | **Releases automáticos** | `release-windows-linux.yml` / `release-android.yml` | Compilación y firma de instaladores y `.apk`/`.aab` al etiquetar versión |
 
 *(Para que CodeRabbit y Greptile comenten en los PRs, el dueño del repositorio solo debe autorizarlos una vez en GitHub).*

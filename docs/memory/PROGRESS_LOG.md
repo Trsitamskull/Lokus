@@ -4,6 +4,14 @@
 
 ---
 
+## `2026-12-14` — Auto-aprobación en bots de revisión y plantilla de PR renovada (`chore(github)`)
+- **CodeRabbit y Greptile (`.coderabbit.yaml`, `.greptile/config.json`):**
+  - Activado `request_changes_workflow: true` y ampliado `auto_pause_after_reviewed_commits: 3` en CodeRabbit para resolver hilos corregidos y aprobar automáticamente en cuanto queden cerrados los fallos reales.
+  - Activado `"autoApprove": { "enabled": true, "riskCeiling": "medium" }` en `.greptile/config.json` (leído desde `main`) para auto-aprobar PRs limpios con `Confidence Score: 5/5`.
+- **Plantilla de Pull Request (`.github/pull_request_template.md`, `docs/agent/GITHUB_WORKFLOW.md`):** renovada con estructura corta y clara (`¿Por qué?`, `¿Qué cambia?` + impacto UI, `Verificación ejecutada` y `Lista de control`).
+
+---
+
 ## `2026-12-14` — Botón `"No es audiencia"`, filtro positivo en Masivos y estreno visual en Modo Demo (`feat/masivo-no-es-audiencia`)
 - **Aprendizaje aislado de bloques no-audiencia (`src-tauri/src/aprendizaje.rs`):**
   - Añadida estructura `EjemploNoAudiencia` y campo `ejemplos_no_audiencia` (`<= 40` entradas con tokens alfabeticos normalizados sin dígitos/PII, ámbito `*` o defensor) en `MemoriaAprendizaje`.

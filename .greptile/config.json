@@ -1,6 +1,10 @@
 {
   "strictness": 3,
   "commentTypes": ["logic", "syntax"],
+  "autoApprove": {
+    "enabled": true,
+    "riskCeiling": "medium"
+  },
   "ignorePatterns": "dist/**\nnode_modules/**\nsrc-tauri/target/**\npackage-lock.json\nsrc-tauri/Cargo.lock\narchivos_creados/**\nconfig/settings.json\ntest-results/**\nplaywright-report/**\ndocs/**\n*.md\nsrc/lib/demo/**",
   "instructions": "Responde siempre en español claro y directo. Comenta únicamente errores graves (P0/P1) de lógica, concurrencia, pérdida de datos o seguridad en producción; omite detalles menores, casos límite cosméticos o sugerencias de estilo. Respeta AGENTS.md y .greptile/rules.md."
 }
