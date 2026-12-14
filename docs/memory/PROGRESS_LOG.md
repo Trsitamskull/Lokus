@@ -4,6 +4,15 @@
 
 ---
 
+## `2026-12-14` — Reglas de criterio crítico, control de tamaño de PR, convergencia de revisiones e invariantes de datos en `AGENTS.md` (rama `docs/reglas-criterio-critico-y-control-alcance`)
+- **Contexto:** Tras fusionar en `main` PR #26 (`feat/preorganizacion-masivo-ia`) y PR #27 (`feat/masivo-falta-info-filtro`), se incorpora este cambio acotado y exclusivo de documentación operativa sin tocar código fuente.
+- **Cambios en [`AGENTS.md`](../../AGENTS.md):**
+  - Añadido punto **§3.5 (Criterio crítico antes de actuar)** para exigir evaluación de alternativas más eficientes antes de parchar mecánicamente.
+  - Añadidos puntos **§8.5 (Control de tamaño de cambios y división en partes)**, **§8.6 (Convergencia de revisiones tras 3 rondas)** y **§8.7 (Invariantes sobre pérdida de datos con patrón positivo estricto y prueba de conservación)**.
+- **Pendiente de un PR pequeño posterior:** rediseñar `es_fila_resumen_sin_audiencia` (`src-tauri/src/masivo.rs`) con patrón positivo estricto y revisar la conservación de contexto anterior al primer caso en `segmentar_por_parrafos_judiciales`.
+
+---
+
 ## `2026-12-14` — `Por revisar` unificado con todos los pendientes y `Falta información` como filtro rápido (rama `feat/masivo-falta-info-filtro`)
 - **Vista unificada sin saltos numéricos (`src/lib/components/ProcesosMasivosView.svelte`, `src/App.svelte`, `src/lib/components/ConfigIaModal.svelte`):**
   - `casosPorRevisar` en `ProcesosMasivosView.svelte` incluye todos los casos pendientes (`por_revisar`, `falta_info` y `error`) ordenados por `indice` ascendente del documento original (`Caso #1, #2, #3...` sin saltarse números cuando un caso tiene información incompleta), manteniendo los distintivos `.is-missing`, `"Información incompleta"`, pregunta orientadora y botones propios (`Editar y enviar`, `Confirmar falta de info`, `Enviar así`).
