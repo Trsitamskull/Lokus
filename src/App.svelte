@@ -2251,7 +2251,7 @@
   }) {
     if (procesandoMasivo) return;
     procesandoMasivo = true;
-    mensajePreparacionMasivo = "Organizando y ordenando audiencias del documento con IA...";
+    mensajePreparacionMasivo = "Organizando audiencias del documento con IA...";
     progresoPreparacionMasivo = null;
     try {
       loteMasivo = await invoke("cmd_preparar_lote_masivo", {
@@ -3069,7 +3069,7 @@
           const p = event?.payload;
           if (p) {
             mensajePreparacionMasivo =
-              p.mensaje || "Organizando y ordenando audiencias del documento con IA...";
+              p.mensaje || "Organizando audiencias del documento con IA...";
             progresoPreparacionMasivo = {
               bloque_actual: p.bloque_actual ?? 0,
               total_bloques: p.total_bloques ?? 0,

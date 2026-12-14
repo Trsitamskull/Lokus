@@ -1,6 +1,10 @@
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_CFG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -255,24 +259,24 @@ pub fn normalizar_modelo_gemini(modelo: &str) -> String {
 pub fn normalizar_modelo_openai(modelo: &str) -> String {
     let limpio = modelo.trim();
     let lower = limpio.to_lowercase();
-    if lower.is_empty() || lower == "gpt-5-nano" || lower.starts_with("gpt-5-nano-") {
+    if lower.is_empty() || lower == "gpt-5-nano" || lower.starts_with("gpt-5-nano-202") {
         "gpt-6-luna".to_string()
     } else if lower == "gpt-5-mini"
-        || lower.starts_with("gpt-5-mini-")
+        || lower.starts_with("gpt-5-mini-202")
         || lower == "o4-mini"
-        || lower.starts_with("o4-mini-")
+        || lower.starts_with("o4-mini-202")
         || lower == "gpt-4.1-nano"
-        || lower.starts_with("gpt-4.1-nano-")
+        || lower.starts_with("gpt-4.1-nano-202")
     {
         "gpt-6.1-terra".to_string()
     } else if lower == "gpt-5"
         || lower.starts_with("gpt-5-202")
         || lower == "gpt-5-pro"
-        || lower.starts_with("gpt-5-pro-")
+        || lower.starts_with("gpt-5-pro-202")
         || lower == "o3"
-        || lower.starts_with("o3-")
+        || lower.starts_with("o3-202")
         || lower == "o3-pro"
-        || lower.starts_with("o3-pro-")
+        || lower.starts_with("o3-pro-202")
     {
         "gpt-6.2-sol".to_string()
     } else {
@@ -280,9 +284,8 @@ pub fn normalizar_modelo_openai(modelo: &str) -> String {
     }
 }
 
-pub fn cargar_settings() -> AppSettings {
-    let ruta = obtener_ruta_config();
-    if let Ok(contenido) = fs::read_to_string(&ruta) {
+pub(crate) fn cargar_settings_en(ruta: &Path, permitir_migracion_python: bool) -> AppSettings {
+    if let Ok(contenido) = fs::read_to_string(ruta) {
         if let Ok(mut settings) = serde_json::from_str::<AppSettings>(&contenido) {
             let defensores_antes = settings.defensores.clone();
             settings.defensores = normalizar_lista_defensores(settings.defensores);
@@ -300,35 +303,75 @@ pub fn cargar_settings() -> AppSettings {
             let cambio_catalogos = settings.defensores != defensores_antes
                 || settings.juzgados != juzgados_antes
                 || settings.tipos_audiencia != tipos_antes;
-            let gemini_norm = normalizar_modelo_gemini(&settings.gemini_model);
-            let openai_norm = normalizar_modelo_openai(&settings.openai_model);
-            let cambio_modelo =
-                gemini_norm != settings.gemini_model || openai_norm != settings.openai_model;
+            let gemini_antes = settings.gemini_model.clone();
+            let openai_antes = settings.openai_model.clone();
+            let gemini_norm = normalizar_modelo_gemini(&gemini_antes);
+            let openai_norm = normalizar_modelo_openai(&openai_antes);
+            let cambio_modelo_activo = if settings.provider == "gemini" {
+                gemini_norm != gemini_antes
+            } else {
+                openai_norm != openai_antes
+            };
             settings.gemini_model = gemini_norm;
             settings.openai_model = openai_norm;
-            if cambio_modelo || cambio_catalogos {
-                let _ = guardar_settings(&settings);
+            if cambio_modelo_activo || cambio_catalogos {
+                // No reescribir en disco el modelo del proveedor inactivo durante una lectura.
+                let mut para_disco = settings.clone();
+                if settings.provider == "gemini" {
+                    para_disco.openai_model = openai_antes;
+                } else {
+                    para_disco.gemini_model = gemini_antes;
+                }
+                let _ = guardar_settings_en(ruta, &para_disco);
             }
             return settings;
         }
     }
 
     let mut default_settings = AppSettings::default();
-    if let Some(legacy_key) = intentar_migrar_config_python() {
-        default_settings.openai_api_key = legacy_key;
-        let _ = guardar_settings(&default_settings);
+    if permitir_migracion_python {
+        if let Some(legacy_key) = intentar_migrar_config_python() {
+            default_settings.openai_api_key = legacy_key;
+            let _ = guardar_settings_en(ruta, &default_settings);
+        }
     }
     default_settings
 }
 
-pub fn guardar_settings(settings: &AppSettings) -> Result<(), String> {
+pub fn cargar_settings() -> AppSettings {
     let ruta = obtener_ruta_config();
+    cargar_settings_en(&ruta, true)
+}
+
+pub(crate) fn guardar_settings_en(ruta: &Path, settings: &AppSettings) -> Result<(), String> {
     if let Some(parent) = ruta.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("Error serializando configuración: {}", e))?;
-    fs::write(&ruta, json).map_err(|e| format!("Error guardando configuración: {}", e))
+    let seq = TMP_CFG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nombre_base = ruta
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings.json");
+    let tmp = ruta.with_file_name(format!("{}.{}.{}.tmp", nombre_base, std::process::id(), seq));
+    let mut archivo = fs::File::create(&tmp)
+        .map_err(|e| format!("Error creando configuración temporal: {}", e))?;
+    if let Err(e) = archivo.write_all(json.as_bytes()).and_then(|_| archivo.sync_all()) {
+        drop(archivo);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Error escribiendo configuración temporal: {}", e));
+    }
+    drop(archivo);
+    fs::rename(&tmp, ruta).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Error guardando configuración: {}", e)
+    })
+}
+
+pub fn guardar_settings(settings: &AppSettings) -> Result<(), String> {
+    let ruta = obtener_ruta_config();
+    guardar_settings_en(&ruta, settings)
 }
 
 pub fn estado_desde_settings(s: &AppSettings) -> AiStatusResponse {
@@ -879,6 +922,13 @@ mod tests {
         assert_eq!(normalizar_modelo_openai("o3"), "gpt-6.2-sol");
         assert_eq!(normalizar_modelo_openai("o3-2025-04-16"), "gpt-6.2-sol");
         assert_eq!(normalizar_modelo_openai("o3-pro"), "gpt-6.2-sol");
+        assert_eq!(normalizar_modelo_openai("o3-pro-2025-06-10"), "gpt-6.2-sol");
+        // o3-mini tiene ciclo de vida distinto a o3 y no debe capturarse como o3
+        assert_eq!(normalizar_modelo_openai("o3-mini"), "o3-mini");
+        assert_eq!(
+            normalizar_modelo_openai("o3-mini-2025-01-31"),
+            "o3-mini-2025-01-31"
+        );
         // Modelos vigentes deben preservarse sin cambios
         assert_eq!(normalizar_modelo_openai("gpt-6-luna"), "gpt-6-luna");
         assert_eq!(normalizar_modelo_openai("gpt-6.1-terra"), "gpt-6.1-terra");
@@ -887,5 +937,41 @@ mod tests {
         assert_eq!(normalizar_modelo_openai("gpt-5.4-mini"), "gpt-5.4-mini");
         assert_eq!(normalizar_modelo_openai("gpt-4.1-mini"), "gpt-4.1-mini");
         assert_eq!(normalizar_modelo_openai("gpt-4o-mini"), "gpt-4o-mini");
+
+        // Escritura atómica deja settings.json válido y sin temporales residuales
+        let dir_tmp = std::env::temp_dir().join(format!(
+            "lokus_cfg_atomic_{}",
+            std::process::id()
+        ));
+        let ruta_cfg = dir_tmp.join("settings.json");
+        let s = AppSettings::default();
+        guardar_settings_en(&ruta_cfg, &s).unwrap();
+        assert!(ruta_cfg.exists());
+        let tiene_tmp = fs::read_dir(&dir_tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!tiene_tmp, "No deben quedar archivos .tmp residuales tras guardar_settings_en");
+        let leido: AppSettings =
+            serde_json::from_str(&fs::read_to_string(&ruta_cfg).unwrap()).unwrap();
+        assert_eq!(leido.openai_model, "gpt-6-luna");
+
+        // Cuando el proveedor activo es Gemini, cargar_settings_en no debe sobrescribir openai_model en disco
+        // ni siquiera cuando se normaliza un catálogo de defensores.
+        let mut s_gem = AppSettings::default();
+        s_gem.provider = "gemini".to_string();
+        s_gem.openai_model = "gpt-5-mini".to_string();
+        s_gem.defensores = vec!["Dr. Ana Gomez".to_string()];
+        guardar_settings_en(&ruta_cfg, &s_gem).unwrap();
+
+        let cargado = cargar_settings_en(&ruta_cfg, false);
+        assert_eq!(cargado.openai_model, "gpt-6.1-terra");
+        let en_disco: AppSettings =
+            serde_json::from_str(&fs::read_to_string(&ruta_cfg).unwrap()).unwrap();
+        assert_eq!(
+            en_disco.openai_model, "gpt-5-mini",
+            "Con proveedor Gemini activo, cargar_settings no debe mutar openai_model en disco"
+        );
+        let _ = fs::remove_dir_all(&dir_tmp);
     }
 }

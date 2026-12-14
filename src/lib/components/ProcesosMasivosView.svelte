@@ -182,7 +182,7 @@
     (lote?.casos ?? [])
       .filter((c) => c.estado === "por_revisar" || c.estado === "error")
       .slice()
-      .sort((a, b) => (b.confianza_porcentaje ?? 0) - (a.confianza_porcentaje ?? 0))
+      .sort((a, b) => (a.indice ?? 0) - (b.indice ?? 0))
   );
 
   let casosDuplicados = $derived(
@@ -193,18 +193,21 @@
           Boolean(c.posible_duplicado)
       )
       .slice()
-      .sort((a, b) => (b.confianza_porcentaje ?? 0) - (a.confianza_porcentaje ?? 0))
+      .sort((a, b) => (a.indice ?? 0) - (b.indice ?? 0))
   );
 
   let casosFaltaInfo = $derived(
     (lote?.casos ?? [])
       .filter((c) => c.estado === "falta_info")
       .slice()
-      .sort((a, b) => (b.confianza_porcentaje ?? 0) - (a.confianza_porcentaje ?? 0))
+      .sort((a, b) => (a.indice ?? 0) - (b.indice ?? 0))
   );
 
   let casosRecienEnviados = $derived(
-    (lote?.casos ?? []).filter((c) => c.estado === "enviado")
+    (lote?.casos ?? [])
+      .filter((c) => c.estado === "enviado")
+      .slice()
+      .sort((a, b) => (a.indice ?? 0) - (b.indice ?? 0))
   );
 
   let casosElegiblesLote = $derived(
@@ -524,7 +527,7 @@
       <div>
         <h1 class="masivo-title">Procesos Masivos</h1>
         <p class="masivo-subtitle">
-          Sube uno o varios PDF, Word (.docx), .txt, .md o .csv, o pega múltiples casos; revisa de mayor a menor confianza y envía con un clic.
+          Sube uno o varios PDF, Word (.docx), .txt, .md o .csv, o pega múltiples casos; revísalos en el orden consecutivo del documento original y envía con un clic.
         </p>
       </div>
       <div class="masivo-dest-group">

@@ -5490,6 +5490,15 @@ dialog.modal-overflow-visible .modal-footer {
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .masivo-progress-fill.is-indeterminate {
+    width: 100%;
+    animation: none;
+    transform: none;
+    opacity: 0.55;
+  }
+}
+
 .masivo-subtabs-bar {
   display: flex;
   flex-wrap: wrap;
