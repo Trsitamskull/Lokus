@@ -4324,6 +4324,7 @@ fn parsear_audiencias_preorganizadas_json(val: &Value) -> Result<Vec<AudienciaPr
         .ok_or_else(|| {
             "Respuesta de pre-organización sin lista válida en el campo 'audiencias'.".to_string()
         })?;
+    let total_entrada = arr.len();
 
     let audiencias: Vec<AudienciaPreorganizada> = arr
         .iter()
@@ -4337,6 +4338,12 @@ fn parsear_audiencias_preorganizadas_json(val: &Value) -> Result<Vec<AudienciaPr
         })
         .filter(|a| !a.texto_normalizado.is_empty())
         .collect();
+
+    if total_entrada > 0 && audiencias.is_empty() {
+        return Err(
+            "La respuesta de pre-organización no devolvió audiencias utilizables.".to_string(),
+        );
+    }
 
     Ok(audiencias)
 }
@@ -6797,6 +6804,10 @@ mod tests {
         assert!(
             parsear_audiencias_preorganizadas_json(&json!({ "audiencias": "invalido" })).is_err(),
             "Campo 'audiencias' no-array debe devolver Err"
+        );
+        assert!(
+            parsear_audiencias_preorganizadas_json(&json!({ "audiencias": [{}] })).is_err(),
+            "Lista no vacía sin elementos utilizables debe devolver Err para activar respaldo"
         );
         let vacio = parsear_audiencias_preorganizadas_json(&json!({ "audiencias": [] }))
             .expect("Lista explícita vacía debe aceptarse sin error");

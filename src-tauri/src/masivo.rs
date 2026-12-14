@@ -761,10 +761,15 @@ fn parece_parrafo_caso_judicial(linea: &str) -> bool {
         || norm.contains("juzgado")
         || norm.contains("tribunal")
         || norm.contains("legalizacion")
+        || norm.contains("imputacion")
+        || norm.contains("acusacion")
+        || norm.contains("juicio oral")
+        || norm.contains("preparatoria")
         || norm.contains("el dia ")
         || norm.contains("fracas")
         || norm.contains("realizo")
         || norm.contains("procesado:")
+        || clasificar_realizacion_texto(t, &norm).is_some()
         || Regex::new(r"(?i)^j(?:\d{1,3}|pm)[a-z]{0,8}\b")
             .ok()
             .is_some_and(|re| re.is_match(t))
@@ -1291,6 +1296,11 @@ fn extraer_todas_fechas_iso_explicita(raw: &str) -> Vec<String> {
         r"(?i)(?:\b|\()([12]\d|3[01]|[o0]?[1-9])\)?\s+(?:de\s+)?(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)\s+(?:de(?:l)?\s+)?(?:(?:a[ñn]o|dos\s+mil(?:\s+[a-záéíóúñ]+){0,4})\s+)?\(?(2\.?0\d{2})\)?",
     ) {
         for c in re_txt.captures_iter(raw_trim) {
+            if c.get(3)
+                .is_some_and(|ym| anio_es_parte_de_radicado(raw_trim, ym.end()))
+            {
+                continue;
+            }
             let d: u32 = c[1].replace(['O', 'o'], "0").parse().unwrap_or(0);
             let m: u32 = mes_espanol_a_num(&c[2]).unwrap_or(0);
             let y: i32 = c[3].replace('.', "").parse().unwrap_or(0);
@@ -1303,6 +1313,11 @@ fn extraer_todas_fechas_iso_explicita(raw: &str) -> Vec<String> {
         r"(?i)\b(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)\s+\(?([12]\d|3[01]|[o0]?[1-9])\)?\s*(?:,|[-/])?\s*(?:de(?:l)?\s+)?(?:(?:a[ñn]o|dos\s+mil(?:\s+[a-záéíóúñ]+){0,4})\s+)?\(?(2\.?0\d{2})\)?",
     ) {
         for c in re_txt_md.captures_iter(raw_trim) {
+            if c.get(3)
+                .is_some_and(|ym| anio_es_parte_de_radicado(raw_trim, ym.end()))
+            {
+                continue;
+            }
             let m: u32 = mes_espanol_a_num(&c[1]).unwrap_or(0);
             let d: u32 = c[2].replace(['O', 'o'], "0").parse().unwrap_or(0);
             let y: i32 = c[3].replace('.', "").parse().unwrap_or(0);
@@ -1320,6 +1335,13 @@ fn extraer_todas_fechas_iso_explicita(raw: &str) -> Vec<String> {
         }
     }
     unicas
+}
+
+fn anio_es_parte_de_radicado(raw: &str, year_end: usize) -> bool {
+    let resto = raw.get(year_end..).unwrap_or("");
+    let bytes = resto.as_bytes();
+    bytes.first().is_some_and(|&b| b == b'-')
+        && bytes.get(1).is_some_and(|b| b.is_ascii_digit())
 }
 
 fn normalizar_fecha_iso_explicita(raw: &str) -> String {
@@ -1349,10 +1371,13 @@ fn extraer_todas_dia_mes_sin_anio(raw: &str) -> Vec<(usize, u32, u32)> {
             if NaiveDate::from_ymd_opt(2028, m, d).is_some() {
                 if let Some(mat) = c.get(0) {
                     let sufijo = &raw_trim[mat.end()..];
-                    if re_anio_siguiente
-                        .as_ref()
-                        .is_some_and(|re| re.is_match(sufijo))
-                    {
+                    if re_anio_siguiente.as_ref().is_some_and(|re| {
+                        re.captures(sufijo).is_some_and(|cap| {
+                            cap.get(1)
+                                .or_else(|| cap.get(2))
+                                .is_some_and(|ym| !anio_es_parte_de_radicado(sufijo, ym.end()))
+                        })
+                    }) {
                         continue;
                     }
                     candidatos.push((mat.start(), m, d));
@@ -1373,10 +1398,13 @@ fn extraer_todas_dia_mes_sin_anio(raw: &str) -> Vec<(usize, u32, u32)> {
                         fin_dia += 1;
                     }
                     let sufijo = &raw_trim[fin_dia..];
-                    if re_anio_siguiente
-                        .as_ref()
-                        .is_some_and(|re| re.is_match(sufijo))
-                    {
+                    if re_anio_siguiente.as_ref().is_some_and(|re| {
+                        re.captures(sufijo).is_some_and(|cap| {
+                            cap.get(1)
+                                .or_else(|| cap.get(2))
+                                .is_some_and(|ym| !anio_es_parte_de_radicado(sufijo, ym.end()))
+                        })
+                    }) {
                         continue;
                     }
                     candidatos.push((mat.start(), m, d));
@@ -1435,15 +1463,18 @@ fn extraer_todas_horas_24(raw: &str) -> Vec<String> {
     let mut halladas: Vec<(usize, String)> = Vec::new();
     let mut rangos_cubiertos: Vec<(usize, usize)> = Vec::new();
 
-    // 1) Horas con AM / PM explícito (tolera punto "2.00 PM"/"2:00.p.m", espacio "8: 00 a.m" y "P. M.")
+    // 1) Horas con AM / PM explícito (tolera punto "2.00 PM"/"2:00.p.m", minuto de 1 dígito tras ':' "2:5 pm", espacio "8: 00 a.m" y "P. M.")
     if let Ok(re_ampm) = Regex::new(
-        r"(?i)\b([01]?\d|2[0-3])\s*[:,\.]\s*([0-5]\d)[\s\.]*(a\.?\s*m\.?|p\.?\s*m\.?)(?:[^a-z]|$)",
+        r"(?i)\b([01]?\d|2[0-3])\s*(?::\s*([0-5]?\d)|[,\.]\s*([0-5]\d))[\s\.]*(a\.?\s*m\.?|p\.?\s*m\.?)(?:[^a-z]|$)",
     ) {
         for c in re_ampm.captures_iter(&t) {
             let Some(mat) = c.get(0) else { continue };
+            let Some(min_match) = c.get(2).or_else(|| c.get(3)) else {
+                continue;
+            };
             let mut h: u32 = c[1].parse().unwrap_or(99);
-            let m: u32 = c[2].parse().unwrap_or(99);
-            let suf = c[3].chars().next().unwrap_or('a');
+            let m: u32 = min_match.as_str().parse().unwrap_or(99);
+            let suf = c[4].chars().next().unwrap_or('a');
             if h <= 12 && m < 60 {
                 if suf == 'p' && h < 12 {
                     h += 12;
@@ -1462,6 +1493,17 @@ fn extraer_todas_horas_24(raw: &str) -> Vec<String> {
     {
         for c in re_sin_min.captures_iter(&t) {
             let Some(mat) = c.get(0) else { continue };
+            let prev = t[..mat.start()].trim_end();
+            if prev.ends_with(':') || prev.ends_with(',') || prev.ends_with('.') {
+                let antes_sep = prev[..prev.len() - 1].trim_end();
+                if antes_sep
+                    .chars()
+                    .last()
+                    .is_some_and(|ch| ch.is_ascii_digit())
+                {
+                    continue;
+                }
+            }
             if rangos_cubiertos
                 .iter()
                 .any(|(s, e)| mat.start() < *e && *s < mat.end())
@@ -1937,7 +1979,10 @@ fn es_fila_resumen_sin_audiencia(texto: &str) -> bool {
         || norm.contains("resumen ejecutivo")
         || norm.contains("conclusiones y diagnostico")
         || norm.contains("prevalencia de obstaculos")
-        || (texto.contains('%') && !tiene_entidad);
+        || (texto.contains('%')
+            && !tiene_entidad
+            && !parece_parrafo_caso_judicial(texto)
+            && clasificar_realizacion_texto(texto, &norm).is_none());
     es_resumen && !tiene_entidad
 }
 
@@ -2918,40 +2963,45 @@ fn estimar_offsets_segmentos(
 
 fn es_gestion_contacto_sin_audiencia(seg: &str) -> bool {
     let norm = normalizar_texto_sin_tildes(seg).to_lowercase();
-    let tiene_evento_audiencia = [
-        "se realizo",
-        "no se realizo",
-        "se hizo",
-        "no se hizo",
-        "no la hice",
-        "fracas",
-        "se reprogram",
-        "la reprogram",
-        "reprogramada para",
-        "audiencia reprogramada",
-        "reprogramo la",
-        "suspend",
-        "aplaz",
-        "se instalo",
-        "se instala",
-        "instalacion de",
-        "se llevo a cabo",
-        "no se llevo a cabo",
-        "realizada",
-        "no realizada",
-        "otras actuaciones",
-        "juzgado notifica",
-        "fija fecha",
-        "diligencia",
-        "sentido de fallo",
-        "sentido del fallo",
-        "alegatos",
-        "se practico",
-        "se practicaron",
-        "se escucho",
-    ]
-    .iter()
-    .any(|kw| norm.contains(kw));
+    let tiene_estado_explicito = clasificar_realizacion_texto(seg, &norm).is_some()
+        || Regex::new(r"(?i)\b(?:estado|realizada)\s*:\s*(?:s[ií]|no)\b")
+            .ok()
+            .is_some_and(|re| re.is_match(seg));
+    let tiene_evento_audiencia = tiene_estado_explicito
+        || [
+            "se realizo",
+            "no se realizo",
+            "se hizo",
+            "no se hizo",
+            "no la hice",
+            "fracas",
+            "se reprogram",
+            "la reprogram",
+            "reprogramada para",
+            "audiencia reprogramada",
+            "reprogramo la",
+            "suspend",
+            "aplaz",
+            "se instalo",
+            "se instala",
+            "instalacion de",
+            "se llevo a cabo",
+            "no se llevo a cabo",
+            "realizada",
+            "no realizada",
+            "otras actuaciones",
+            "juzgado notifica",
+            "fija fecha",
+            "diligencia",
+            "sentido de fallo",
+            "sentido del fallo",
+            "alegatos",
+            "se practico",
+            "se practicaron",
+            "se escucho",
+        ]
+        .iter()
+        .any(|kw| norm.contains(kw));
     if tiene_evento_audiencia {
         return false;
     }
@@ -3000,6 +3050,7 @@ fn recuperar_audiencias_omitidas_de_ventana(
         fecha: String,
         fechas: Vec<String>,
         hora: String,
+        fuente_norm: String,
         toks: BTreeSet<String>,
     }
     struct ItemMeta {
@@ -3007,6 +3058,7 @@ fn recuperar_audiencias_omitidas_de_ventana(
         radicados_cortos: Vec<String>,
         fecha: String,
         hora: String,
+        fuente_norm: String,
         toks: BTreeSet<String>,
     }
 
@@ -3023,6 +3075,7 @@ fn recuperar_audiencias_omitidas_de_ventana(
                 fecha: fechas.first().cloned().unwrap_or_default(),
                 fechas,
                 hora: normalizar_hora_24(p),
+                fuente_norm: colapsar_espacios_min(quitar_prefijo_contexto(seg)),
                 toks: tokens_significativos_comparacion(seg),
             }
         })
@@ -3055,6 +3108,7 @@ fn recuperar_audiencias_omitidas_de_ventana(
                 radicados_cortos,
                 fecha: f,
                 hora: h,
+                fuente_norm: colapsar_espacios_min(quitar_prefijo_contexto(&it.fuente_literal)),
                 toks: tokens_significativos_comparacion(&format!(
                     "{} {}",
                     it.texto_normalizado, it.fuente_literal
@@ -3077,6 +3131,38 @@ fn recuperar_audiencias_omitidas_de_ventana(
                 && im.hora == sm.hora
                 && comparten_cui_largo(&sm.cuis, &im.cuis)
         }) {
+            seg_match[s_idx] = Some(k);
+            item_usado[k] = true;
+        }
+    }
+
+    // Pasada 1a-bis: anclaje documental exacto y único (desambigua filas del mismo CUI/fecha sin hora)
+    for (k, im) in item_metas.iter().enumerate() {
+        if item_usado[k] || im.fuente_norm.len() < 16 {
+            continue;
+        }
+        let coincidencias: Vec<usize> = seg_metas
+            .iter()
+            .enumerate()
+            .filter_map(|(s_idx, sm)| {
+                if seg_match[s_idx].is_some() || sm.fuente_norm != im.fuente_norm {
+                    return None;
+                }
+                if !sm.fecha.is_empty()
+                    && !im.fecha.is_empty()
+                    && sm.fecha != im.fecha
+                    && !sm.fechas.contains(&im.fecha)
+                {
+                    return None;
+                }
+                if !sm.hora.is_empty() && !im.hora.is_empty() && sm.hora != im.hora {
+                    return None;
+                }
+                Some(s_idx)
+            })
+            .collect();
+        if coincidencias.len() == 1 {
+            let s_idx = coincidencias[0];
             seg_match[s_idx] = Some(k);
             item_usado[k] = true;
         }
@@ -3126,8 +3212,8 @@ fn recuperar_audiencias_omitidas_de_ventana(
             {
                 return false;
             }
-            if !sm.hora.is_empty() && !im.hora.is_empty() {
-                return sm.hora == im.hora;
+            if !sm.hora.is_empty() && !im.hora.is_empty() && sm.hora != im.hora {
+                return false;
             }
             let candidatos_compatibles = seg_metas
                 .iter()
@@ -3148,16 +3234,33 @@ fn recuperar_audiencias_omitidas_de_ventana(
     }
 
     // Pasada 2: respaldo por CUI SOLO cuando falte fecha en alguno de los lados
-    // (NUNCA consumir una audiencia de otra fecha explícita o de otra hora distinta)
+    // (NUNCA consumir una audiencia de otra fecha explícita o de otra hora distinta ni si hay ambigüedad)
     for (s_idx, sm) in seg_metas.iter().enumerate() {
         if seg_match[s_idx].is_some() || sm.cuis_unicos.len() != 1 {
             continue;
         }
         if let Some(k) = item_metas.iter().enumerate().position(|(k, im)| {
-            !item_usado[k]
-                && (sm.fecha.is_empty() || im.fecha.is_empty())
-                && (sm.hora.is_empty() || im.hora.is_empty() || sm.hora == im.hora)
-                && comparten_cui_largo(&sm.cuis, &im.cuis)
+            if item_usado[k]
+                || !(sm.fecha.is_empty() || im.fecha.is_empty())
+                || !comparten_cui_largo(&sm.cuis, &im.cuis)
+            {
+                return false;
+            }
+            if !sm.hora.is_empty() && !im.hora.is_empty() && sm.hora != im.hora {
+                return false;
+            }
+            let candidatos_compatibles = seg_metas
+                .iter()
+                .enumerate()
+                .filter(|(idx2, sm2)| {
+                    seg_match[*idx2].is_none()
+                        && sm2.cuis_unicos.len() == 1
+                        && (sm2.fecha.is_empty() || im.fecha.is_empty())
+                        && comparten_cui_largo(&sm2.cuis, &im.cuis)
+                        && (sm2.hora.is_empty() || im.hora.is_empty() || sm2.hora == im.hora)
+                })
+                .count();
+            candidatos_compatibles <= 1
         }) {
             seg_match[s_idx] = Some(k);
             item_usado[k] = true;
@@ -3276,9 +3379,7 @@ fn recuperar_audiencias_omitidas_de_ventana(
                     && (es_linea_tabla_pipes(seg) || seg.chars().count() >= 35))
                     || (sm.cuis.is_empty()
                         && ((!sm.fecha.is_empty() && es_linea_tabla_pipes(seg))
-                            || (seg.chars().count() >= 35
-                                && parece_parrafo_caso_judicial(seg)
-                                && !sm.fecha.is_empty()))));
+                            || parece_parrafo_caso_judicial(seg))));
             if es_audiencia_recuperable {
                 let rec = normalizar_fecha_hora_item_con_referencia(
                     AudienciaPreorganizada {
@@ -3368,7 +3469,12 @@ fn clave_dedup_preorganizada(item: &AudienciaPreorganizada) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    format!("{}|{}|{}", item.fecha_orden, item.hora_orden, base)
+    let fuente = normalizar_texto_sin_tildes(quitar_prefijo_contexto(&item.fuente_literal))
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{}|{}|{}|{}", item.fecha_orden, item.hora_orden, base, fuente)
 }
 
 async fn resolver_items_ventana_preorganizacion(
@@ -6600,7 +6706,7 @@ mod tests {
 
         let crear_lote_par = || {
             let pred = AudienciaInput {
-                radicado: "200116001232202200411-00 HECTOR CAMPO".to_string(),
+                radicado: "200016001000202600001-00 PERSONA EJEMPLO".to_string(),
                 tipo: "Audiencia de sentido de fallo".to_string(),
                 fecha: "12/11/2026".to_string(),
                 hora: "11:00".to_string(),
@@ -6784,8 +6890,8 @@ mod tests {
         let ventana_txt = "\
 Miércoles 18 de Noviembre de 2026
 Total de Audiencias Agendadas | 38 | 100.0%
-9:00 AM | J2PCA | 20001-60-01086-2024-00398 | ALVARO JOSE REALES | Juicio Oral | No Realizada (Juez)
-9:30 AM | JPMSA | 20011-60-01232-2023-00562 | CANUTO ROCHA | Sentencia | Realizada";
+9:00 AM | J2PCA | 20001-60-01000-2024-00101 | PERSONA UNO | Juicio Oral | No Realizada (Juez)
+9:30 AM | JPMSA | 20001-60-01000-2024-00102 | PERSONA DOS | Sentencia | Realizada";
         let ventana = VentanaDocumento {
             texto: ventana_txt.to_string(),
             contexto_encabezados: None,
@@ -6802,23 +6908,23 @@ Total de Audiencias Agendadas | 38 | 100.0%
             AudienciaPreorganizada {
                 fecha_orden: "2026-11-18".into(),
                 hora_orden: "09:00".into(),
-                texto_normalizado: "El 18 de noviembre de 2026, a las 9:00 a.m., ante J2PCA, radicado 20001-60-01086-2024-00398, seguido contra ALVARO JOSE REALES, juicio oral no realizado por el Juez.".into(),
-                fuente_literal: "Miércoles 18 de Noviembre de 2026 | 9:00 AM | J2PCA | 20001-60-01086-2024-00398 | ALVARO JOSE REALES".into(),
+                texto_normalizado: "El 18 de noviembre de 2026, a las 9:00 a.m., ante J2PCA, radicado 20001-60-01000-2024-00101, seguido contra PERSONA UNO, juicio oral no realizado por el Juez.".into(),
+                fuente_literal: "Miércoles 18 de Noviembre de 2026 | 9:00 AM | J2PCA | 20001-60-01000-2024-00101 | PERSONA UNO".into(),
             },
             AudienciaPreorganizada {
                 fecha_orden: "2026-11-18".into(),
                 hora_orden: "09:30".into(),
-                texto_normalizado: "El 18 de noviembre de 2026, a las 9:30 a.m., ante JPMSA, radicado 99999-88-77777-2023-99999, seguido contra CANUTO ROCHA, sentencia realizada.".into(),
-                fuente_literal: "Miércoles 18 de Noviembre de 2026 | 9:30 AM | JPMSA | 20011-60-01232-2023-00562 | CANUTO ROCHA | Sentencia | Realizada".into(),
+                texto_normalizado: "El 18 de noviembre de 2026, a las 9:30 a.m., ante JPMSA, radicado 99999-88-77777-2023-99999, seguido contra PERSONA DOS, sentencia realizada.".into(),
+                fuente_literal: "Miércoles 18 de Noviembre de 2026 | 9:30 AM | JPMSA | 20001-60-01000-2024-00102 | PERSONA DOS | Sentencia | Realizada".into(),
             },
         ];
 
         let saneados = validar_y_sanear_preorganizadas(items, &ventana, hoy);
         assert_eq!(saneados.len(), 2, "Debe descartar el resumen y conservar las 2 audiencias");
         assert!(saneados[0].texto_normalizado.contains("J2PCA"));
-        assert!(saneados[0].texto_normalizado.contains("20001-60-01086-2024-00398"));
+        assert!(saneados[0].texto_normalizado.contains("20001-60-01000-2024-00101"));
         assert!(
-            saneados[1].texto_normalizado.contains("20011-60-01232-2023-00562")
+            saneados[1].texto_normalizado.contains("20001-60-01000-2024-00102")
                 && !saneados[1].texto_normalizado.contains("99999-88-77777-2023-99999"),
             "Debe reemplazar texto con CUI alucinado por fuente_literal válida"
         );
@@ -7843,7 +7949,7 @@ Hora | Despacho Judicial | Radicado | Procesado | Audiencia | Estado
     #[test]
     fn test_enriquecer_y_contradiccion_ignoran_fecha_reprogramacion_en_obs() {
         let hoy = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-        let frag = "Hora: 11:00 AM | Despacho Judicial: Juzgado 4 Especializado | Radicado: 20063-60-01205-2024-00011 | Procesado / Delito: Luis Alfredo Lara GonzálezDelito: Porte de Armas y otros | Audiencia: Juicio Oral | Estado y Observaciones: Estado: No Realizada (Juez)Obs: Reprogramada por el Juzgado para el día 11 de marzo de 2027 a las 10:00 AM.";
+        let frag = "Hora: 11:00 AM | Despacho Judicial: Juzgado 4 Especializado | Radicado: 20001-60-01000-2024-00011 | Procesado / Delito: Persona Ejemplo TresDelito: Conducta de prueba | Audiencia: Juicio Oral | Estado y Observaciones: Estado: No Realizada (Juez)Obs: Reprogramada por el Juzgado para el día 11 de marzo de 2027 a las 10:00 AM.";
 
         let enriquecido = enriquecer_fragmento_con_contexto(
             frag,
@@ -7856,13 +7962,13 @@ Hora | Despacho Judicial | Radicado | Procesado | Audiencia | Estado
             enriquecido
         );
 
-        let narracion_ok = "Dentro del radicado 20063-60-01205-2024-00011 (Luis Alfredo Lara González), con fecha 3 de diciembre de 2026, ante el Juzgado 4 Especializado, a las 11:00, se llevó a cabo la audiencia de juicio oral, la cual fue no realizada. Como observación, fue reprogramada por el Juzgado para el día 11 de marzo de 2027 a las 10:00 AM.";
+        let narracion_ok = "Dentro del radicado 20001-60-01000-2024-00011 (Persona Ejemplo Tres), con fecha 3 de diciembre de 2026, ante el Juzgado 4 Especializado, a las 11:00, se llevó a cabo la audiencia de juicio oral, la cual fue no realizada. Como observación, fue reprogramada por el Juzgado para el día 11 de marzo de 2027 a las 10:00 AM.";
         assert!(
             !fuente_contradice_narracion(narracion_ok, &enriquecido, hoy),
             "No debe disparar falsa contradicción entre fecha de sección (03/12/2026) y reprogramación futura en Obs (11/03/2027)"
         );
 
-        let narracion_invertida = "Dentro del radicado 20063-60-01205-2024-00011 (Luis Alfredo Lara González), con fecha 3 de diciembre de 2026, ante el Juzgado 4 Especializado, a las 11:00, se llevó a cabo la audiencia de juicio oral, la cual fue realizada. Como observación, reprogramada para el 11 de marzo de 2027.";
+        let narracion_invertida = "Dentro del radicado 20001-60-01000-2024-00011 (Persona Ejemplo Tres), con fecha 3 de diciembre de 2026, ante el Juzgado 4 Especializado, a las 11:00, se llevó a cabo la audiencia de juicio oral, la cual fue realizada. Como observación, reprogramada para el 11 de marzo de 2027.";
         assert!(
             fuente_contradice_narracion(narracion_invertida, &enriquecido, hoy),
             "Debe detectar contradicción cuando Estado: No Realizada (...) se invierte a fue realizada"
@@ -7886,15 +7992,15 @@ Total de Audiencias Agendadas | 38 | 100.0%
 No Realizadas por Causa del Juez / Despacho | 16 | 42.1%
 Miércoles 18 de Noviembre de 2026
 Hora | Despacho Judicial | Radicado | Procesado / Delito | Audiencia | Estado y Observaciones
-9:00 AM | Juzgado 1 Penal del Circuito FC | 20001-60-01086-2024-00398 | Álvaro José Reales Calderón | Juicio Oral | Estado: No Realizada (Juez)"
+9:00 AM | Juzgado 1 Penal del Circuito FC | 20001-60-01000-2024-00398 | Persona Ejemplo Cuatro | Juicio Oral | Estado: No Realizada (Juez)"
                 .to_string(),
             contexto_encabezados: None,
         };
         let items_llm = vec![AudienciaPreorganizada {
             fecha_orden: "2026-11-18".into(),
             hora_orden: "09:00".into(),
-            texto_normalizado: "Dentro del radicado 20001-60-01086-2024-00398 (Álvaro José Reales Calderón), con fecha 18 de noviembre de 2026, ante el Juzgado 1 Penal del Circuito FC, a las 09:00, se llevó a cabo la audiencia de juicio oral, la cual fue no realizada.".into(),
-            fuente_literal: "Hora: 9:00 AM | Despacho Judicial: Juzgado 1 Penal del Circuito FC | Radicado: 20001-60-01086-2024-00398 | Procesado / Delito: Álvaro José Reales Calderón | Audiencia: Juicio Oral | Estado y Observaciones: Estado: No Realizada (Juez)".into(),
+            texto_normalizado: "Dentro del radicado 20001-60-01000-2024-00398 (Persona Ejemplo Cuatro), con fecha 18 de noviembre de 2026, ante el Juzgado 1 Penal del Circuito FC, a las 09:00, se llevó a cabo la audiencia de juicio oral, la cual fue no realizada.".into(),
+            fuente_literal: "Hora: 9:00 AM | Despacho Judicial: Juzgado 1 Penal del Circuito FC | Radicado: 20001-60-01000-2024-00398 | Procesado / Delito: Persona Ejemplo Cuatro | Audiencia: Juicio Oral | Estado y Observaciones: Estado: No Realizada (Juez)".into(),
         }];
         let saneados = validar_y_sanear_preorganizadas(items_llm, &ventana, hoy);
         let recuperados = recuperar_audiencias_omitidas_de_ventana(saneados, &ventana, hoy);
@@ -7936,8 +8042,8 @@ Hora | Despacho Judicial | Radicado | Procesado / Delito | Audiencia | Estado y 
 
         // 1) Fila con fecha de llamada (27-10) + fecha de audiencia (28 octubre):
         // no debe contradecir la narración del 28/10 ni duplicarse al recuperar omisiones.
-        let fuente_mixta = "DUVAN ENRIQUE LOPEZ MARTINEZ 200016001086201900769 | 27-10-2026. Se le llamo al número 3008341095. | Otras actuaciones. juicio 28 octubre 2026. Se suspende para que el fiscal haga las gestiones.";
-        let narr_28 = "Dentro del radicado 200016001086201900769 (DUVAN ENRIQUE LOPEZ MARTINEZ), con fecha 28 de octubre de 2026, se llevó a cabo la audiencia de juicio oral, la cual fue no realizada.";
+        let fuente_mixta = "PERSONA PRUEBA CINCO 200016001000201900769 | 27-10-2026. Se le llamo al número 3000000001. | Otras actuaciones. juicio 28 octubre 2026. Se suspende para que el fiscal haga las gestiones.";
+        let narr_28 = "Dentro del radicado 200016001000201900769 (PERSONA PRUEBA CINCO), con fecha 28 de octubre de 2026, se llevó a cabo la audiencia de juicio oral, la cual fue no realizada.";
         assert!(
             !fuente_contradice_narracion(narr_28, fuente_mixta, hoy),
             "Debe aceptar cualquiera de las fechas presentes en la fuente real"
@@ -7945,7 +8051,7 @@ Hora | Despacho Judicial | Radicado | Procesado / Delito | Audiencia | Estado y 
 
         let ventana = VentanaDocumento {
             texto: format!(
-                "{}\nANGEL BERTO GUEVARA 200016001074202000337 | 30-10-2026. Se le enviaron nuevamente los EMP de la fiscalía y el escrito de acusación al correo electrónico. Petición por wasap 3107037769. | ",
+                "{}\nPERSONA PRUEBA SEIS 200016001000202000337 | 30-10-2026. Se le enviaron nuevamente los EMP de la fiscalía y el escrito de acusación al correo electrónico. Petición por wasap 3000000002. | ",
                 fuente_mixta
             ),
             contexto_encabezados: None,
@@ -7966,7 +8072,7 @@ Hora | Despacho Judicial | Radicado | Procesado / Delito | Audiencia | Estado y 
 
         // 2) Audiencia instalada con testigos que se suspende al final no debe chocar contra "fue realizada"
         let fuente_instalada = "instalación de juicio oral, se escuchó a la testigo, suspende fiscalía por testigos";
-        let narr_realizada = "Dentro del radicado 20011600000020210005400, con fecha 11 de noviembre de 2026, se llevó a cabo la audiencia de juicio oral, la cual fue realizada.";
+        let narr_realizada = "Dentro del radicado 200016001000202100054, con fecha 11 de noviembre de 2026, se llevó a cabo la audiencia de juicio oral, la cual fue realizada.";
         assert!(
             !fuente_contradice_narracion(narr_realizada, fuente_instalada, hoy),
             "Audiencia instalada y luego suspendida no debe revertirse por falsa contradicción"
@@ -7976,12 +8082,12 @@ Hora | Despacho Judicial | Radicado | Procesado / Delito | Audiencia | Estado y 
     #[test]
     fn test_cruce_audiencia_con_segundo_cui_no_duplica_ni_pierde_fuente() {
         let hoy = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-        let texto_cruce = "El día 26 de octubre de 2026, debía conectarme para realizar audiencia de juicio del señor Vidal Javier Ariza Corzo, RADICADO 200016001074202400322, la audiencia no la hice porque estaba en audiencia de principio de oportunidad con el juzgado 03 penal radicado 200016001086202600352.";
+        let texto_cruce = "El día 26 de octubre de 2026, debía conectarme para realizar audiencia de juicio del señor Persona Prueba Siete, RADICADO 200016001000202400322, la audiencia no la hice porque estaba en audiencia de principio de oportunidad con el juzgado 03 penal radicado 200016001000202600352.";
         let ventana = VentanaDocumento {
             texto: texto_cruce.to_string(),
             contexto_encabezados: None,
         };
-        let narr = "Dentro del radicado 200016001074202400322 (Vidal Javier Ariza Corzo), con fecha 26 de octubre de 2026, a hora sin registro, se programó audiencia de juicio oral, la cual no se realizó por cruce con otra audiencia.";
+        let narr = "Dentro del radicado 200016001000202400322 (Persona Prueba Siete), con fecha 26 de octubre de 2026, a hora sin registro, se programó audiencia de juicio oral, la cual no se realizó por cruce con otra audiencia.";
         let items_llm = vec![AudienciaPreorganizada {
             fecha_orden: "2026-10-26".into(),
             hora_orden: String::new(),
@@ -8008,9 +8114,9 @@ Hora | Despacho Judicial | Radicado | Procesado / Delito | Audiencia | Estado y 
         let hoy = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
         let ventana = VentanaDocumento {
             texto: "\
-NOVIEMBRE 9.- CONTINUA JUICIO WILLIAM RICARDO MTINEZ GARCIA 2025-00005.- FISCAL PIDIO REPROGRAMACION.- SE FIJO PARA 24 NOVIEMBRE
+NOVIEMBRE 9.- CONTINUA JUICIO PERSONA PRUEBA OCHO 2025-00005.- FISCAL PIDIO REPROGRAMACION.- SE FIJO PARA 24 NOVIEMBRE
 
-CONTINUA PRETORIA KARINA MICHEL CRIADO PUMAREJO.- HURTO AGRAVADO.- 2024-01151.- SE SUSPENDIO PORQUE ACEPTA PREACUERDO QUE SERA PRESENTADO PARA VERI-FICACION EL 27 NOV"
+CONTINUA PREPARATORIA PERSONA PRUEBA NUEVE.- HURTO AGRAVADO.- 2024-01151.- SE SUSPENDIO PORQUE ACEPTA PREACUERDO QUE SERA PRESENTADO PARA VERI-FICACION EL 27 NOV"
                 .to_string(),
             contexto_encabezados: None,
         };
@@ -8023,9 +8129,9 @@ CONTINUA PRETORIA KARINA MICHEL CRIADO PUMAREJO.- HURTO AGRAVADO.- 2024-01151.- 
             segs[1]
         );
 
-        let narr_karina = "Dentro del radicado 2024-01151 (KARINA MICHEL CRIADO PUMAREJO), con fecha 9 de noviembre de 2026, se llevó a cabo audiencia preparatoria, la cual fue suspendida. Como observación, será presentado preacuerdo para verificación el 27 de noviembre.";
+        let narr_ejemplo = "Dentro del radicado 2024-01151 (PERSONA PRUEBA NUEVE), con fecha 9 de noviembre de 2026, se llevó a cabo audiencia preparatoria, la cual fue suspendida. Como observación, será presentado preacuerdo para verificación el 27 de noviembre.";
         assert!(
-            !fuente_contradice_narracion(narr_karina, &segs[1], hoy),
+            !fuente_contradice_narracion(narr_ejemplo, &segs[1], hoy),
             "No debe contradecir la fecha heredada 09/11/2026 contra VERI-FICACION EL 27 NOV"
         );
         assert_eq!(normalizar_hora_24("fecha noviembre 9 del 2026 hora 8: am"), "08:00");
@@ -8036,13 +8142,13 @@ CONTINUA PRETORIA KARINA MICHEL CRIADO PUMAREJO.- HURTO AGRAVADO.- 2024-01151.- 
     }
 
     #[test]
-    fn test_heyner_radicados_cortos_misma_fecha_y_gestion_whatsapp_acta() {
+    fn test_radicados_cortos_misma_fecha_y_gestion_whatsapp_acta() {
         let hoy = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
         let ventana = VentanaDocumento {
             texto: "\
-4. Dentro del radicado 2022-0004, correspondiente a Jhon Jairo y Geiner Araque Jaime, con fecha 24 de noviembre, ante el Juzgado 04 del Circuito Especializado, sin hora registrada, se programó audiencia de juicio oral, la cual no se realizó.
+4. Dentro del radicado 2022-0004, correspondiente a Persona Ejemplo Diez, con fecha 24 de noviembre, ante el Juzgado 04 del Circuito Especializado, sin hora registrada, se programó audiencia de juicio oral, la cual no se realizó.
 
-5. Dentro del radicado 2020-00381, correspondiente a Ronald Yesid Carrillo, con fecha 24 de noviembre, ante el Juzgado 05 del Circuito, sin hora registrada, se programó audiencia de juicio oral, la cual no se llevó a cabo."
+5. Dentro del radicado 2020-00381, correspondiente a Persona Ejemplo Once, con fecha 24 de noviembre, ante el Juzgado 05 del Circuito, sin hora registrada, se programó audiencia de juicio oral, la cual no se llevó a cabo."
                 .to_string(),
             contexto_encabezados: None,
         };
@@ -8050,13 +8156,13 @@ CONTINUA PRETORIA KARINA MICHEL CRIADO PUMAREJO.- HURTO AGRAVADO.- 2024-01151.- 
             AudienciaPreorganizada {
                 fecha_orden: "2026-11-24".into(),
                 hora_orden: String::new(),
-                texto_normalizado: "Dentro del radicado 2022-0004 (Jhon Jairo Araque), con fecha 24 de noviembre de 2026, ante el Juzgado 04 del Circuito Especializado, audiencia de juicio oral, no realizada.".into(),
+                texto_normalizado: "Dentro del radicado 2022-0004 (Persona Ejemplo Diez), con fecha 24 de noviembre de 2026, ante el Juzgado 04 del Circuito Especializado, audiencia de juicio oral, no realizada.".into(),
                 fuente_literal: String::new(),
             },
             AudienciaPreorganizada {
                 fecha_orden: "2026-11-24".into(),
                 hora_orden: String::new(),
-                texto_normalizado: "Dentro del radicado 2020-00381 (Ronald Yesid Carrillo), con fecha 24 de noviembre de 2026, ante el Juzgado 05 del Circuito, audiencia de juicio oral, no realizada.".into(),
+                texto_normalizado: "Dentro del radicado 2020-00381 (Persona Ejemplo Once), con fecha 24 de noviembre de 2026, ante el Juzgado 05 del Circuito, audiencia de juicio oral, no realizada.".into(),
                 fuente_literal: String::new(),
             },
         ];
@@ -8065,11 +8171,11 @@ CONTINUA PRETORIA KARINA MICHEL CRIADO PUMAREJO.- HURTO AGRAVADO.- 2024-01151.- 
         assert!(saneados[0].fuente_literal.contains("2022-0004"));
         assert!(saneados[1].fuente_literal.contains("2020-00381"));
 
-        let t01_acta_wp = "ALVARO YESITH ACOSTA RUIZ 200016001074202000337 | 25-10-2026. Se le envío al usuario al wasap 3014872571 el acta con la fecha de la próxima audiencia. 11-12-2026. juicio oral | ";
-        assert!(es_gestion_contacto_sin_audiencia(t01_acta_wp));
+        let nota_wp = "PERSONA PRUEBA DOCE 200016001000202000337 | 25-10-2026. Se le envío al usuario al wasap 3000000003 el acta con la fecha de la próxima audiencia. 11-12-2026. juicio oral | ";
+        assert!(es_gestion_contacto_sin_audiencia(nota_wp));
 
-        let t06_audiencia = "DUVAN ENRIQUE LOPEZ MARTINEZ 200016001086201900769 | 27-10-2026. Se le llamo. | Otras actuaciones. juicio 28 octubre 2026. Se suspende.";
-        assert!(!es_gestion_contacto_sin_audiencia(t06_audiencia));
+        let nota_audiencia = "PERSONA PRUEBA CINCO 200016001000201900769 | 27-10-2026. Se le llamo. | Otras actuaciones. juicio 28 octubre 2026. Se suspende.";
+        assert!(!es_gestion_contacto_sin_audiencia(nota_audiencia));
     }
 
     #[test]
@@ -8089,13 +8195,13 @@ CONTINUA PRETORIA KARINA MICHEL CRIADO PUMAREJO.- HURTO AGRAVADO.- 2024-01151.- 
         );
         assert_eq!(fb_inicio.0, "2026-11-04");
 
-        // R03 (23/11 reprogramada al 27/11) + R08 (27/11) comparten CUI:
-        // Pasada 1b por fecha principal debe emparejar R08 con R08 y dejar R03 con R03 (2 casos exactos).
+        // Dos filas con el mismo CUI en fechas 23/11 y 27/11:
+        // Pasada 1b por fecha principal debe emparejar cada fila con su fecha sin duplicar.
         let ventana = VentanaDocumento {
             texto: "\
 FECHA | HORA | PROCESADO | AUDIENCIA | RADICADO | ACTUACIONES
-23/11/2026 | 2:30 p.m | GABRIEL LOPEZ | SENTIDO DE FALLO | 20001600123120110152900 | Fracasa por cruce, se reprograma para el día 27 de noviembre de 2026 a las 3:30 pm
-27/11/2026 | 3:30 P.m | GABRIEL LOPEZ | SENTIDO DE FALLO | 20001600123120110152900 | Fracasa por cruce, se reprograma para el día 9 de abril de 2027 a las 3:30 pm"
+23/11/2026 | 2:30 p.m | PERSONA EJEMPLO TRECE | SENTIDO DE FALLO | 20001600100020110152900 | Fracasa por cruce, se reprograma para el día 27 de noviembre de 2026 a las 3:30 pm
+27/11/2026 | 3:30 P.m | PERSONA EJEMPLO TRECE | SENTIDO DE FALLO | 20001600100020110152900 | Fracasa por cruce, se reprograma para el día 9 de abril de 2027 a las 3:30 pm"
                 .to_string(),
             contexto_encabezados: None,
         };
@@ -8103,13 +8209,13 @@ FECHA | HORA | PROCESADO | AUDIENCIA | RADICADO | ACTUACIONES
             AudienciaPreorganizada {
                 fecha_orden: "2026-11-23".into(),
                 hora_orden: "14:30".into(),
-                texto_normalizado: "Dentro del radicado 20001600123120110152900 GABRIEL LOPEZ, con fecha 23 de noviembre de 2026, a las 14:30, sentido de fallo, no realizada. Como observación, reprogramada para el 27 de noviembre de 2026.".into(),
+                texto_normalizado: "Dentro del radicado 20001600100020110152900 PERSONA EJEMPLO TRECE, con fecha 23 de noviembre de 2026, a las 14:30, sentido de fallo, no realizada. Como observación, reprogramada para el 27 de noviembre de 2026.".into(),
                 fuente_literal: String::new(),
             },
             AudienciaPreorganizada {
                 fecha_orden: "2026-11-27".into(),
                 hora_orden: "15:30".into(),
-                texto_normalizado: "Dentro del radicado 20001600123120110152900 GABRIEL LOPEZ, con fecha 27 de noviembre de 2026, a las 15:30, sentido de fallo, no realizada.".into(),
+                texto_normalizado: "Dentro del radicado 20001600100020110152900 PERSONA EJEMPLO TRECE, con fecha 27 de noviembre de 2026, a las 15:30, sentido de fallo, no realizada.".into(),
                 fuente_literal: String::new(),
             },
         ];
@@ -8123,8 +8229,8 @@ FECHA | HORA | PROCESADO | AUDIENCIA | RADICADO | ACTUACIONES
     #[test]
     fn test_cruce_en_observacion_item_no_ancla_a_otra_audiencia_del_mismo_dia() {
         let hoy = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-        let p04 = "El día 26 de octubre de 2026, me conecté para realizar audiencia de principio de oportunidad del señor Elieth Stivenson Rumbo Martínez, RADICADO 200016001086202600352, la audiencia se realizó con normalidad y se le dio el principio de oportunidad.";
-        let p05 = "El día 26 de octubre de 2026, debía conectarme para realizar audiencia de juicio del señor Vidal Javier Ariza Corzo, RADICADO 200016001074202400322, la audiencia no la hice porque estaba en audiencia de principio de oportunidad con el juzgado 02 penal municipal de control de garantías de Valledupar, RAD 200016001086202600352, la nueva fecha por auto.";
+        let p04 = "El día 26 de octubre de 2026, me conecté para realizar audiencia de principio de oportunidad del señor Persona Prueba Catorce, RADICADO 200016001000202600352, la audiencia se realizó con normalidad y se le dio el principio de oportunidad.";
+        let p05 = "El día 26 de octubre de 2026, debía conectarme para realizar audiencia de juicio del señor Persona Prueba Siete, RADICADO 200016001000202400322, la audiencia no la hice porque estaba en audiencia de principio de oportunidad con el juzgado 02 penal municipal de control de garantías, RAD 200016001000202600352, la nueva fecha por auto.";
         let ventana = VentanaDocumento {
             texto: format!("{}\n\n{}", p04, p05),
             contexto_encabezados: None,
@@ -8133,37 +8239,37 @@ FECHA | HORA | PROCESADO | AUDIENCIA | RADICADO | ACTUACIONES
             AudienciaPreorganizada {
                 fecha_orden: "2026-10-26".into(),
                 hora_orden: String::new(),
-                texto_normalizado: "Dentro del radicado 200016001086202600352 (Elieth Stivenson Rumbo Martínez), con fecha 26 de octubre de 2026, audiencia de principio de oportunidad, la cual fue realizada.".into(),
+                texto_normalizado: "Dentro del radicado 200016001000202600352 (Persona Prueba Catorce), con fecha 26 de octubre de 2026, audiencia de principio de oportunidad, la cual fue realizada.".into(),
                 fuente_literal: String::new(),
             },
             AudienciaPreorganizada {
                 fecha_orden: "2026-10-26".into(),
                 hora_orden: String::new(),
-                texto_normalizado: "Dentro del radicado 200016001074202400322 (Vidal Javier Ariza Corzo), con fecha 26 de octubre de 2026, audiencia de juicio oral, la cual fue no realizada. Como observación, no se realizó porque estaba en audiencia de principio de oportunidad RAD 200016001086202600352.".into(),
+                texto_normalizado: "Dentro del radicado 200016001000202400322 (Persona Prueba Siete), con fecha 26 de octubre de 2026, audiencia de juicio oral, la cual fue no realizada. Como observación, no se realizó porque estaba en audiencia de principio de oportunidad RAD 200016001000202600352.".into(),
                 fuente_literal: p05.into(),
             },
         ];
 
         let saneados = validar_y_sanear_preorganizadas(items_llm, &ventana, hoy);
         assert_eq!(saneados.len(), 2);
-        assert!(saneados[0].fuente_literal.contains("200016001086202600352"));
-        assert!(saneados[1].fuente_literal.contains("200016001074202400322"));
-        assert!(saneados[1].texto_normalizado.starts_with("Dentro del radicado 200016001074202400322"));
+        assert!(saneados[0].fuente_literal.contains("200016001000202600352"));
+        assert!(saneados[1].fuente_literal.contains("200016001000202400322"));
+        assert!(saneados[1].texto_normalizado.starts_with("Dentro del radicado 200016001000202400322"));
 
         let recuperados = recuperar_audiencias_omitidas_de_ventana(saneados, &ventana, hoy);
         assert_eq!(recuperados.len(), 2);
     }
 
     #[test]
-    fn test_encabezado_fecha_ignora_reprogramacion_y_gestion_correo_incapacidad() {
+    fn test_encabezado_fecha_ignora_reprogramacion_y_gestion_correo_tramite() {
         assert!(!es_encabezado_fecha_seccion("SE REPROGRAMO PARA EL 20 ENERO 2027"));
         assert!(!es_encabezado_fecha_seccion("Fija nueva fecha 14 de diciembre de 2026"));
         assert!(es_encabezado_fecha_seccion("Miércoles 18 de Noviembre de 2026"));
 
-        let fila_incap = "15. GLEIBER NOVOA. 1066083223. 200136001235202400059. | 7-10-2026 correo al juzgado. solicitud de reprogramación audiencia acusación 8-10-2026. incapacitado por parte de mi EPS. | ";
+        let fila_tramite = "15. PERSONA PRUEBA QUINCE. 1000000001. 200016001000202400059. | 7-10-2026 correo al juzgado. solicitud de reprogramación audiencia acusación 8-10-2026. trámite administrativo por correo. | ";
         assert!(
-            es_gestion_contacto_sin_audiencia(fila_incap),
-            "Envío de correo al juzgado solicitando reprogramación por incapacidad no debe recuperarse como audiencia"
+            es_gestion_contacto_sin_audiencia(fila_tramite),
+            "Envío de correo al juzgado solicitando reprogramación sin audiencia no debe recuperarse"
         );
     }
 
@@ -8181,10 +8287,35 @@ FECHA | HORA | PROCESADO | AUDIENCIA | RADICADO | ACTUACIONES
             "29 de febrero sin año sí puede resolverse al año bisiesto de referencia"
         );
 
+        // Año del radicado (NOVIEMBRE 9 2024-00123) no debe confundirse con año de audiencia
+        let ref_dic_2026 = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        assert_eq!(
+            normalizar_fecha_iso_con_referencia(
+                "NOVIEMBRE 9 2024-00123 Juicio oral realizado",
+                ref_dic_2026
+            ),
+            "2026-11-09"
+        );
+        assert_eq!(
+            normalizar_fecha_iso_con_referencia("noviembre 9 del 2024", ref_dic_2026),
+            "2024-11-09"
+        );
+
+        // Minuto de un dígito "2:5 pm" debe leerse como 14:05 (no 17:00), y "2 pm" como 14:00
+        assert_eq!(normalizar_hora_24("Hora: 2:5 pm"), "14:05");
+        assert_eq!(normalizar_hora_24("Hora: 2 pm"), "14:00");
+
+        // Audiencia con Estado: NO explícito no se descarta aunque mencione teléfono apagado/WhatsApp
+        let audiencia_tel = "Fecha: 18/11/2026 | 09:00 | Radicado: 200016001000202600011 | Audiencia: Juicio oral | Estado: NO | Obs: teléfono apagado y aviso por WhatsApp";
+        assert!(
+            !es_gestion_contacto_sin_audiencia(audiencia_tel),
+            "Fila con Estado: NO explícito debe conservarse aunque mencione teléfono o WhatsApp"
+        );
+
         // Fuente multifecha pasando por validar_y_sanear_preorganizadas preserva día 28 en fecha_orden
         let hoy = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-        let fuente_mixta = "DUVAN ENRIQUE LOPEZ MARTINEZ 200016001086201900769 | 27-10-2026. Se le llamo al número 3008341095. | Otras actuaciones. juicio 28 octubre 2026. Se suspende para que el fiscal haga las gestiones.";
-        let narr_28 = "Dentro del radicado 200016001086201900769 (DUVAN ENRIQUE LOPEZ MARTINEZ), con fecha 28 de octubre de 2026, se llevó a cabo la audiencia de juicio oral, la cual fue no realizada.";
+        let fuente_mixta = "PERSONA PRUEBA CINCO 200016001000201900769 | 27-10-2026. Se le llamo al número 3000000001. | Otras actuaciones. juicio 28 octubre 2026. Se suspende para que el fiscal haga las gestiones.";
+        let narr_28 = "Dentro del radicado 200016001000201900769 (PERSONA PRUEBA CINCO), con fecha 28 de octubre de 2026, se llevó a cabo la audiencia de juicio oral, la cual fue no realizada.";
         let ventana_mixta = VentanaDocumento {
             texto: fuente_mixta.to_string(),
             contexto_encabezados: None,
@@ -8202,7 +8333,8 @@ FECHA | HORA | PROCESADO | AUDIENCIA | RADICADO | ACTUACIONES
         assert_eq!(saneado_mixto.len(), 1);
         assert_eq!(saneado_mixto[0].fecha_orden, "2026-10-28");
 
-        // Narración no anclable al documento es descartada
+        // Narración no anclable al documento es descartada, pero otra nota documental real sin CUI ni fecha
+        // dentro de la misma ventana sí se recupera por el texto original
         let inventado = validar_y_sanear_preorganizadas(
             vec![AudienciaPreorganizada {
                 fecha_orden: "2026-11-18".into(),
@@ -8218,19 +8350,57 @@ FECHA | HORA | PROCESADO | AUDIENCIA | RADICADO | ACTUACIONES
             "Una narración no anclable al documento no debe aceptarse en el lote"
         );
 
+        let ventana_parcial = VentanaDocumento {
+            texto: "1. Juicio oral de Persona Alfa, realizada.\n2. Imputación contra Sujeto Beta, SI.".to_string(),
+            contexto_encabezados: None,
+        };
+        let resp_llm_parcial = vec![
+            AudienciaPreorganizada {
+                fecha_orden: String::new(),
+                hora_orden: String::new(),
+                texto_normalizado: "Dentro de la audiencia de juicio oral de Persona Alfa, la diligencia fue realizada.".into(),
+                fuente_literal: "1. Juicio oral de Persona Alfa, realizada.".into(),
+            },
+            AudienciaPreorganizada {
+                fecha_orden: String::new(),
+                hora_orden: String::new(),
+                texto_normalizado: "Se formalizaron cargos contra el encausado, la diligencia concluyó.".into(),
+                fuente_literal: String::new(),
+            },
+        ];
+        let cfg = AppSettings::default();
+        let res_parcial = resolver_items_ventana_preorganizacion(
+            Ok(resp_llm_parcial),
+            &ventana_parcial,
+            &cfg,
+            hoy,
+        )
+        .await;
+        assert_eq!(res_parcial.len(), 2);
+        assert!(res_parcial[1].texto_normalizado.contains("Imputación contra Sujeto Beta"));
+
+        // Preparación sin credenciales conserva notas breves aunque mencionen porcentaje
+        let sin_creds = preorganizar_y_segmentar_casos_con_settings(
+            "1. Juicio oral de Persona Alfa, realizada.\n2. Imputación contra Sujeto Beta, rebaja 50%, SI.",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(sin_creds.len(), 2);
+
         // Dos audiencias el mismo día y CUI (09:00 vs "10 a. m."): no cruza horas ni duplica la de 10:00
         assert_eq!(normalizar_hora_24("Audiencia 10 a. m. ante J2PCA"), "10:00");
         let ventana_horas = VentanaDocumento {
             texto: "\
-18 de noviembre de 2026 | 09:00 | J2PCA | 200016001086202400398 | PROCESADO UNO | Acusación | Realizada
-18 de noviembre de 2026 | 10 a. m. | J2PCA | 200016001086202400398 | PROCESADO UNO | Preparatoria | No Realizada"
+18 de noviembre de 2026 | 09:00 | J2PCA | 200016001000202400398 | PROCESADO UNO | Acusación | Realizada
+18 de noviembre de 2026 | 10 a. m. | J2PCA | 200016001000202400398 | PROCESADO UNO | Preparatoria | No Realizada"
                 .to_string(),
             contexto_encabezados: None,
         };
         let solo_segunda_llm = vec![AudienciaPreorganizada {
             fecha_orden: "2026-11-18".into(),
             hora_orden: "10:00".into(),
-            texto_normalizado: "Dentro del radicado 200016001086202400398 PROCESADO UNO, con fecha 18 de noviembre de 2026, a las 10:00, audiencia preparatoria, no realizada.".into(),
+            texto_normalizado: "Dentro del radicado 200016001000202400398 PROCESADO UNO, con fecha 18 de noviembre de 2026, a las 10:00, audiencia preparatoria, no realizada.".into(),
             fuente_literal: String::new(),
         }];
         let san_h = validar_y_sanear_preorganizadas(solo_segunda_llm, &ventana_horas, hoy);
@@ -8238,6 +8408,27 @@ FECHA | HORA | PROCESADO | AUDIENCIA | RADICADO | ACTUACIONES
         assert_eq!(rec_h.len(), 2);
         assert_eq!(rec_h[0].hora_orden, "09:00");
         assert_eq!(rec_h[1].hora_orden, "10:00");
+
+        // Dos audiencias del mismo CUI y fecha, ambas sin hora (Acusación y Preparatoria):
+        // Pasada 1a-bis prioriza anclaje único y genera exactamente 1 caso de cada tipo sin duplicados.
+        let ventana_sin_hora = VentanaDocumento {
+            texto: "\
+18 de noviembre de 2026 | J2PCA | 200016001000202400398 | PROCESADO UNO | Audiencia de acusación | Realizada
+18 de noviembre de 2026 | J2PCA | 200016001000202400398 | PROCESADO UNO | Audiencia preparatoria | No Realizada"
+                .to_string(),
+            contexto_encabezados: None,
+        };
+        let solo_acusacion = vec![AudienciaPreorganizada {
+            fecha_orden: "2026-11-18".into(),
+            hora_orden: String::new(),
+            texto_normalizado: "Dentro del radicado 200016001000202400398 PROCESADO UNO, con fecha 18 de noviembre de 2026, audiencia de acusación, realizada.".into(),
+            fuente_literal: String::new(),
+        }];
+        let san_sh = validar_y_sanear_preorganizadas(solo_acusacion, &ventana_sin_hora, hoy);
+        let rec_sh = recuperar_audiencias_omitidas_de_ventana(san_sh, &ventana_sin_hora, hoy);
+        assert_eq!(rec_sh.len(), 2);
+        assert!(rec_sh[0].texto_normalizado.contains("acusación"));
+        assert!(rec_sh[1].texto_normalizado.contains("preparatoria"));
 
         // Dos audiencias sin CUI largo con radicados cortos distintos en la misma fecha (Pasada 3)
         let ventana_cortos = VentanaDocumento {
@@ -8259,12 +8450,26 @@ FECHA | HORA | PROCESADO | AUDIENCIA | RADICADO | ACTUACIONES
         assert!(rec_c[0].texto_normalizado.contains("2024-00111"));
         assert!(rec_c[1].texto_normalizado.contains("2024-00222"));
 
+        // Clave de deduplicación distingue extractos distintos aunque coincida la narración
+        let k1 = clave_dedup_preorganizada(&AudienciaPreorganizada {
+            fecha_orden: "2026-11-24".into(),
+            hora_orden: String::new(),
+            texto_normalizado: "Audiencia de juicio oral realizada.".into(),
+            fuente_literal: "Caso A | Juicio oral | SI".into(),
+        });
+        let k2 = clave_dedup_preorganizada(&AudienciaPreorganizada {
+            fecha_orden: "2026-11-24".into(),
+            hora_orden: String::new(),
+            texto_normalizado: "Audiencia de juicio oral realizada.".into(),
+            fuente_literal: "Caso B | Juicio oral | SI".into(),
+        });
+        assert_ne!(k1, k2);
+
         // Respaldo excluye gestiones administrativas aunque contengan CUI largo
         let ventana_wa = VentanaDocumento {
-            texto: "PROCESADO WA | 200016001086202400777 | 25-10-2026. Se le envió por WhatsApp el enlace de la audiencia.".to_string(),
+            texto: "PROCESADO WA | 200016001000202400777 | 25-10-2026. Se le envió por WhatsApp el enlace de la audiencia.".to_string(),
             contexto_encabezados: None,
         };
-        let cfg = AppSettings::default();
         let resp_ok_vacio = resolver_items_ventana_preorganizacion(Ok(vec![]), &ventana_wa, &cfg, hoy).await;
         let resp_err = resolver_items_ventana_preorganizacion(Err("timeout".into()), &ventana_wa, &cfg, hoy).await;
         assert!(resp_ok_vacio.is_empty());

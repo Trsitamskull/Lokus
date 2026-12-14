@@ -4,13 +4,27 @@
 
 ---
 
+## `2026-12-14` (tercera ronda PR #26) — Anonimización de pruebas, filtro de comunicaciones con estado explícito y desambiguación estricta (`feat/preorganizacion-masivo-ia`)
+- **Privacidad y filtro de comunicaciones (`src-tauri/src/masivo.rs`):**
+  - Anonimizados todos los nombres, CUIs, cédulas, teléfonos y frases sensibles en las pruebas unitarias de `masivo.rs` (conservando las pruebas reales únicamente en los tests manuales `#[ignore]` sobre carpetas locales ignoradas).
+  - `es_gestion_contacto_sin_audiencia` prioriza estados explícitos (`Estado: SI/NO`, `Realizada: SI/NO` o `clasificar_realizacion_texto`) antes de palabras de comunicación (`WhatsApp`, `teléfono`, `apagado`), evitando descartar audiencias reales con observaciones de contacto.
+  - `es_fila_resumen_sin_audiencia` excluye falsos positivos por `%` en notas breves con señales judiciales (`parece_parrafo_caso_judicial` / `clasificar_realizacion_texto`), manteniendo la vía sin credenciales intacta para notas de audiencias con porcentaje.
+- **Parser, fechas/horas, concurrencia y recuperación (`ai.rs`, `config.rs`, `masivo.rs`):**
+  - `parsear_audiencias_preorganizadas_json` devuelve `Err` cuando `audiencias` es un array no vacío pero ningún elemento sobrevive al parseo/filtro (reservando `Ok([])` exclusivamente para `{"audiencias": []}`).
+  - `CONFIG_IO_LOCK` (`config.rs`) serializa lecturas con migración (`cargar_settings_en`) y escrituras atómicas (`guardar_settings_en`) para evitar condiciones de carrera sobre `settings.json`.
+  - `anio_es_parte_de_radicado` impide confundir prefijos de radicado (`2024-00123`) con años explícitos; `extraer_todas_horas_24` soporta minutos de un dígito tras `:` (`2:5 pm` -> `14:05`) sin leer minutos como horas independientes.
+  - `recuperar_audiencias_omitidas_de_ventana` añade **Pasada `1a-bis`** (anclaje documental exacto y único cuando falta hora), exige unicidad de candidato compatible (`<= 1`) en Pasadas `1b`, `1c` y `2` cuando falta hora o hay varias filas compatibles, conserva notas breves judiciales sin CUI/fecha cuando el LLM las reescribe sin anclaje, y `clave_dedup_preorganizada` incluye `fuente_literal` para no colapsar registros distintos.
+- **Verificación (`cargo test`, UI y suites auxiliares):** `cargo test --manifest-path src-tauri/Cargo.toml --offline`: **`202` unitarias + `8` integración = `210` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]`), `check_suite.mjs` (`84/84`), `configure-android.mjs --check` (`OK`), `npm run build`, `audit_ui.py` (`18` base/`0` nuevas) y `npm run test:ui` (`27/27`).
+
+---
+
 ## `2026-12-14` (segunda ronda PR #26) — Blindajes de seguridad, anclaje documental y cobertura tras revisión de CodeRabbit (`feat/preorganizacion-masivo-ia`)
 - **Backend y pruebas Rust (`ai.rs`, `config.rs`, `masivo.rs`):**
   - `formatear_error_red` reporta el timeout real aplicado (`45s` o `90s`); `parsear_audiencias_preorganizadas_json` devuelve `Err` si falta el array `audiencias` en lugar de tratar `{}` como lista vacía.
   - `guardar_settings_en` en Unix abre archivos temporales con `create_new(true)` y modo `0o600` (CWE-732), verificando permisos y persistencia real al normalizar catálogos en `config::tests`.
   - `extraer_todas_fechas_iso_explicita` añade patrón mes-día-año y `extraer_todas_dia_mes_sin_anio` ignora fechas seguidas de año explícito (ej. `"29 de febrero de 2027"` no cae al año bisiesto de referencia).
   - `normalizar_fecha_hora_item_con_referencia` conserva la fecha elegida en fuentes multifecha; `validar_y_sanear_preorganizadas` descarta narraciones no anclables al documento (`!fuente_usable`) y `resolver_items_ventana_preorganizacion` activa respaldo filtrando también `es_gestion_contacto_sin_audiencia`.
-  - `extraer_todas_horas_24` normaliza `"10 a. m."`/`"2 p. m."` sin minutos; `recuperar_audiencias_omitidas_de_ventana` rechaza horas discrepantes o ambiguas en Pasadas `1b`/`1c`/`2` y exige coincidencia de radicado corto en Pasada `3`.
+  - `extraer_todas_horas_24` normaliza `"10 a. m."`/`"2 p. m."` sin minutos; `recuperar_audiencias_omitidas_de_ventana` rechaza horas discrepantes o ambiguas en Pasadas `1b`/`1c` cuando ambas tienen CUI único y fecha, evita cruzar horas conocidas en Pasada `2` y exige coincidencia de radicado corto cuando ambos lados lo incluyen en Pasada `3`.
 - **UI E2E y verificación (`tests/ui.spec.mjs`):** eliminada carrera temporal de `450 ms` en `PREPARACION_LENTA` mediante promesa controlada (`__LOKUS_RESOLVE_PREPARACION__`).
   - `cargo test --manifest-path src-tauri/Cargo.toml --offline`: **`202` unitarias + `8` integración = `210` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]` en vivo).
   - Frontend y suites auxiliares: `npm run build` (`20.01s`), `audit_ui.py` (`18` base / `0` nuevas), `npm run test:ui` (`27/27`), `check_suite.mjs` (`84/84`) y `configure-android.mjs --check` (`OK`).

@@ -3,8 +3,10 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 static TMP_CFG_SEQ: AtomicU64 = AtomicU64::new(0);
+static CONFIG_IO_LOCK: Mutex<()> = Mutex::new(());
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -285,6 +287,7 @@ pub fn normalizar_modelo_openai(modelo: &str) -> String {
 }
 
 pub(crate) fn cargar_settings_en(ruta: &Path, permitir_migracion_python: bool) -> AppSettings {
+    let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(contenido) = fs::read_to_string(ruta) {
         if let Ok(mut settings) = serde_json::from_str::<AppSettings>(&contenido) {
             let defensores_antes = settings.defensores.clone();
@@ -322,7 +325,7 @@ pub(crate) fn cargar_settings_en(ruta: &Path, permitir_migracion_python: bool) -
                 } else {
                     para_disco.gemini_model = gemini_antes;
                 }
-                let _ = guardar_settings_en(ruta, &para_disco);
+                let _ = guardar_settings_en_sin_lock(ruta, &para_disco);
             }
             return settings;
         }
@@ -332,7 +335,7 @@ pub(crate) fn cargar_settings_en(ruta: &Path, permitir_migracion_python: bool) -
     if permitir_migracion_python {
         if let Some(legacy_key) = intentar_migrar_config_python() {
             default_settings.openai_api_key = legacy_key;
-            let _ = guardar_settings_en(ruta, &default_settings);
+            let _ = guardar_settings_en_sin_lock(ruta, &default_settings);
         }
     }
     default_settings
@@ -343,7 +346,7 @@ pub fn cargar_settings() -> AppSettings {
     cargar_settings_en(&ruta, true)
 }
 
-pub(crate) fn guardar_settings_en(ruta: &Path, settings: &AppSettings) -> Result<(), String> {
+fn guardar_settings_en_sin_lock(ruta: &Path, settings: &AppSettings) -> Result<(), String> {
     if let Some(parent) = ruta.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -375,6 +378,11 @@ pub(crate) fn guardar_settings_en(ruta: &Path, settings: &AppSettings) -> Result
         let _ = fs::remove_file(&tmp);
         format!("Error guardando configuración: {}", e)
     })
+}
+
+pub(crate) fn guardar_settings_en(ruta: &Path, settings: &AppSettings) -> Result<(), String> {
+    let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    guardar_settings_en_sin_lock(ruta, settings)
 }
 
 pub fn guardar_settings(settings: &AppSettings) -> Result<(), String> {
