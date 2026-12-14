@@ -841,8 +841,6 @@ fn es_cabecera_sujeto_solo(linea: &str) -> bool {
         || resto_norm.contains("cui")
         || resto_norm.contains("nunc")
         || resto_norm.contains("delito")
-        || resto_norm.contains("juzgado")
-        || resto_norm.contains("despacho")
         || resto_norm.contains("audiencia")
         || resto_norm.contains("juicio")
         || resto_norm.contains("acusacion")
@@ -885,14 +883,9 @@ fn es_cabecera_radicado_ficha(linea: &str) -> bool {
     !tiene_tipo_en_resto && clasificar_realizacion_texto(despues, &resto_norm).is_none()
 }
 
-fn es_parrafo_independiente_para_segmentar(linea: &str) -> bool {
+fn es_cuerpo_audiencia_completa(linea: &str) -> bool {
     let t = linea.trim();
-    if t.chars().count() < 16
-        || es_encabezado_documento_puro(t)
-        || es_campo_ficha_etiquetado(t)
-        || es_cabecera_sujeto_solo(t)
-        || es_cabecera_radicado_ficha(t)
-    {
+    if t.chars().count() < 16 || es_encabezado_documento_puro(t) {
         return false;
     }
     let norm = normalizar_texto_sin_tildes(t).to_lowercase();
@@ -924,6 +917,14 @@ fn es_parrafo_independiente_para_segmentar(linea: &str) -> bool {
             || norm.contains("delito")
             || tiene_resultado))
         || (tiene_audiencia && tiene_resultado)
+}
+
+fn es_parrafo_independiente_para_segmentar(linea: &str) -> bool {
+    let t = linea.trim();
+    !es_campo_ficha_etiquetado(t)
+        && !es_cabecera_sujeto_solo(t)
+        && !es_cabecera_radicado_ficha(t)
+        && es_cuerpo_audiencia_completa(t)
 }
 
 fn es_linea_inicio_caso_independiente(linea: &str) -> bool {
@@ -959,20 +960,51 @@ fn segmentar_por_parrafos_judiciales(texto: &str) -> Vec<String> {
     {
         return Vec::new();
     }
-    let otros_campos_ficha = lineas_no_vacias
-        .iter()
-        .filter(|l| es_campo_ficha_etiquetado(l) && !es_encabezado_fecha_etiquetado(l))
-        .count();
-    if otros_campos_ficha > 0 {
-        return Vec::new();
+
+    let mut etiquetas_no_fecha = BTreeSet::new();
+    for l in &lineas_no_vacias {
+        if es_campo_ficha_etiquetado(l) && !es_encabezado_fecha_etiquetado(l) {
+            if let Some(etq) = etiqueta_campo_ficha(l) {
+                etiquetas_no_fecha.insert(etq);
+            }
+        }
     }
-    let casos: Vec<String> = lineas_no_vacias
+
+    let etiqueta_repetida_permitida: Option<String> = if etiquetas_no_fecha.len() > 1 {
+        return Vec::new();
+    } else if let Some(etq) = etiquetas_no_fecha.into_iter().next() {
+        if !matches!(
+            etq.as_str(),
+            "audiencia" | "juzgado" | "despacho" | "despacho judicial"
+        ) {
+            return Vec::new();
+        }
+        let coincidentes: Vec<&&str> = lineas_no_vacias
+            .iter()
+            .filter(|l| etiqueta_campo_ficha(l).as_deref() == Some(etq.as_str()))
+            .collect();
+        if coincidentes.len() < 3 || !coincidentes.iter().all(|l| es_cuerpo_audiencia_completa(l)) {
+            return Vec::new();
+        }
+        Some(etq)
+    } else {
+        None
+    };
+
+    let indices_inicio: Vec<usize> = lineas_no_vacias
         .iter()
-        .copied()
-        .filter(|l| es_parrafo_independiente_para_segmentar(l))
-        .map(str::to_string)
+        .enumerate()
+        .filter(|(_, l)| {
+            es_parrafo_independiente_para_segmentar(l)
+                || etiqueta_repetida_permitida.as_deref().is_some_and(|etq| {
+                    etiqueta_campo_ficha(l).as_deref() == Some(etq)
+                        && es_cuerpo_audiencia_completa(l)
+                })
+        })
+        .map(|(i, _)| i)
         .collect();
-    if casos.len() < 3 || casos.len() * 2 < lineas_no_vacias.len() {
+
+    if indices_inicio.len() < 3 || indices_inicio.len() * 2 < lineas_no_vacias.len() {
         return Vec::new();
     }
     let fecha_headers = lineas_no_vacias
@@ -980,12 +1012,30 @@ fn segmentar_por_parrafos_judiciales(texto: &str) -> Vec<String> {
         .filter(|l| es_encabezado_fecha_etiquetado(l))
         .count();
     if fecha_headers > 0
-        && (fecha_headers >= casos.len()
+        && (fecha_headers >= indices_inicio.len()
             || lineas_no_vacias
                 .last()
                 .is_some_and(|ultima| es_encabezado_fecha_etiquetado(ultima)))
     {
         return Vec::new();
+    }
+
+    let mut casos = Vec::with_capacity(indices_inicio.len());
+    for pos in 0..indices_inicio.len() {
+        let ini = indices_inicio[pos];
+        let fin = indices_inicio
+            .get(pos + 1)
+            .copied()
+            .unwrap_or(lineas_no_vacias.len());
+        let bloque = lineas_no_vacias[ini..fin]
+            .iter()
+            .copied()
+            .filter(|l| !es_encabezado_fecha_etiquetado(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !bloque.is_empty() {
+            casos.push(bloque);
+        }
     }
     casos
 }
@@ -8774,6 +8824,42 @@ Audiencia preparatoria contra Persona Beta el 19/11/2026 no realizada por fiscal
 Audiencia de juicio oral contra Persona Gamma el 20/11/2026 realizada sin novedad.";
         let segs_sin_rad = segmentar_casos_determinista(tres_sin_radicado);
         assert_eq!(segs_sin_rad.len(), 3, "Tres audiencias completas sin radicado deben separarse en 3 casos: {segs_sin_rad:?}");
+
+        let repetida_juzgado = "\
+Juzgado: J2PCA audiencia de acusación contra Persona Alfa el 18/11/2026 realizada
+Juzgado: JPMSA audiencia preparatoria contra Persona Beta el 19/11/2026 no realizada por fiscalía
+Juzgado: J3PCA juicio oral contra Persona Gamma el 20/11/2026 realizada";
+        let segs_rep_juz = segmentar_casos_determinista(repetida_juzgado);
+        assert_eq!(segs_rep_juz.len(), 3, "Tres audiencias completas con prefijo Juzgado: deben dar 3 casos: {segs_rep_juz:?}");
+
+        let repetida_audiencia = "\
+Audiencia: Acusación contra Persona Alfa ante Juzgado 1 el 18/11/2026 realizada sin novedad.
+Audiencia: Preparatoria contra Persona Beta ante Juzgado 2 el 19/11/2026 no realizada por fiscalía.
+Audiencia: Juicio oral contra Persona Gamma ante Juzgado 3 el 20/11/2026 realizada sin novedad.";
+        let segs_rep_aud = segmentar_casos_determinista(repetida_audiencia);
+        assert_eq!(segs_rep_aud.len(), 3, "Tres audiencias completas con prefijo Audiencia: deben dar 3 casos: {segs_rep_aud:?}");
+
+        let con_continuaciones = "\
+Audiencia de acusación contra Persona Alfa el 18/11/2026 realizada
+Se reprograma para el 20/12/2026.
+Audiencia preparatoria contra Persona Beta el 19/11/2026 realizada
+Se reprograma para el 21/12/2026.
+Audiencia de juicio oral contra Persona Gamma el 20/11/2026 realizada
+Se reprograma para el 22/12/2026.";
+        let segs_cont = segmentar_casos_determinista(con_continuaciones);
+        assert_eq!(segs_cont.len(), 3, "Tres audiencias con continuaciones deben dar 3 casos: {segs_cont:?}");
+        assert!(segs_cont[0].contains("Se reprograma para el 20/12/2026."));
+        assert!(segs_cont[1].contains("Se reprograma para el 21/12/2026."));
+        assert!(segs_cont[2].contains("Se reprograma para el 22/12/2026."));
+
+        let procesado_con_juzgado = "\
+Procesado: Persona Ejemplo - Juzgado 1 Penal
+Audiencia de acusación contra Persona Ejemplo el 18/11/2026 realizada
+Audiencia preparatoria contra Persona Ejemplo el 19/11/2026 realizada
+Audiencia de juicio oral contra Persona Ejemplo el 20/11/2026 realizada";
+        let segs_pj = segmentar_casos_determinista(procesado_con_juzgado);
+        assert_eq!(segs_pj.len(), 1, "Cabecera Procesado + Juzgado no debe descartarse ni perderse: {segs_pj:?}");
+        assert!(segs_pj[0].contains("Procesado: Persona Ejemplo"));
     }
 
     #[test]

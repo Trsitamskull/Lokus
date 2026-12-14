@@ -4,13 +4,23 @@
 
 ---
 
+## `2026-12-14` (sexta ronda PR #26) — Etiquetas repetidas completas, continuaciones en párrafos y protección de `Procesado:` con juzgado (`feat/preorganizacion-masivo-ia`)
+- **Segmentación determinista por párrafos (`src-tauri/src/masivo.rs`):**
+  - Extraído `es_cuerpo_audiencia_completa` como criterio compartido entre `es_parrafo_independiente_para_segmentar` y `segmentar_por_parrafos_judiciales`.
+  - Cuando todas las líneas etiquetadas no-fecha comparten una única etiqueta repetida de cabecera completa (`Audiencia:`, `Juzgado:`, `Despacho:` o `Despacho judicial:`) y cada una describe una audiencia completa (`>= 3`), `segmentar_por_parrafos_judiciales` las separa en casos individuales mientras mantiene bloqueadas las fichas con etiquetas mixtas (`Audiencia:` + `Juzgado:` + `Observaciones:`).
+  - Cada segmento agrupado en `segmentar_por_parrafos_judiciales` conserva debajo todas sus líneas de continuación u observación (`indices_inicio[pos]..fin`, excluyendo únicamente encabezados compartidos `Fecha:`/`Día:`) unidas con `"\n"`.
+  - `es_cabecera_sujeto_solo` deja de excluir `juzgado`/`despacho` para proteger cabeceras `Procesado: ... - Juzgado ...` sin radicado ni resultado cuando anteceden a líneas judiciales.
+- **Verificación:** `cargo test --manifest-path src-tauri/Cargo.toml --offline`: **`204` unitarias + `8` integración = `212` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]`).
+
+---
+
 ## `2026-12-14` (quinta ronda PR #26) — Fichas etiquetadas, encabezado compartido y desambiguación documental de fuentes (`feat/preorganizacion-masivo-ia`)
 - **Segmentación de fichas vs encabezados compartidos (`src-tauri/src/masivo.rs`):**
   - Añadidos `etiqueta_campo_ficha` (evalúa el prefijo antes de `:` sin perder el separador al normalizar), `es_encabezado_fecha_etiquetado`, `es_campo_ficha_etiquetado`, `es_cabecera_sujeto_solo` y `es_cabecera_radicado_ficha` (protege cabeceras `Radicado:` o `Procesado:` incluso con juzgado acompañante cuando no contienen audiencia+resultado, sin bloquear párrafos narrativos completos que inician con `Procesado:` o `J2PCA, usuario:`).
   - `es_parrafo_independiente_para_segmentar` admite también párrafos completos sin radicado ni despacho cuando combinan tipo de audiencia y resultado (`(tiene_audiencia && tiene_resultado)`).
   - `segmentar_por_parrafos_judiciales` distingue encabezados compartidos `Fecha:`/`Día:` seguidos de audiencias independientes respecto de fichas con campos internos, manteniendo además intacto `test_segmentacion_archivos_reales_carpeta_masivo` sobre `INFORME OCT - NOV 2026.docx`.
 - **Desambiguación de fuentes con mismo CUI y fecha sin hora (`src-tauri/src/masivo.rs`):**
-  - Añadido `desambiguar_candidatos_fuente` dentro de `buscar_segmento_fuente_para_item`: cuando existen múltiples filas compatibles (mismo CUI y fecha sin hora), prioriza coincidencia única de `fuente_literal` o desempate único por tokens del texto normalizado, y devuelve `None` si persiste empate para no sobreescribir la cita documental de una segunda audiencia.
+  - Añadido `desambiguar_candidatos_fuente` dentro de `buscar_segmento_fuente_para_item`: cuando existen múltiples filas compatibles (mismo CUI y fecha sin hora), prioriza coincidencia única de `fuente_literal` o desempate único por tokens del texto normalizado, y devuelve `None` si persiste empate. Ese `None` solo evita la asignación del selector; el saneador puede seguir asignando la primera fila que contiene la cita literal.
 - **Verificación y pruebas de regresión:** `cargo test --manifest-path src-tauri/Cargo.toml --offline`: **`204` unitarias + `8` integración = `212` aprobadas** (`0` fallos, `0` advertencias; `6` `#[ignore]`).
 
 ---
