@@ -4,6 +4,16 @@
 
 ---
 
+## `2026-12-14` — Patrón positivo estricto para resúmenes y conservación de prefijo previo al primer caso (`fix/masivo-filtro-resumen-positivo`)
+- **Filtro único de resúmenes sin falsos positivos (`src-tauri/src/masivo.rs`):**
+  - Unificado `es_fila_resumen_sin_audiencia` con patrón positivo estricto (`es_encabezado_resumen_kpi_positivo` al inicio de línea o fila tabular con `|` + `%` + etiqueta KPI) y rechazo inmediato ante radicados o señales de caso (`radicado`, `procesado`, `seguido contra`, ` contra `, o continuación de audiencia), eliminando la función duplicada `es_linea_total_resumen_estricto`.
+  - Con ello se conservan observaciones legítimas (como `"Se acordó el porcentaje de rebaja de pena..."`) incluso sin credenciales de IA, mientras se siguen excluyendo totales y KPIs (`"Total de audiencias: 3"`, `"Total de audiencias del Juzgado 2: 3"`, filas de tabla KPI).
+- **Conservación del prefijo previo al primer caso (`segmentar_por_parrafos_judiciales`):**
+  - Las líneas anteriores a `indices_inicio[0]` (salvo encabezados compartidos `Fecha:`/`Día:`) se conservan: las que parecen audiencias pendientes (`parece_parrafo_caso_judicial`) permanecen como casos propios al inicio y el contexto previo se antepone al primer caso.
+- **Pruebas:** Añadidas pruebas de conservación en ruta completa sin credenciales (`test_conservacion_observacion_porcentaje_y_prefijo_sin_credenciales`) y casos unitarios en `test_ficha_multilinea_no_se_divide_en_multiples_casos`; verificación con `cargo test --manifest-path src-tauri/Cargo.toml --offline`.
+
+---
+
 ## `2026-12-14` — Reglas de criterio crítico, control de tamaño de PR, convergencia de revisiones e invariantes de datos en `AGENTS.md` (rama `docs/reglas-criterio-critico-y-control-alcance`)
 - **Contexto:** Tras fusionar en `main` PR #26 (`feat/preorganizacion-masivo-ia`) y PR #27 (`feat/masivo-falta-info-filtro`), se incorpora este cambio acotado y exclusivo de documentación operativa sin tocar código fuente.
 - **Cambios en [`AGENTS.md`](../../AGENTS.md):**
