@@ -82,5 +82,8 @@ jobs:
       - name: Validar script de repositorio RPM Fedora (--check)
         run: node scripts/build-fedora-rpm-repo.mjs --check
 
+      - name: Validar Modo Demo offline (--check)
+        run: npm run demo:check
+
       - name: Ejecutar pruebas unitarias y de integración en Rust
         run: cargo test --manifest-path src-tauri/Cargo.toml

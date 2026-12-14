@@ -29,7 +29,8 @@ Este documento constituye la memoria persistente, la especificación operativa y
 | **Proveedores de IA soportados** | **OpenAI** (`gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-4.1-mini`, `gpt-4o-mini`) y **Google Gemini** (`gemini-2.5-flash`) para pre-organización y autocompletado de formulario |
 | **Comando de instalación** | `npm install` (frontend) y resolución automática de crates con `cargo` en `src-tauri/` |
 | **Comando de inicio / desarrollo** | `npm run tauri dev` (en rama `rust-tauri`) / `./.lokusvenv/bin/python3 main.py` (en rama `legacy-python`) |
-| **Comando de pruebas** | `npm run build && cargo test --manifest-path src-tauri/Cargo.toml --offline`, `npm run test:ui`, `node tests/e2e_ingesta/check_suite.mjs`, `node scripts/configure-android.mjs --check` |
+| **Modo demo offline y capturas** | `npm run demo` (interactivo en navegador sin red/datos reales), `npm run demo:shot` (capturas desktop/mobile en `/tmp/lokus_demo_shots`), `npm run demo:check` |
+| **Comando de pruebas** | `npm run build && cargo test --manifest-path src-tauri/Cargo.toml --offline`, `npm run test:ui`, `npm run demo:check`, `node tests/e2e_ingesta/check_suite.mjs`, `node scripts/configure-android.mjs --check` |
 | **Higiene de disco obligatoria** | Medir `df -h . && du -sh src-tauri/target* 2>/dev/null` al iniciar y al cerrar cada sesión de builds/tests; iterar con `cargo check --manifest-path src-tauri/Cargo.toml --offline`; ejecutar `npm run clean:rust` si `target/debug` > `6–8 GB` o antes de entregar; limpiar `test-results/`, `playwright-report/` y `/tmp/lokus_*` |
 | **Gestión de configuración y secretos** | `config/settings.json` (rama Rust) y `config/config.py` (rama Python). **Ambos ignorados en `.gitignore`; prohibido subir claves a Git** |
 
