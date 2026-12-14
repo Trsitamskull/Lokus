@@ -1174,9 +1174,11 @@ function mockTauriInit(opts = {}) {
             modoCincoBandas: String(args.textoDirecto || "").includes("CINCO_BANDAS"),
             modoSolo95Sin100: String(args.textoDirecto || "").includes("SOLO_95_SIN_100"),
             modoOrdenConsecutivo: String(args.textoDirecto || "").includes("ORDEN_CONSECUTIVO"),
+            modoFaltaInfoFiltro: String(args.textoDirecto || "").includes("FALTA_INFO_COMO_FILTRO"),
             total_casos: String(args.textoDirecto || "").includes("CINCO_BANDAS")
               ? 7
-              : String(args.textoDirecto || "").includes("ORDEN_CONSECUTIVO")
+              : String(args.textoDirecto || "").includes("ORDEN_CONSECUTIVO") ||
+                  String(args.textoDirecto || "").includes("FALTA_INFO_COMO_FILTRO")
                 ? 4
                 : 3,
             procesados: 0,
@@ -1193,7 +1195,116 @@ function mockTauriInit(opts = {}) {
           const modoCincoBandas = Boolean(loteMasivoMock?.modoCincoBandas);
           const modoSolo95Sin100 = Boolean(loteMasivoMock?.modoSolo95Sin100);
           const modoOrdenConsecutivo = Boolean(loteMasivoMock?.modoOrdenConsecutivo);
-          const casosGenerados = modoOrdenConsecutivo
+          const modoFaltaInfoFiltro = Boolean(loteMasivoMock?.modoFaltaInfoFiltro);
+          const casosGenerados = modoFaltaInfoFiltro
+            ? [
+                {
+                  id: "c-flt-1",
+                  indice: 0,
+                  texto_original: "Caso 1 completo del documento original.",
+                  estado: "por_revisar",
+                  confianza_porcentaje: 100,
+                  verificado_100: true,
+                  banda_confianza: "verificado_100",
+                  razones_incertidumbre: [],
+                  campos_dudosos: [],
+                  posible_falta_info: false,
+                  pregunta_falta_info: "",
+                  archivo_destino: destino,
+                  prediccion: {
+                    radicado: "200016001075202600501 CASO UNO",
+                    tipo: "Audiencia de juicio oral",
+                    fecha: "19/01/2026",
+                    hora: "08:00",
+                    juzgado: "Juzgado 1 Penal Municipal de Valledupar",
+                    realizada: "SI",
+                    motivo: "",
+                    observaciones: "Sin novedad.",
+                  },
+                },
+                {
+                  id: "c-flt-2",
+                  indice: 1,
+                  texto_original: "Caso 2 sin hora en el documento original.",
+                  estado: "falta_info",
+                  confianza_porcentaje: 100,
+                  verificado_100: true,
+                  banda_confianza: "verificado_100",
+                  razones_incertidumbre: [],
+                  campos_dudosos: ["hora"],
+                  posible_falta_info: true,
+                  pregunta_falta_info: "Falta hora según el perfil del defensor.",
+                  archivo_destino: destino,
+                  prediccion: {
+                    radicado: "200016001075202600502 CASO DOS FALTA",
+                    tipo: "Audiencia preparatoria",
+                    fecha: "19/01/2026",
+                    hora: "",
+                    juzgado: "Juzgado 1 Penal Municipal de Valledupar",
+                    realizada: "SI",
+                    motivo: "",
+                    observaciones: "",
+                  },
+                },
+                {
+                  id: "c-flt-3",
+                  indice: 2,
+                  texto_original: "Caso 3 completo con revisión recomendada.",
+                  estado: "por_revisar",
+                  confianza_porcentaje: 82,
+                  verificado_100: false,
+                  banda_confianza: "poco_seguro_80",
+                  razones_incertidumbre: ["Verificar juzgado."],
+                  campos_dudosos: ["juzgado"],
+                  posible_falta_info: false,
+                  pregunta_falta_info: "",
+                  archivo_destino: destino,
+                  prediccion: {
+                    radicado: "200016001075202600503 CASO TRES",
+                    tipo: "Audiencia de acusación",
+                    fecha: "19/01/2026",
+                    hora: "10:00",
+                    juzgado: "Juzgado 2 Penal del Circuito de Valledupar",
+                    realizada: "SI",
+                    motivo: "",
+                    observaciones: "",
+                  },
+                },
+                {
+                  id: "c-flt-4",
+                  indice: 3,
+                  texto_original: "Caso 4 marcado como posible duplicado.",
+                  estado: "por_revisar",
+                  confianza_porcentaje: 96,
+                  verificado_100: false,
+                  banda_confianza: "seguro_95",
+                  razones_incertidumbre: ["Posible duplicado detectado en la planilla o en el lote."],
+                  campos_dudosos: [],
+                  posible_falta_info: false,
+                  pregunta_falta_info: "",
+                  posible_duplicado: {
+                    numero: 1,
+                    fila_excel: 11,
+                    radicado: "200016001075202600504 CASO CUATRO DUP",
+                    fecha: "19/01/2026",
+                    hora: "11:00",
+                    tipo: "Audiencia concentrada",
+                    juzgado: "Juzgado 1 Penal Municipal de Valledupar",
+                  },
+                  archivo_destino: destino,
+                  prediccion: {
+                    radicado: "200016001075202600504 CASO CUATRO DUP",
+                    tipo: "Audiencia concentrada",
+                    fecha: "19/01/2026",
+                    hora: "11:00",
+                    juzgado: "Juzgado 1 Penal Municipal de Valledupar",
+                    realizada: "SI",
+                    motivo: "",
+                    observaciones: "",
+                  },
+                },
+              ]
+            : modoOrdenConsecutivo
             ? [
                 {
                   id: "c-ord-4",
@@ -3476,9 +3587,10 @@ test.describe("Lokus UI smoke checks", () => {
     await page.getByRole("button", { name: "Analizar lote" }).click();
 
     const tarjetasRevisar = page.locator(".masivo-case-card");
-    await expect(tarjetasRevisar).toHaveCount(2);
+    await expect(tarjetasRevisar).toHaveCount(3);
     await expect(tarjetasRevisar.nth(0)).toContainText("94% · Seguro (revisar)");
     await expect(tarjetasRevisar.nth(1)).toContainText("71% · Baja seguridad");
+    await expect(tarjetasRevisar.nth(2)).toContainText("Información incompleta");
 
     // Comentar opcional y enviar el caso #1 individualmente (pasa a Recién enviados)
     await tarjetasRevisar.nth(0).getByRole("button", { name: "Comentar" }).click();
@@ -3488,7 +3600,7 @@ test.describe("Lokus UI smoke checks", () => {
       .fill("Excelente extracción");
     await tarjetasRevisar.nth(0).getByRole("button", { name: "Enviar" }).click();
 
-    await expect(page.locator(".masivo-case-card")).toHaveCount(1);
+    await expect(page.locator(".masivo-case-card")).toHaveCount(2);
     await expect(page.locator(".masivo-cap-pill")).toContainText("2/100");
 
     // Revisar pestaña Falta información y descartar caso incompleto (sin radicado NO muestra Enviar así)
@@ -3628,7 +3740,7 @@ test.describe("Lokus UI smoke checks", () => {
     await page.getByRole("button", { name: "Analizar lote" }).click();
 
     const tarjetasRevisar = page.locator(".masivo-case-card");
-    await expect(tarjetasRevisar).toHaveCount(2);
+    await expect(tarjetasRevisar).toHaveCount(3);
 
     // Verificar que en tarjetas sin posible_duplicado NO aparece el botón "Sí, duplicado"
     await expect(tarjetasRevisar.nth(0).getByRole("button", { name: "Sí, duplicado" })).toHaveCount(0);
@@ -3749,7 +3861,7 @@ test.describe("Lokus UI smoke checks", () => {
     expect(chipBox.x + chipBox.width).toBeLessThanOrEqual(390);
 
     await page.getByRole("button", { name: "Analizar lote" }).click();
-    await expect(page.locator(".masivo-case-card")).toHaveCount(2);
+    await expect(page.locator(".masivo-case-card")).toHaveCount(3);
 
     const masivoMetrics = await page.evaluate(() => {
       const btns = Array.from(
@@ -3893,7 +4005,7 @@ test.describe("Lokus UI smoke checks", () => {
     await page.getByRole("button", { name: "Analizar lote" }).click();
 
     const tarjetas = page.locator(".masivo-case-card");
-    await expect(tarjetas).toHaveCount(2);
+    await expect(tarjetas).toHaveCount(3);
 
     // Caso #1 (sin posible_duplicado) NO debe mostrar el botón "Sí, duplicado"
     await expect(tarjetas.nth(0).getByRole("button", { name: "Sí, duplicado" })).toHaveCount(0);
@@ -3931,7 +4043,7 @@ test.describe("Lokus UI smoke checks", () => {
     await expect(page.getByText("No hay posibles duplicados pendientes en este lote.")).toBeVisible();
     await expect(tabDuplicados).toContainText("0");
     await page.getByRole("tab", { name: /Por revisar/i }).click();
-    await expect(page.locator(".masivo-case-card")).toHaveCount(1);
+    await expect(page.locator(".masivo-case-card")).toHaveCount(2);
     await expect(page.locator(".masivo-cap-pill")).toContainText("1/100");
     await expect(page.locator(".toast")).toContainText("descartado como duplicado");
 
@@ -4235,9 +4347,9 @@ test.describe("Lokus UI smoke checks", () => {
     await page.getByLabel("Texto con múltiples audiencias").fill("CINCO_BANDAS");
     await page.getByRole("button", { name: "Analizar lote" }).click();
 
-    // En Por revisar hay 6 tarjetas (excluye el de falta_info aunque tenga 100%)
+    // En Por revisar se muestran los 7 pendientes en orden consecutivo (incluyendo c-falta-100)
     const tarjetas = page.locator(".masivo-case-card");
-    await expect(tarjetas).toHaveCount(6);
+    await expect(tarjetas).toHaveCount(7);
 
     // 1. Validar etiquetas exactas de los 5 niveles y .masivo-uncertainty-note solo cuando < 100%
     const card100 = page.locator('[data-caso-id="c-100"]');
@@ -4246,6 +4358,12 @@ test.describe("Lokus UI smoke checks", () => {
     const card92 = page.locator('[data-caso-id="c-92"]');
     const card84 = page.locator('[data-caso-id="c-84"]');
     const card71 = page.locator('[data-caso-id="c-71"]');
+    const cardFalta100 = page.locator('[data-caso-id="c-falta-100"]');
+
+    await expect(cardFalta100).toBeVisible();
+    await expect(cardFalta100.locator(".masivo-conf-pill")).toHaveText(
+      "100% · Todo verificado · Información incompleta"
+    );
 
     await expect(card100.locator(".masivo-conf-pill")).toHaveText("100% · Todo verificado");
     await expect(card100.locator(".masivo-uncertainty-note")).toHaveCount(0);
@@ -4311,9 +4429,10 @@ test.describe("Lokus UI smoke checks", () => {
     await expect(item95).toBeEnabled();
     await expect(item95).toContainText("(1)");
 
-    // Ejecutar "100% y ≥ 95% seguros": envía c-96 y oculta el disparador batch
+    // Ejecutar "100% y ≥ 95% seguros": envía c-96, oculta el disparador batch y conserva c-falta-100 sin enviar
     await item95.click();
     await expect(card96).toHaveCount(0);
+    await expect(cardFalta100).toBeVisible();
     await expect(trigger).toHaveCount(0);
     await expect(page.locator(".masivo-cap-pill")).toContainText("3/100");
 
@@ -4536,6 +4655,69 @@ test.describe("Lokus UI smoke checks", () => {
 
     // Tras finalizar la preparación y procesamiento, los 4 casos quedan en orden consecutivo
     await expect(page.locator(".masivo-case-card")).toHaveCount(4);
+    expect(errors).toEqual([]);
+  });
+
+  test("Procesos Masivos muestra todos los pendientes en Por revisar sin huecos y usa Falta información como filtro rápido", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+
+    await page.addInitScript(mockTauriInit, { configured: true });
+    await page.goto("/");
+
+    await page.getByRole("tab", { name: /Procesos Masivos/i }).click();
+    await page.getByLabel("Texto con múltiples audiencias").fill("FALTA_INFO_COMO_FILTRO");
+    await page.getByRole("button", { name: "Analizar lote" }).click();
+
+    const tabPorRevisar = page.getByRole("tab", { name: /Por revisar/i });
+    const tabDuplicados = page.getByRole("tab", { name: /Duplicados/i });
+    const tabFaltaInfo = page.getByRole("tab", { name: /Falta información/i });
+
+    await expect(tabPorRevisar).toContainText("4");
+    await expect(tabDuplicados).toContainText("1");
+    await expect(tabFaltaInfo).toContainText("1");
+    await expect(tabFaltaInfo.locator(".tab-count")).toHaveClass(/is-warn/);
+
+    // En Por revisar se muestran los 4 casos en orden consecutivo sin saltarse el #2 (falta_info)
+    const tarjetas = page.locator(".masivo-case-card");
+    await expect(tarjetas).toHaveCount(4);
+    const numeros = await page.locator(".masivo-case-num").allTextContents();
+    expect(numeros).toEqual(["Caso #1", "Caso #2", "Caso #3", "Caso #4"]);
+
+    const cardFalta = page.locator('[data-caso-id="c-flt-2"]');
+    await expect(cardFalta).toHaveClass(/is-missing/);
+    await expect(cardFalta).toContainText("Información incompleta");
+    await expect(cardFalta).toContainText("Falta hora según el perfil del defensor.");
+
+    // El menú Enviar en lote solo cuenta 1 elegible (c-flt-1): excluye falta_info (c-flt-2) y duplicado (c-flt-4)
+    const trigger = page.locator(".masivo-batch-send-trigger");
+    await expect(trigger.locator(".masivo-batch-count")).toHaveText("1");
+
+    // Pestaña Falta información actúa como filtro de solo los casos falta_info
+    await tabFaltaInfo.click();
+    await expect(tarjetas).toHaveCount(1);
+    await expect(page.locator(".masivo-case-num")).toHaveText(["Caso #2"]);
+    await expect(cardFalta).toBeVisible();
+
+    // Pestaña Duplicados actúa como filtro de posibles duplicados
+    await tabDuplicados.click();
+    await expect(tarjetas).toHaveCount(1);
+    await expect(page.locator(".masivo-case-num")).toHaveText(["Caso #4"]);
+
+    // Verificar en móvil 360x780 cero desbordamiento horizontal con las 4 subpestañas y filtro activo
+    await page.setViewportSize({ width: 360, height: 780 });
+    await tabPorRevisar.click();
+    await expect(tarjetas).toHaveCount(4);
+    const mobileOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth
+    );
+    expect(mobileOverflow).toBe(false);
+
     expect(errors).toEqual([]);
   });
 });

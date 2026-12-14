@@ -1468,7 +1468,7 @@
                     <strong>Automático:</strong> Aprende de tus decisiones reales en lotes y audiencias.
                   </div>
                   <div class="ia-mode-legend-item">
-                    <strong>Exigir:</strong> Fuerza a separar en «Falta información» si falta el campo.
+                    <strong>Exigir:</strong> Marca el caso en «Falta información» si falta el campo.
                   </div>
                   <div class="ia-mode-legend-item">
                     <strong>Opcional:</strong> Nunca frena el caso aunque venga vacío.

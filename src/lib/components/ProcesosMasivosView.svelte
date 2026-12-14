@@ -180,7 +180,12 @@
 
   let casosPorRevisar = $derived(
     (lote?.casos ?? [])
-      .filter((c) => c.estado === "por_revisar" || c.estado === "error")
+      .filter(
+        (c) =>
+          c.estado === "por_revisar" ||
+          c.estado === "falta_info" ||
+          c.estado === "error"
+      )
       .slice()
       .sort((a, b) => (a.indice ?? 0) - (b.indice ?? 0))
   );
@@ -234,7 +239,7 @@
   let mostrarBannerReevaluacion = $derived(
     !procesando &&
       (lote?.ediciones_desde_ultima_reevaluacion ?? 0) >= 3 &&
-      casosPorRevisar.length + casosFaltaInfo.length > 0
+      casosPorRevisar.length > 0
   );
 
   $effect(() => {
@@ -373,8 +378,6 @@
     if (!casoRef) return;
     if (casoRef.estado === "enviado") {
       subTab = "enviados";
-    } else if (casoRef.estado === "falta_info") {
-      subTab = "falta_info";
     } else {
       subTab = "por_revisar";
     }
@@ -709,7 +712,7 @@
         <RefreshCw size={14} />
         <span>
           Ya corregiste o comentaste <strong>{lote.ediciones_desde_ultima_reevaluacion}</strong> casos.
-          Puedes re-evaluar los {casosPorRevisar.length + casosFaltaInfo.length} pendientes con lo aprendido.
+          Puedes re-evaluar los {casosPorRevisar.length} pendientes con lo aprendido.
         </span>
       </div>
       <button
@@ -755,7 +758,9 @@
           onclick={() => (subTab = "falta_info")}
         >
           <span>Falta información</span>
-          <span class="tab-count">{casosFaltaInfo.length}</span>
+          <span class="tab-count {casosFaltaInfo.length > 0 ? 'is-warn' : ''}">
+            {casosFaltaInfo.length}
+          </span>
         </button>
         <button
           type="button"
