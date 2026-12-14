@@ -17,7 +17,7 @@ use tauri::Emitter;
 use tokio::sync::Semaphore;
 
 use crate::ai::{
-    extraer_datos_audiencia_con_contexto, preparar_contexto_extraccion_defensor,
+    extraer_datos_audiencia_con_contexto_y_fuente, preparar_contexto_extraccion_defensor,
     preorganizar_bloque_masivo_con_llm_con_settings, segmentar_texto_masivo_con_llm_con_settings,
     AiAudienciaOutput, AudienciaPreorganizada, ContextoExtraccionDefensor,
 };
@@ -1244,7 +1244,7 @@ fn normalizar_fecha_iso(raw: &str) -> String {
     normalizar_fecha_iso_con_referencia(raw, Local::now().date_naive())
 }
 
-fn normalizar_fecha_iso_con_referencia(raw: &str, hoy: NaiveDate) -> String {
+fn normalizar_fecha_iso_explicita(raw: &str) -> String {
     let raw_trim = raw.trim();
     if raw_trim.is_empty() {
         return String::new();
@@ -1293,14 +1293,23 @@ fn normalizar_fecha_iso_con_referencia(raw: &str, hoy: NaiveDate) -> String {
         }
     }
 
-    if let Some((_, iso)) = candidatos.into_iter().min_by_key(|(pos, _)| *pos) {
-        return iso;
+    candidatos
+        .into_iter()
+        .min_by_key(|(pos, _)| *pos)
+        .map(|(_, iso)| iso)
+        .unwrap_or_default()
+}
+
+fn normalizar_fecha_iso_con_referencia(raw: &str, hoy: NaiveDate) -> String {
+    let explicita = normalizar_fecha_iso_explicita(raw);
+    if !explicita.is_empty() {
+        return explicita;
     }
 
     if let Ok(re_sin_anio) = Regex::new(
         r"(?i)\b(0?[1-9]|[12]\d|3[01])\s+(?:de\s+)?(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)\b",
     ) {
-        if let Some(c) = re_sin_anio.captures(raw_trim) {
+        if let Some(c) = re_sin_anio.captures(raw.trim()) {
             let d: u32 = c[1].parse().unwrap_or(0);
             let m: u32 = mes_espanol_a_num(&c[2]).unwrap_or(0);
             let y = inferir_anio_sin_anio_en(m, hoy);
@@ -1353,16 +1362,26 @@ fn extraer_fecha_hora_orden_fallback(texto: &str) -> (String, String) {
 fn es_encabezado_fecha_seccion(linea: &str) -> bool {
     let t = linea.trim();
     let len = t.chars().count();
-    if !(6..=90).contains(&len) || t.contains('|') {
+    if !(6..=60).contains(&len) || t.contains('|') {
         return false;
     }
     if Regex::new(r"\d{10,}").ok().is_some_and(|re| re.is_match(t)) {
         return false;
     }
+    let norm = normalizar_texto_sin_tildes(t).to_lowercase();
+    let es_prosa_caso = [
+        "juzgado", "tribunal", "radicado", "cui", "nunc", "procesado", "audiencia", "juicio",
+        "acusacion", "preparatoria", "fracas", "realiz", "observacion", "delito", "seguimiento",
+        "relacion ", "informe ", "listado ",
+    ]
+    .iter()
+    .any(|kw| norm.contains(kw));
+    if es_prosa_caso {
+        return false;
+    }
     if !normalizar_fecha_iso(t).is_empty() {
         return true;
     }
-    let norm = normalizar_texto_sin_tildes(t).to_lowercase();
     let tiene_mes = [
         "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre",
         "setiembre", "octubre", "noviembre", "diciembre",
@@ -1384,6 +1403,57 @@ fn es_encabezado_tabla_linea(linea: &str) -> bool {
     es_encabezado_tabla_judicial(&celdas)
 }
 
+fn es_limite_seguro_entre_casos(linea: &str, previa_vacia: bool) -> bool {
+    let t = linea.trim();
+    if t.is_empty() || es_linea_tabla_pipes(t) || es_encabezado_fecha_seccion(t) {
+        return true;
+    }
+    if (3..=24).contains(&t.len())
+        && (t.chars().all(|c| c == '-') || t.chars().all(|c| c == '=') || t.chars().all(|c| c == '*'))
+    {
+        return true;
+    }
+    if Regex::new(r"^\d{1,3}[\.\)]\s+\S")
+        .ok()
+        .is_some_and(|re| re.is_match(t))
+    {
+        return true;
+    }
+    if previa_vacia && es_linea_inicio_caso_independiente(t) {
+        return true;
+    }
+    let norm = normalizar_texto_sin_tildes(t).to_lowercase();
+    Regex::new(r"^(?:radicado|cui|nunc|procesado|caso\s*#?\d|\d{10,}|j(?:\d{1,3}|pm)[a-z]{0,8}\b)")
+        .ok()
+        .is_some_and(|re| re.is_match(&norm))
+}
+
+fn construir_contexto_ventana(
+    encabezado_general: &str,
+    primera_linea_ventana: &str,
+    fecha_heredada: &str,
+    tabla_heredada: &str,
+) -> Option<String> {
+    let lt = primera_linea_ventana.trim();
+    let es_fecha_sec = es_encabezado_fecha_seccion(lt);
+    let es_tabla_hdr = es_encabezado_tabla_linea(lt);
+    let mut ctx_parts: Vec<String> = Vec::new();
+    if !encabezado_general.is_empty() {
+        ctx_parts.push(encabezado_general.to_string());
+    }
+    if !es_fecha_sec && !fecha_heredada.is_empty() {
+        ctx_parts.push(format!("Fecha de sección vigente: {}", fecha_heredada));
+    }
+    if es_linea_tabla_pipes(lt) && !es_tabla_hdr && !tabla_heredada.is_empty() {
+        ctx_parts.push(format!("Columnas de tabla vigentes: {}", tabla_heredada));
+    }
+    if ctx_parts.is_empty() {
+        None
+    } else {
+        Some(ctx_parts.join("\n"))
+    }
+}
+
 fn dividir_documento_en_ventanas_contextuales(
     texto: &str,
     max_chars: usize,
@@ -1395,6 +1465,8 @@ fn dividir_documento_en_ventanas_contextuales(
     }
     let max_c = max_chars.max(1200);
     let umbral_corte_fecha = (max_c * 60) / 100;
+    let umbral_retroceso = (max_c * 25) / 100;
+    let limite_duro_desborde = max_c + 2500;
 
     let mut general_lines: Vec<String> = Vec::new();
     let mut capturar_general = true;
@@ -1424,18 +1496,21 @@ fn dividir_documento_en_ventanas_contextuales(
     let mut cur_ctx: Option<String> = None;
     let mut ultimo_encabezado_fecha = String::new();
     let mut ultimo_encabezado_tabla = String::new();
+    // (indice en cur_lines, chars antes de ese indice, fecha vigente antes, tabla vigente antes)
+    let mut ultimo_corte_seguro: Option<(usize, usize, String, String)> = None;
+    let mut previa_vacia = true;
 
     for linea in trimmed.lines() {
         let lt = linea.trim();
         let line_len = linea.chars().count() + 1;
         let es_fecha_sec = es_encabezado_fecha_seccion(lt);
         let es_tabla_hdr = es_encabezado_tabla_linea(lt);
+        let es_seguro_aqui = es_limite_seguro_entre_casos(lt, previa_vacia);
 
-        let debe_cortar = !cur_lines.is_empty()
-            && (cur_chars + line_len > max_c
-                || (cur_chars >= umbral_corte_fecha && es_fecha_sec));
+        let excede_max = !cur_lines.is_empty() && cur_chars + line_len > max_c;
+        let corte_fecha_limpio = !cur_lines.is_empty() && cur_chars >= umbral_corte_fecha && es_fecha_sec;
 
-        if debe_cortar {
+        if corte_fecha_limpio || (excede_max && es_seguro_aqui) {
             let body = cur_lines.join("\n").trim().to_string();
             if !body.is_empty() {
                 ventanas.push(VentanaDocumento {
@@ -1445,22 +1520,69 @@ fn dividir_documento_en_ventanas_contextuales(
             }
             cur_lines.clear();
             cur_chars = 0;
+            ultimo_corte_seguro = None;
+            cur_ctx = construir_contexto_ventana(
+                &encabezado_general,
+                lt,
+                &ultimo_encabezado_fecha,
+                &ultimo_encabezado_tabla,
+            );
+        } else if excede_max {
+            // Evitar partir una audiencia narrativa multilínea por la mitad:
+            // retroceder al último límite seguro si deja una ventana razonable, o esperar hasta limite_duro_desborde.
+            let puede_retroceder = ultimo_corte_seguro.as_ref().is_some_and(|(idx, chars_pref, _, _)| {
+                *idx > 0 && *chars_pref >= umbral_retroceso && (cur_chars - *chars_pref + line_len) <= max_c
+            });
+            if puede_retroceder {
+                let (cut_idx, _, fecha_corte, tabla_corte) = ultimo_corte_seguro.take().unwrap();
+                let prefix = cur_lines[..cut_idx].join("\n").trim().to_string();
+                let carried: Vec<&str> = cur_lines[cut_idx..].to_vec();
+                if !prefix.is_empty() {
+                    ventanas.push(VentanaDocumento {
+                        texto: prefix,
+                        contexto_encabezados: cur_ctx.take(),
+                    });
+                }
+                let first_carried = carried
+                    .iter()
+                    .copied()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or(linea);
+                cur_ctx = construir_contexto_ventana(
+                    &encabezado_general,
+                    first_carried,
+                    &fecha_corte,
+                    &tabla_corte,
+                );
+                cur_lines = carried;
+                cur_chars = cur_lines.iter().map(|l| l.chars().count() + 1).sum();
+            } else if cur_chars + line_len > limite_duro_desborde {
+                let body = cur_lines.join("\n").trim().to_string();
+                if !body.is_empty() {
+                    ventanas.push(VentanaDocumento {
+                        texto: body,
+                        contexto_encabezados: cur_ctx.take(),
+                    });
+                }
+                cur_lines.clear();
+                cur_chars = 0;
+                ultimo_corte_seguro = None;
+                cur_ctx = construir_contexto_ventana(
+                    &encabezado_general,
+                    lt,
+                    &ultimo_encabezado_fecha,
+                    &ultimo_encabezado_tabla,
+                );
+            }
+        }
 
-            let mut ctx_parts: Vec<String> = Vec::new();
-            if !encabezado_general.is_empty() {
-                ctx_parts.push(encabezado_general.clone());
-            }
-            if !es_fecha_sec && !ultimo_encabezado_fecha.is_empty() {
-                ctx_parts.push(format!("Fecha de sección vigente: {}", ultimo_encabezado_fecha));
-            }
-            if es_linea_tabla_pipes(lt) && !es_tabla_hdr && !ultimo_encabezado_tabla.is_empty() {
-                ctx_parts.push(format!("Columnas de tabla vigentes: {}", ultimo_encabezado_tabla));
-            }
-            cur_ctx = if ctx_parts.is_empty() {
-                None
-            } else {
-                Some(ctx_parts.join("\n"))
-            };
+        if !cur_lines.is_empty() && es_seguro_aqui {
+            ultimo_corte_seguro = Some((
+                cur_lines.len(),
+                cur_chars,
+                ultimo_encabezado_fecha.clone(),
+                ultimo_encabezado_tabla.clone(),
+            ));
         }
 
         cur_lines.push(linea);
@@ -1471,6 +1593,7 @@ fn dividir_documento_en_ventanas_contextuales(
         if es_tabla_hdr {
             ultimo_encabezado_tabla = lt.to_string();
         }
+        previa_vacia = lt.is_empty();
     }
 
     let ultimo = cur_lines.join("\n").trim().to_string();
@@ -1583,11 +1706,275 @@ fn texto_tiene_cui_alucinado(
         .any(|r| r.len() >= 10 && !radicado_valido_en_ventana(&r, cuis_ventana, lineas_digitos))
 }
 
+fn extraer_fecha_desde_contexto(contexto: Option<&str>) -> Option<String> {
+    contexto.and_then(|ctx| {
+        ctx.lines().find_map(|l| {
+            l.trim()
+                .strip_prefix("Fecha de sección vigente:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    })
+}
+
+fn extraer_columnas_desde_contexto(contexto: Option<&str>) -> Option<String> {
+    contexto.and_then(|ctx| {
+        ctx.lines().find_map(|l| {
+            l.trim()
+                .strip_prefix("Columnas de tabla vigentes:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    })
+}
+
+fn extraer_anio_desde_contexto(contexto: Option<&str>) -> Option<String> {
+    let ctx = contexto?;
+    Regex::new(r"\b(20\d{2})\b")
+        .ok()
+        .and_then(|re| re.find(ctx))
+        .map(|m| m.as_str().to_string())
+}
+
+fn texto_respaldo_con_contexto(ventana: &VentanaDocumento) -> String {
+    let mut partes: Vec<String> = Vec::new();
+    let primera_no_vacia = ventana
+        .texto
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    let fecha_ctx = extraer_fecha_desde_contexto(ventana.contexto_encabezados.as_deref());
+    let cols_ctx = extraer_columnas_desde_contexto(ventana.contexto_encabezados.as_deref());
+
+    if let Some(f) = fecha_ctx {
+        if !es_encabezado_fecha_seccion(primera_no_vacia) {
+            partes.push(f);
+        }
+    } else if let Some(anio) = extraer_anio_desde_contexto(ventana.contexto_encabezados.as_deref()) {
+        partes.push(format!("Año documento: {}", anio));
+    }
+    if let Some(cols) = cols_ctx {
+        if es_linea_tabla_pipes(primera_no_vacia) && !es_encabezado_tabla_linea(primera_no_vacia) {
+            partes.push(cols);
+        }
+    }
+    partes.push(ventana.texto.clone());
+    partes.join("\n")
+}
+
+fn enriquecer_fragmento_con_contexto(
+    frag: &str,
+    fecha_vigente: Option<&str>,
+    contexto: Option<&str>,
+) -> String {
+    let t = frag.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let principal = recortar_antes_de_observacion(t);
+    let tiene_fecha_en_frag = !normalizar_fecha_iso_explicita(principal).is_empty();
+    let fecha_pref = fecha_vigente
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| extraer_fecha_desde_contexto(contexto));
+
+    if !tiene_fecha_en_frag {
+        if let Some(f) = fecha_pref {
+            let f_norm = normalizar_texto_sin_tildes(&f).to_lowercase();
+            let t_norm = normalizar_texto_sin_tildes(t).to_lowercase();
+            if !t_norm.contains(&f_norm) {
+                return format!("Fecha: {} | {}", f, t);
+            }
+        } else if let Some(anio) = extraer_anio_desde_contexto(contexto) {
+            if !Regex::new(r"\b20\d{2}\b").ok().is_some_and(|re| re.is_match(t)) {
+                return format!("Año: {} | {}", anio, t);
+            }
+        }
+    }
+    t.to_string()
+}
+
+fn segmentar_ventana_determinista_con_fechas(ventana: &VentanaDocumento) -> Vec<String> {
+    let ctx_fecha_inicial = extraer_fecha_desde_contexto(ventana.contexto_encabezados.as_deref());
+    let cols_ctx = extraer_columnas_desde_contexto(ventana.contexto_encabezados.as_deref());
+
+    // Agrupar líneas por encabezado de fecha de sección para que cada tabla/bloque herede su fecha exacta
+    let mut bloques: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    let mut fecha_actual = ctx_fecha_inicial.clone();
+    let mut cur_lines: Vec<String> = Vec::new();
+
+    for linea in ventana.texto.lines() {
+        let lt = linea.trim();
+        if es_encabezado_fecha_seccion(lt) {
+            if !cur_lines.is_empty() {
+                bloques.push((fecha_actual.clone(), std::mem::take(&mut cur_lines)));
+            }
+            fecha_actual = Some(lt.to_string());
+        } else {
+            cur_lines.push(linea.to_string());
+        }
+    }
+    if !cur_lines.is_empty() {
+        bloques.push((fecha_actual, cur_lines));
+    }
+
+    let mut salida = Vec::new();
+    for (fecha_sec, mut lineas) in bloques {
+        if let Some(ref cols) = cols_ctx {
+            let primera = lineas.iter().find(|l| !l.trim().is_empty()).map(String::as_str).unwrap_or("");
+            if es_linea_tabla_pipes(primera) && !es_encabezado_tabla_linea(primera) {
+                lineas.insert(0, cols.clone());
+            }
+        }
+        let sub_txt = lineas.join("\n");
+        for seg in segmentar_casos_determinista(&sub_txt) {
+            if es_fila_resumen_sin_audiencia(&seg) {
+                continue;
+            }
+            let enriquecido = enriquecer_fragmento_con_contexto(
+                &seg,
+                fecha_sec.as_deref(),
+                ventana.contexto_encabezados.as_deref(),
+            );
+            if enriquecido.chars().count() >= 16 {
+                salida.push(enriquecido);
+            }
+        }
+    }
+    salida
+}
+
+fn tokens_significativos_comparacion(texto: &str) -> BTreeSet<String> {
+    let norm = normalizar_texto_sin_tildes(texto).to_lowercase();
+    norm.split_whitespace()
+        .filter(|w| w.chars().count() >= 4)
+        .filter(|w| {
+            !matches!(
+                *w,
+                "dentro"
+                    | "radicado"
+                    | "fecha"
+                    | "ante"
+                    | "juzgado"
+                    | "despacho"
+                    | "hora"
+                    | "llevo"
+                    | "cabo"
+                    | "audiencia"
+                    | "cual"
+                    | "realizada"
+                    | "como"
+                    | "observacion"
+                    | "proceso"
+                    | "delito"
+                    | "estado"
+                    | "para"
+            )
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn cuis_largos_de_texto(texto: &str) -> Vec<String> {
+    extraer_numeros_radicado(texto)
+        .into_iter()
+        .filter(|r| r.len() >= 10)
+        .collect()
+}
+
+fn comparten_cui_largo(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|ca| {
+        b.iter()
+            .any(|cb| equiv_cui(ca, cb) || ca.contains(cb) || cb.contains(ca))
+    })
+}
+
+fn buscar_segmento_fuente_para_item<'a>(
+    item: &AudienciaPreorganizada,
+    segs_ventana: &'a [String],
+    hoy: NaiveDate,
+) -> Option<&'a str> {
+    let cuis_item = cuis_largos_de_texto(&format!("{} {}", item.texto_normalizado, item.fuente_literal));
+    let fecha_item = {
+        let f = normalizar_fecha_iso_con_referencia(&item.fecha_orden, hoy);
+        if f.is_empty() {
+            normalizar_fecha_iso_con_referencia(
+                recortar_antes_de_observacion(&item.texto_normalizado),
+                hoy,
+            )
+        } else {
+            f
+        }
+    };
+
+    if !cuis_item.is_empty() {
+        // Primero preferir segmento que coincida en CUI y fecha
+        if !fecha_item.is_empty() {
+            if let Some(m) = segs_ventana.iter().find(|seg| {
+                let cuis_seg = cuis_largos_de_texto(seg);
+                let f_seg = normalizar_fecha_iso_con_referencia(recortar_antes_de_observacion(seg), hoy);
+                comparten_cui_largo(&cuis_item, &cuis_seg) && f_seg == fecha_item
+            }) {
+                return Some(m.as_str());
+            }
+        }
+        if let Some(m) = segs_ventana
+            .iter()
+            .find(|seg| comparten_cui_largo(&cuis_item, &cuis_largos_de_texto(seg)))
+        {
+            return Some(m.as_str());
+        }
+    }
+
+    let toks_item = tokens_significativos_comparacion(&item.texto_normalizado);
+    if toks_item.len() < 2 {
+        return None;
+    }
+    segs_ventana
+        .iter()
+        .filter_map(|seg| {
+            let toks_seg = tokens_significativos_comparacion(seg);
+            let comun = toks_item.intersection(&toks_seg).count();
+            if comun >= 2 {
+                Some((comun, seg.as_str()))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(c, _)| *c)
+        .map(|(_, s)| s)
+}
+
+fn fuente_contradice_narracion(texto_norm: &str, fuente_lit: &str) -> bool {
+    let p_norm = recortar_antes_de_observacion(texto_norm);
+    let p_fuente = recortar_antes_de_observacion(fuente_lit);
+    let f_norm = normalizar_fecha_iso_explicita(p_norm);
+    let f_fuente = normalizar_fecha_iso_explicita(p_fuente);
+    if !f_norm.is_empty() && !f_fuente.is_empty() && f_norm != f_fuente {
+        return true;
+    }
+    let h_norm = normalizar_hora_24(p_norm);
+    let h_fuente = normalizar_hora_24(p_fuente);
+    if !h_norm.is_empty() && !h_fuente.is_empty() && h_norm != h_fuente {
+        return true;
+    }
+    if p_fuente.to_lowercase().contains("por fijar") && !h_norm.is_empty() {
+        return true;
+    }
+    false
+}
+
 fn validar_y_sanear_preorganizadas(
     items: Vec<AudienciaPreorganizada>,
-    texto_ventana: &str,
+    ventana: &VentanaDocumento,
+    hoy: NaiveDate,
 ) -> Vec<AudienciaPreorganizada> {
-    let (cuis_ventana, lineas_digitos) = construir_lineas_digitos_ventana(texto_ventana);
+    let (cuis_ventana, lineas_digitos) = construir_lineas_digitos_ventana(&ventana.texto);
+    let segs_ventana = segmentar_ventana_determinista_con_fechas(ventana);
+    let toks_ventana = tokens_significativos_comparacion(&ventana.texto);
     let mut salida = Vec::with_capacity(items.len());
 
     for mut item in items {
@@ -1599,6 +1986,30 @@ fn validar_y_sanear_preorganizadas(
         if es_fila_resumen_sin_audiencia(&item.texto_normalizado) {
             continue;
         }
+
+        let seg_real = buscar_segmento_fuente_para_item(&item, &segs_ventana, hoy);
+        let fuente_invalida_o_vacia = item.fuente_literal.chars().count() < 16
+            || texto_tiene_cui_alucinado(&item.fuente_literal, &cuis_ventana, &lineas_digitos)
+            || tokens_significativos_comparacion(&item.fuente_literal)
+                .intersection(&toks_ventana)
+                .count()
+                == 0;
+        if fuente_invalida_o_vacia {
+            if let Some(seg) = seg_real {
+                item.fuente_literal = seg.to_string();
+            }
+        } else if let Some(seg) = seg_real {
+            // Si la fuente literal no incluye fecha pero el segmento de su sección sí trae Fecha:, conservarla
+            if normalizar_fecha_iso_explicita(recortar_antes_de_observacion(&item.fuente_literal))
+                .is_empty()
+                && !normalizar_fecha_iso_explicita(recortar_antes_de_observacion(seg)).is_empty()
+            {
+                if let Some(pref_fecha) = seg.split('|').next().map(str::trim).filter(|p| p.starts_with("Fecha:")) {
+                    item.fuente_literal = format!("{} | {}", pref_fecha, item.fuente_literal);
+                }
+            }
+        }
+
         if texto_tiene_cui_alucinado(&item.texto_normalizado, &cuis_ventana, &lineas_digitos) {
             if item.fuente_literal.chars().count() >= 16
                 && !texto_tiene_cui_alucinado(&item.fuente_literal, &cuis_ventana, &lineas_digitos)
@@ -1607,11 +2018,77 @@ fn validar_y_sanear_preorganizadas(
             } else {
                 continue;
             }
+        } else if item.fuente_literal.chars().count() >= 16
+            && !texto_tiene_cui_alucinado(&item.fuente_literal, &cuis_ventana, &lineas_digitos)
+            && fuente_contradice_narracion(&item.texto_normalizado, &item.fuente_literal)
+        {
+            // Impedir que Etapa 1 modifique fechas u horas frente al documento real
+            item.texto_normalizado = item.fuente_literal.clone();
         }
+
         salida.push(normalizar_fecha_hora_item(item));
     }
 
     salida
+}
+
+fn recuperar_audiencias_omitidas_de_ventana(
+    mut items: Vec<AudienciaPreorganizada>,
+    ventana: &VentanaDocumento,
+    hoy: NaiveDate,
+) -> Vec<AudienciaPreorganizada> {
+    let segs_ventana = segmentar_ventana_determinista_con_fechas(ventana);
+    let mut usados = vec![false; items.len()];
+    let mut recuperados = Vec::new();
+
+    for seg in &segs_ventana {
+        if es_fila_resumen_sin_audiencia(seg) {
+            continue;
+        }
+        let cuis_seg = cuis_largos_de_texto(seg);
+        if cuis_seg.is_empty() {
+            continue;
+        }
+        let fecha_seg = normalizar_fecha_iso_con_referencia(recortar_antes_de_observacion(seg), hoy);
+
+        // Emparejamiento 1-a-1: primero CUI + fecha (si disponible), luego solo CUI no usado
+        let mut match_idx = if !fecha_seg.is_empty() {
+            items.iter().enumerate().position(|(k, it)| {
+                !usados[k]
+                    && (it.fecha_orden == fecha_seg || it.fecha_orden.is_empty())
+                    && comparten_cui_largo(
+                        &cuis_seg,
+                        &cuis_largos_de_texto(&format!("{} {}", it.texto_normalizado, it.fuente_literal)),
+                    )
+            })
+        } else {
+            None
+        };
+        if match_idx.is_none() {
+            match_idx = items.iter().enumerate().position(|(k, it)| {
+                !usados[k]
+                    && comparten_cui_largo(
+                        &cuis_seg,
+                        &cuis_largos_de_texto(&format!("{} {}", it.texto_normalizado, it.fuente_literal)),
+                    )
+            });
+        }
+
+        if let Some(k) = match_idx {
+            usados[k] = true;
+        } else if es_linea_tabla_pipes(seg) || seg.chars().count() >= 35 {
+            let h_seg = normalizar_hora_24(recortar_antes_de_observacion(seg));
+            recuperados.push(normalizar_fecha_hora_item(AudienciaPreorganizada {
+                fecha_orden: fecha_seg,
+                hora_orden: h_seg,
+                texto_normalizado: seg.clone(),
+                fuente_literal: seg.clone(),
+            }));
+        }
+    }
+
+    items.extend(recuperados);
+    items
 }
 
 fn tiene_senales_audiencias_reales(texto: &str) -> bool {
@@ -1757,13 +2234,30 @@ pub async fn preorganizar_y_segmentar_casos_con_settings(
             let Ok(_permit) = sem_c.acquire().await else {
                 return;
             };
+            let hoy = Local::now().date_naive();
             let mut items = match preorganizar_ventana_con_backoff(&ventana, &cfg_c).await {
-                Ok(raw) => validar_y_sanear_preorganizadas(raw, &ventana.texto),
+                Ok(raw) => validar_y_sanear_preorganizadas(raw, &ventana, hoy),
                 Err(_) => Vec::new(),
             };
             if items.is_empty() && tiene_senales_audiencias_reales(&ventana.texto) {
-                items = segmentar_casos_hibrido_con_settings(&ventana.texto, Some(&cfg_c))
-                    .await
+                let mut segs_ctx = segmentar_ventana_determinista_con_fechas(&ventana);
+                if segs_ctx.is_empty() {
+                    let texto_respaldo = texto_respaldo_con_contexto(&ventana);
+                    let fecha_ctx = extraer_fecha_desde_contexto(ventana.contexto_encabezados.as_deref());
+                    segs_ctx = segmentar_casos_hibrido_con_settings(&texto_respaldo, Some(&cfg_c))
+                        .await
+                        .into_iter()
+                        .filter(|s| !es_fila_resumen_sin_audiencia(s))
+                        .map(|frag| {
+                            enriquecer_fragmento_con_contexto(
+                                &frag,
+                                fecha_ctx.as_deref(),
+                                ventana.contexto_encabezados.as_deref(),
+                            )
+                        })
+                        .collect();
+                }
+                items = segs_ctx
                     .into_iter()
                     .filter(|s| !es_fila_resumen_sin_audiencia(s))
                     .map(|frag| {
@@ -1771,11 +2265,13 @@ pub async fn preorganizar_y_segmentar_casos_con_settings(
                         AudienciaPreorganizada {
                             fecha_orden: f,
                             hora_orden: h,
-                            texto_normalizado: frag,
-                            fuente_literal: String::new(),
+                            texto_normalizado: frag.clone(),
+                            fuente_literal: frag,
                         }
                     })
                     .collect();
+            } else if !items.is_empty() {
+                items = recuperar_audiencias_omitidas_de_ventana(items, &ventana, hoy);
             }
             {
                 let mut g = res_c.lock().await;
@@ -1872,11 +2368,21 @@ fn es_error_reintentable(err: &str) -> bool {
         || l.contains("reset")
 }
 
-async fn extraer_con_backoff(texto: &str, ctx: &ContextoExtraccionDefensor) -> Result<AiAudienciaOutput, String> {
+async fn extraer_con_backoff_con_fuente(
+    texto_extraccion: &str,
+    texto_verificacion: Option<&str>,
+    ctx: &ContextoExtraccionDefensor,
+) -> Result<AiAudienciaOutput, String> {
     let delays_ms = [1000_u64, 2500_u64, 5000_u64];
     let mut intento = 0usize;
     loop {
-        match extraer_datos_audiencia_con_contexto(texto, ctx).await {
+        match extraer_datos_audiencia_con_contexto_y_fuente(
+            texto_extraccion,
+            texto_verificacion,
+            ctx,
+        )
+        .await
+        {
             Ok(res) => return Ok(res),
             Err(e) if intento < delays_ms.len() && es_error_reintentable(&e) => {
                 tokio::time::sleep(Duration::from_millis(delays_ms[intento])).await;
@@ -1885,6 +2391,23 @@ async fn extraer_con_backoff(texto: &str, ctx: &ContextoExtraccionDefensor) -> R
             Err(e) => return Err(e),
         }
     }
+}
+
+#[allow(dead_code)]
+async fn extraer_con_backoff(
+    texto: &str,
+    ctx: &ContextoExtraccionDefensor,
+) -> Result<AiAudienciaOutput, String> {
+    extraer_con_backoff_con_fuente(texto, None, ctx).await
+}
+
+fn texto_fuente_autentica(c: &CasoMasivo) -> String {
+    c.fuente_documento
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&c.texto_original)
+        .to_string()
 }
 
 fn banda_desde_porcentaje(pct: u8, verificado_100: bool) -> String {
@@ -2395,16 +2918,21 @@ async fn ejecutar_workers_interno(
         let app_c = app.cloned();
         let ruta_lote_c = ruta_lote_arc.clone();
 
-        let texto_caso = {
+        let (texto_caso, fuente_verif) = {
             let guard = lote_c.lock().await;
-            guard.casos[idx].texto_original.clone()
+            let caso_ref = &guard.casos[idx];
+            (
+                caso_ref.texto_original.clone(),
+                caso_ref.fuente_documento.clone(),
+            )
         };
 
         handles.push(tokio::spawn(async move {
             let Ok(_permit) = sem_c.acquire().await else {
                 return;
             };
-            let resultado = extraer_con_backoff(&texto_caso, &ctx_c).await;
+            let resultado =
+                extraer_con_backoff_con_fuente(&texto_caso, fuente_verif.as_deref(), &ctx_c).await;
             let evento = {
                 let mut g = lote_c.lock().await;
                 if let Some(caso) = g.casos.get_mut(idx) {
@@ -2567,7 +3095,7 @@ fn enviar_caso_masivo_interno(
             Some(lote.defensor.clone())
         };
         (
-            c.texto_original.clone(),
+            texto_fuente_autentica(c),
             pred_base,
             c.raw_llm.clone(),
             c.reglas_inyectadas.clone(),
@@ -2708,7 +3236,7 @@ fn rechazar_caso_masivo_interno(
     let (texto, pred, pred_loc, def_opt) = {
         let c = &lote.casos[idx];
         (
-            c.texto_original.clone(),
+            texto_fuente_autentica(c),
             c.prediccion.clone().unwrap_or_default(),
             c.prediccion_local.clone(),
             if lote.defensor.trim().is_empty() {
@@ -2792,7 +3320,7 @@ fn confirmar_duplicado_caso_en(
     let (texto, pred_opt, def_opt) = {
         let c = &lote.casos[idx];
         (
-            c.texto_original.clone(),
+            texto_fuente_autentica(c),
             c.prediccion.clone(),
             if lote.defensor.trim().is_empty() {
                 None
@@ -2910,7 +3438,7 @@ fn editar_recien_enviado_masivo_interno(
     let (texto_caso, pred_ant, _raw_llm, reglas_iny, _heur_apl, pred_loc, def_opt) = {
         let c = &lote.casos[idx];
         (
-            c.texto_original.clone(),
+            texto_fuente_autentica(c),
             c.prediccion.clone().unwrap_or_else(|| datos_finales.clone()),
             c.raw_llm.clone(),
             c.reglas_inyectadas.clone(),
@@ -5004,11 +5532,16 @@ mod tests {
 
     #[test]
     fn test_validar_preorganizadas_filtra_resumen_y_protege_cui() {
-        let ventana = "\
+        let ventana_txt = "\
 Miércoles 18 de Noviembre de 2026
 Total de Audiencias Agendadas | 38 | 100.0%
 9:00 AM | J2PCA | 20001-60-01086-2024-00398 | ALVARO JOSE REALES | Juicio Oral | No Realizada (Juez)
 9:30 AM | JPMSA | 20011-60-01232-2023-00562 | CANUTO ROCHA | Sentencia | Realizada";
+        let ventana = VentanaDocumento {
+            texto: ventana_txt.to_string(),
+            contexto_encabezados: None,
+        };
+        let hoy = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
 
         let items = vec![
             AudienciaPreorganizada {
@@ -5031,7 +5564,7 @@ Total de Audiencias Agendadas | 38 | 100.0%
             },
         ];
 
-        let saneados = validar_y_sanear_preorganizadas(items, ventana);
+        let saneados = validar_y_sanear_preorganizadas(items, &ventana, hoy);
         assert_eq!(saneados.len(), 2, "Debe descartar el resumen y conservar las 2 audiencias");
         assert!(saneados[0].texto_normalizado.contains("J2PCA"));
         assert!(saneados[0].texto_normalizado.contains("20001-60-01086-2024-00398"));
@@ -5144,9 +5677,13 @@ Total de Audiencias Agendadas | 38 | 100.0%
 
         for idx in [0usize, lote.casos.len() / 2, lote.casos.len() - 1] {
             let c = &lote.casos[idx];
-            let out = extraer_con_backoff(&c.texto_original, &ctx)
-                .await
-                .expect("Etapa 2 muestra");
+            let out = extraer_con_backoff_con_fuente(
+                &c.texto_original,
+                c.fuente_documento.as_deref(),
+                &ctx,
+            )
+            .await
+            .expect("Etapa 2 muestra");
             println!(
                 "  [ETAPA 2 #{:02}] fecha='{}' hora='{}:{}' juz='{}' real='{}' mot='{}' conf={:.2}",
                 idx + 1,
@@ -5407,5 +5944,145 @@ Total de Audiencias Agendadas | 38 | 100.0%
             normalizar_fecha_iso_con_referencia("20 de mayo", jun),
             "2027-05-20"
         );
+    }
+
+    #[test]
+    fn test_dividir_ventanas_no_parte_audiencia_narrativa_multilinea() {
+        let mut doc = String::new();
+        for i in 1..=10 {
+            doc.push_str(&format!(
+                "Radicado: 20001-60-01086-2024-{:05} Procesado Caso{}\n\
+                 Juzgado {} Penal del Circuito, fecha {:02}/11/2026 a las 09:00 AM.\n\
+                 Se instaló juicio oral y como observación se dejó constancia de {} testigos y nueva fecha.\n\n",
+                i,
+                i,
+                i,
+                i,
+                "amplio detalle procesal continuo ".repeat(8)
+            ));
+        }
+
+        let ventanas = dividir_documento_en_ventanas_contextuales(&doc, 1300);
+        assert!(ventanas.len() >= 2, "Debe dividirse en múltiples ventanas");
+        for (idx, v) in ventanas.iter().enumerate() {
+            let abre_con_obs = v
+                .texto
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .is_some_and(|l| l.trim().starts_with("Se instaló") || l.trim().starts_with("Juzgado"));
+            assert!(
+                !abre_con_obs,
+                "La ventana {} no debe arrancar con líneas huérfanas de mitad de audiencia: {}",
+                idx,
+                v.texto.lines().next().unwrap_or("")
+            );
+            let n_rads = v.texto.matches("Radicado:").count();
+            let n_obs = v.texto.matches("Se instaló juicio oral").count();
+            assert_eq!(
+                n_rads, n_obs,
+                "Ventana {} partió una audiencia multilínea ({} radicados vs {} observaciones)",
+                idx, n_rads, n_obs
+            );
+        }
+    }
+
+    #[test]
+    fn test_respaldo_conserva_encabezados_heredados() {
+        let ventana = VentanaDocumento {
+            texto: "\
+9:00 AM | J2PCA | 20001-60-01086-2024-00398 | PROCESADO UNO | Juicio Oral | No Realizada (Juez)
+9:30 AM | JPMSA | 20011-60-01232-2023-00562 | PROCESADO DOS | Sentencia | Realizada"
+                .to_string(),
+            contexto_encabezados: Some(
+                "RELACIÓN CRONOLÓGICA 2026\n\
+                 Fecha de sección vigente: Miércoles 18 de Noviembre de 2026\n\
+                 Columnas de tabla vigentes: Hora | Despacho Judicial | Radicado | Procesado | Audiencia | Estado"
+                    .to_string(),
+            ),
+        };
+
+        let segs = segmentar_ventana_determinista_con_fechas(&ventana);
+        assert_eq!(segs.len(), 2, "Debe recuperar ambas filas de la tabla heredada");
+        assert!(segs[0].contains("Miércoles 18 de Noviembre de 2026"));
+        assert!(segs[0].contains("Despacho Judicial:"));
+        assert!(segs[1].contains("20011-60-01232-2023-00562"));
+    }
+
+    #[test]
+    fn test_recuperar_audiencias_omitidas_cuando_llm_salta_o_corrompe_caso() {
+        let ventana = VentanaDocumento {
+            texto: "\
+Miércoles 18 de Noviembre de 2026
+Hora | Despacho Judicial | Radicado | Procesado | Audiencia | Estado
+9:00 AM | J2PCA | 20001-60-01086-2024-00398 | PROCESADO UNO | Juicio Oral | No Realizada (Juez)
+9:30 AM | JPMSA | 20011-60-01232-2023-00562 | PROCESADO DOS | Sentencia | Realizada
+10:00 AM | J1PCA | 20001-60-01074-2023-01339 | PROCESADO TRES | Acusación | Realizada"
+                .to_string(),
+            contexto_encabezados: None,
+        };
+        let hoy = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        // Simula que el LLM cubrió la primera y corrompió/omitió las otras dos
+        let parcial = vec![AudienciaPreorganizada {
+            fecha_orden: "2026-11-18".into(),
+            hora_orden: "09:00".into(),
+            texto_normalizado: "Dentro del radicado 20001-60-01086-2024-00398 PROCESADO UNO, con fecha 18 de noviembre de 2026, ante el J2PCA, a las 9:00 a.m., audiencia de juicio oral, no realizada.".into(),
+            fuente_literal: "Miércoles 18 de Noviembre de 2026 | 9:00 AM | J2PCA | 20001-60-01086-2024-00398 | PROCESADO UNO".into(),
+        }];
+
+        let saneado = validar_y_sanear_preorganizadas(parcial, &ventana, hoy);
+        let completo = recuperar_audiencias_omitidas_de_ventana(saneado, &ventana, hoy);
+        assert_eq!(
+            completo.len(),
+            3,
+            "Debe recuperar las 2 audiencias faltantes sin duplicar la primera"
+        );
+        let unido = completo
+            .iter()
+            .map(|c| c.texto_normalizado.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(unido.contains("20011-60-01232-2023-00562"));
+        assert!(unido.contains("20001-60-01074-2023-01339"));
+    }
+
+    #[test]
+    fn test_fuente_documento_anclada_y_verifica_contradiccion_fecha_hora() {
+        let ventana = VentanaDocumento {
+            texto: "\
+Miércoles 18 de Noviembre de 2026
+Hora | Despacho Judicial | Radicado | Procesado | Audiencia | Estado
+9:00 AM | J2PCA | 20001-60-01086-2024-00398 | PROCESADO UNO | Juicio Oral | Realizada"
+                .to_string(),
+            contexto_encabezados: None,
+        };
+        let hoy = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        // Etapa 1 cambió erróneamente fecha (19 en lugar de 18) y hora (14:00 en lugar de 9:00 AM),
+        // y dejó fuente_literal vacía -> debe anclarse a ventana y revertir a fuente real
+        let alterado = vec![AudienciaPreorganizada {
+            fecha_orden: "2026-11-19".into(),
+            hora_orden: "14:00".into(),
+            texto_normalizado: "Dentro del radicado 20001-60-01086-2024-00398 PROCESADO UNO, con fecha 19/11/2026, ante el J2PCA, a las 14:00, audiencia de juicio oral, realizada.".into(),
+            fuente_literal: String::new(),
+        }];
+
+        let saneados = validar_y_sanear_preorganizadas(alterado, &ventana, hoy);
+        assert_eq!(saneados.len(), 1);
+        assert!(
+            saneados[0].fuente_literal.contains("20001-60-01086-2024-00398")
+                && saneados[0].fuente_literal.contains("18 de Noviembre de 2026"),
+            "Debe anclar fuente_literal al segmento real de ventana con su fecha"
+        );
+        assert!(
+            saneados[0].texto_normalizado.contains("18 de Noviembre de 2026")
+                && !saneados[0].texto_normalizado.contains("19/11/2026"),
+            "Si Etapa 1 contradice fecha/hora literal, debe revertir al extracto original"
+        );
+
+        let caso = CasoMasivo {
+            texto_original: "Narración de prueba".into(),
+            fuente_documento: Some("Extracto literal J2PCA".into()),
+            ..Default::default()
+        };
+        assert_eq!(texto_fuente_autentica(&caso), "Extracto literal J2PCA");
     }
 }

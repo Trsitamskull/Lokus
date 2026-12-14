@@ -4021,16 +4021,34 @@ pub async fn extraer_datos_audiencia_con_contexto(
     texto: &str,
     ctx: &ContextoExtraccionDefensor,
 ) -> Result<AiAudienciaOutput, String> {
-    if texto.trim().is_empty() {
+    extraer_datos_audiencia_con_contexto_y_fuente(texto, None, ctx).await
+}
+
+pub async fn extraer_datos_audiencia_con_contexto_y_fuente(
+    texto_extraccion: &str,
+    texto_verificacion: Option<&str>,
+    ctx: &ContextoExtraccionDefensor,
+) -> Result<AiAudienciaOutput, String> {
+    if texto_extraccion.trim().is_empty() {
         return Err("Ingresa el texto de la audiencia para procesar.".to_string());
     }
 
+    let texto_ref = texto_verificacion
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(texto_extraccion);
+
     let current_year = Local::now().year();
-    let texto_pre = expandir_abreviaciones_y_compacto(texto, current_year);
+    let texto_pre = expandir_abreviaciones_y_compacto(texto_extraccion, current_year);
+    let texto_ref_pre = if std::ptr::eq(texto_ref, texto_extraccion) || texto_ref == texto_extraccion {
+        texto_pre.clone()
+    } else {
+        expandir_abreviaciones_y_compacto(texto_ref, current_year)
+    };
     let def_ref = ctx.defensor.as_deref();
     let (contexto_aprendizaje, reglas_inyectadas, ejemplos_inyectados) =
         formatear_contexto_prompt_con_detalle_para_defensor(
-            texto,
+            texto_ref,
             ctx.memoria_base,
             &ctx.memoria_local,
             Some(&ctx.modelo_actual),
@@ -4038,7 +4056,7 @@ pub async fn extraer_datos_audiencia_con_contexto(
         );
 
     let candidatos = seleccionar_candidatos_prompt_con_base_para_defensor(
-        &texto_pre,
+        &texto_ref_pre,
         ctx.memoria_base,
         &ctx.memoria_local,
         &ctx.settings,
@@ -4046,7 +4064,7 @@ pub async fn extraer_datos_audiencia_con_contexto(
         def_ref,
     );
     let motor_pred = ctx.motor.predecir_con_base_para_defensor(
-        texto,
+        texto_ref,
         ctx.memoria_base,
         &ctx.memoria_local,
         &ctx.priors,
@@ -4073,7 +4091,7 @@ pub async fn extraer_datos_audiencia_con_contexto(
     .await?;
 
     let motivos_duda = detectar_motivos_autoverificacion(
-        texto,
+        texto_ref,
         &raw_json,
         &candidatos,
         &motor_pred,
@@ -4114,7 +4132,7 @@ pub async fn extraer_datos_audiencia_con_contexto(
     }
 
     Ok(arbitrar_salida_hibrida_con_base_catalogos_pred_y_autoverif(
-        texto,
+        texto_ref,
         &raw_json,
         ctx.memoria_base,
         &ctx.memoria_local,

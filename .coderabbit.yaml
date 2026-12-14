@@ -27,7 +27,7 @@ reviews:
         Backend en Rust 2021 + Tauri v2 para Lokus.
         - Todo comando Tauri en lib.rs debe devolver Result<T, String> con mensajes claros en español.
         - Prohibido usar .unwrap() en entradas de usuario, archivos Excel, rutas o respuestas de red.
-        - No exponer API keys (sk-, AIza) ni PII real en logs o errores.
+        - No exponer API keys (sk-, AIza) ni PII real en logs de producción, errores de app, exportaciones o pruebas de CI (las pruebas manuales locales #[ignore] sobre carpetas en .gitignore sí están autorizadas a usar datos reales e imprimir diagnósticos locales).
         - En excel.rs/models.rs respetar coordenadas inmutables de plantilla_audiencias.xlsx (B8 defensor, filas 11..=110 registros, fila 111 totales, columnas I..P motivos).
         - En ia/aprendizaje y masivo respetar el aislamiento por defensor y la invariante de confianza 100% (confianza_porcentaje == 100 <=> verificado_100 && banda_confianza == "verificado_100" && posible_duplicado.is_none()).
     - path: "src/**"
