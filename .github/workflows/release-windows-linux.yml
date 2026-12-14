@@ -10,7 +10,7 @@ on:
 
 concurrency:
   group: lokus-release-build
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -79,6 +79,9 @@ jobs:
 
       - name: Validate Android configurator script (--check)
         run: node scripts/configure-android.mjs --check
+
+      - name: Validate Fedora RPM repo builder script (--check)
+        run: node scripts/build-fedora-rpm-repo.mjs --check
 
       - name: Run Rust test suite
         run: cargo test --manifest-path src-tauri/Cargo.toml
@@ -211,3 +214,113 @@ jobs:
             src-tauri/target/release/Lokus.exe
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/msi/*.msi
+
+  publish-fedora-rpm-repo:
+    name: Publicar repositorio RPM para Fedora (GitHub Pages)
+    needs: build-tauri
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Descargar bundles Linux compilados
+        uses: actions/download-artifact@v7
+        with:
+          name: Lokus-Linux-bundles
+          path: dist-linux-bundles
+
+      - name: Instalar createrepo_c, rpm y gnupg2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y createrepo-c rpm gnupg2
+
+      - name: Configurar GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Recuperar paquetes previos de GitHub Pages
+        id: prev_repo
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p prev-rpm-repo
+          base="${BASE_URL%/}"
+          if [ -z "$base" ]; then
+            base="https://trsitamskull.github.io/Lokus"
+          fi
+          existing_version=""
+          http_code=$(curl -sS -L -o prev-manifest.json -w '%{http_code}' "$base/repo-manifest.json")
+          if [ "$http_code" = "404" ]; then
+            rm -f prev-manifest.json
+            echo "Primer despliegue RPM: no existe repo-manifest.json previo (HTTP 404)."
+          elif [ "$http_code" = "200" ]; then
+            existing_version=$(node -e '
+              const fs = require("fs");
+              const m = JSON.parse(fs.readFileSync("prev-manifest.json", "utf8"));
+              if (typeof m.version !== "string" || !m.version.trim()) {
+                throw new Error("repo-manifest.json inválido: falta version");
+              }
+              process.stdout.write(m.version.trim());
+            ')
+            prev_rpms_raw=$(node -e '
+              const fs = require("fs");
+              const m = JSON.parse(fs.readFileSync("prev-manifest.json", "utf8"));
+              if (!Array.isArray(m.rpms)) {
+                throw new Error("repo-manifest.json inválido: falta lista rpms");
+              }
+              for (const name of m.rpms.slice(0, 3)) {
+                if (typeof name !== "string" || !/^[A-Za-z0-9._-]+\.rpm$/.test(name)) {
+                  throw new Error(`Nombre de RPM inválido en repo-manifest.json: ${String(name)}`);
+                }
+                console.log(name);
+              }
+            ')
+            if [ -n "$prev_rpms_raw" ]; then
+              mapfile -t PREV_RPMS <<< "$prev_rpms_raw"
+              for rpm in "${PREV_RPMS[@]}"; do
+                curl -fsSL "$base/rpm/$rpm" -o "prev-rpm-repo/$rpm"
+              done
+            fi
+          else
+            echo "Error al consultar $base/repo-manifest.json (HTTP $http_code); se detiene para no pisar versiones ni provocar 404." >&2
+            exit 1
+          fi
+          echo "existing_version=$existing_version" >> "$GITHUB_OUTPUT"
+
+      - name: Construir repositorio DNF/RPM para Fedora
+        id: build_repo
+        env:
+          LOKUS_RPM_GPG_PRIVATE_KEY: ${{ secrets.LOKUS_RPM_GPG_PRIVATE_KEY }}
+          LOKUS_RPM_GPG_PASSPHRASE: ${{ secrets.LOKUS_RPM_GPG_PASSPHRASE }}
+        run: |
+          node scripts/build-fedora-rpm-repo.mjs \
+            --rpm-dir dist-linux-bundles \
+            --output-dir _site-rpm-repo \
+            --base-url "${{ steps.pages.outputs.base_url }}" \
+            --existing-rpm-dir prev-rpm-repo \
+            --existing-version "${{ steps.prev_repo.outputs.existing_version }}" \
+            --existing-manifest prev-manifest.json \
+            --skip-if-older
+
+      - name: Subir artefacto de GitHub Pages
+        if: steps.build_repo.outputs.skipped != 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site-rpm-repo
+
+      - name: Desplegar repositorio RPM en GitHub Pages
+        id: deployment
+        if: steps.build_repo.outputs.skipped != 'true'
+        uses: actions/deploy-pages@v4
