@@ -39,6 +39,63 @@ export function escaparHtml(texto) {
     .replace(/'/g, "&#39;");
 }
 
+export function normalizarNombreRpm(fileName) {
+  const limpio = String(fileName ?? "").trim();
+  if (!limpio) {
+    throw new Error("El nombre del archivo RPM no puede estar vacío.");
+  }
+  return limpio.replace(/\.rpm$/i, ".rpm");
+}
+
+function parsearSemverTriple(version) {
+  const raw = String(version ?? "")
+    .trim()
+    .replace(/^[vV]/, "")
+    .split("+")[0]
+    .trim();
+  if (!raw || raw.includes("-")) return null;
+  const parts = raw.split(".");
+  if (parts.length !== 3) return null;
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : NaN));
+  if (nums.some((n) => !Number.isSafeInteger(n))) return null;
+  return nums;
+}
+
+export function compararSemver(a, b) {
+  const va = parsearSemverTriple(a);
+  const vb = parsearSemverTriple(b);
+  if (!va || !vb) return null;
+  for (let i = 0; i < 3; i += 1) {
+    if (va[i] > vb[i]) return 1;
+    if (va[i] < vb[i]) return -1;
+  }
+  return 0;
+}
+
+function resolverRutaParaComparar(p) {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function esSubrutaOIgual(base, candidata) {
+  const rel = path.relative(base, candidata);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+export function validarRutasNoSolapadas(dirA, dirB, etiquetaA, etiquetaB) {
+  const realA = resolverRutaParaComparar(dirA);
+  const realB = resolverRutaParaComparar(dirB);
+  if (esSubrutaOIgual(realA, realB) || esSubrutaOIgual(realB, realA)) {
+    throw new Error(
+      `${etiquetaA} (${realA}) y ${etiquetaB} (${realB}) no pueden ser iguales ni contenerse mutuamente.`
+    );
+  }
+}
+
 export function renderRepoFile({ baseUrl, gpgEnabled }) {
   const cleanBaseUrl = normalizarBaseUrl(baseUrl);
   const gpgFlag = gpgEnabled ? "1" : "0";
@@ -236,11 +293,38 @@ export function buildFedoraRpmRepo({
   outputDir,
   baseUrl = DEFAULT_BASE_URL,
   version = "",
+  existingRpmDir = "",
+  existingVersion = "",
+  skipIfOlder = false,
+  maxPreservedRpms = 3,
 }) {
   const cleanBaseUrl = normalizarBaseUrl(baseUrl);
   const absRpmDir = path.resolve(rpmDir);
   const absOutputDir = path.resolve(outputDir);
   const resolvedVersion = (version || leerVersionTauri()).trim().replace(/^v/i, "");
+
+  validarRutasNoSolapadas(absRpmDir, absOutputDir, "--rpm-dir", "--output-dir");
+
+  const absExistingDir = existingRpmDir ? path.resolve(existingRpmDir) : "";
+  if (absExistingDir) {
+    validarRutasNoSolapadas(absExistingDir, absOutputDir, "--existing-rpm-dir", "--output-dir");
+    validarRutasNoSolapadas(absRpmDir, absExistingDir, "--rpm-dir", "--existing-rpm-dir");
+  }
+
+  if (skipIfOlder && existingVersion) {
+    const cmp = compararSemver(existingVersion, resolvedVersion);
+    if (cmp !== null && cmp > 0) {
+      return {
+        skipped: true,
+        reason: `La versión ya publicada (v${existingVersion}) es más reciente que v${resolvedVersion}.`,
+        outputDir: absOutputDir,
+        packageName: "lokus",
+        version: resolvedVersion,
+        gpgEnabled: false,
+        rpmFilenames: [],
+      };
+    }
+  }
 
   const sourceRpms = buscarRpmsRecursivo(absRpmDir);
   if (sourceRpms.length === 0) {
@@ -251,21 +335,36 @@ export function buildFedoraRpmRepo({
   fs.rmSync(absOutputDir, { recursive: true, force: true });
   fs.mkdirSync(rpmOutDir, { recursive: true });
 
-  const rpmFilenames = [];
+  const newRpmFilenames = [];
   const seenNames = new Set();
   for (const src of sourceRpms) {
-    const baseName = path.basename(src);
+    const baseName = normalizarNombreRpm(path.basename(src));
     if (seenNames.has(baseName)) {
       throw new Error(`Se encontraron archivos .rpm duplicados con el mismo nombre: ${baseName}`);
     }
     seenNames.add(baseName);
     const dest = path.join(rpmOutDir, baseName);
     fs.copyFileSync(src, dest);
-    rpmFilenames.push(baseName);
+    newRpmFilenames.push(baseName);
   }
 
-  const copiedRpms = rpmFilenames.map((name) => path.join(rpmOutDir, name));
-  const packageName = detectarNombrePaqueteRpm(copiedRpms[0]);
+  const copiedNewRpms = newRpmFilenames.map((name) => path.join(rpmOutDir, name));
+  const packageName = detectarNombrePaqueteRpm(copiedNewRpms[0]);
+
+  const preservedFilenames = [];
+  if (absExistingDir && fs.existsSync(absExistingDir) && maxPreservedRpms > 0) {
+    const prevRpms = buscarRpmsRecursivo(absExistingDir);
+    for (const prevSrc of prevRpms) {
+      if (preservedFilenames.length >= maxPreservedRpms) break;
+      const baseName = normalizarNombreRpm(path.basename(prevSrc));
+      if (seenNames.has(baseName)) continue;
+      seenNames.add(baseName);
+      fs.copyFileSync(prevSrc, path.join(rpmOutDir, baseName));
+      preservedFilenames.push(baseName);
+    }
+  }
+
+  const allRpmFilenames = [...newRpmFilenames, ...preservedFilenames];
 
   const privateKey = String(process.env.LOKUS_RPM_GPG_PRIVATE_KEY ?? "").trim();
   const passphrase = String(process.env.LOKUS_RPM_GPG_PASSPHRASE ?? "");
@@ -294,7 +393,8 @@ export function buildFedoraRpmRepo({
         ? `%{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file ${passFile} -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}`
         : `%{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}`;
 
-      for (const rpmPath of copiedRpms) {
+      // Firmar únicamente los RPM nuevos; los previos conservados mantienen sus bytes originales intactos.
+      for (const rpmPath of copiedNewRpms) {
         execFileSync(
           "rpm",
           [
@@ -309,7 +409,7 @@ export function buildFedoraRpmRepo({
         );
       }
 
-      execFileSync("createrepo_c", [rpmOutDir], { stdio: "inherit" });
+      execFileSync("createrepo_c", ["--error-exit-val", rpmOutDir], { stdio: "inherit" });
 
       const repomdXml = path.join(rpmOutDir, "repodata", "repomd.xml");
       const repomdAsc = path.join(rpmOutDir, "repodata", "repomd.xml.asc");
@@ -333,7 +433,7 @@ export function buildFedoraRpmRepo({
       fs.rmSync(gnupgHome, { recursive: true, force: true });
     }
   } else {
-    execFileSync("createrepo_c", [rpmOutDir], { stdio: "inherit" });
+    execFileSync("createrepo_c", ["--error-exit-val", rpmOutDir], { stdio: "inherit" });
   }
 
   fs.writeFileSync(
@@ -348,8 +448,22 @@ export function buildFedoraRpmRepo({
       version: resolvedVersion,
       packageName,
       gpgEnabled,
-      rpmFilenames,
+      rpmFilenames: allRpmFilenames,
     }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(absOutputDir, "repo-manifest.json"),
+    JSON.stringify(
+      {
+        version: resolvedVersion,
+        packageName,
+        rpms: allRpmFilenames,
+        updatedAt: new Date().toISOString(),
+      },
+      null,
+      2
+    ),
     "utf8"
   );
   fs.writeFileSync(path.join(absOutputDir, ".nojekyll"), "", "utf8");
@@ -357,6 +471,7 @@ export function buildFedoraRpmRepo({
   const requiredFiles = [
     path.join(absOutputDir, "lokus.repo"),
     path.join(absOutputDir, "index.html"),
+    path.join(absOutputDir, "repo-manifest.json"),
     path.join(rpmOutDir, "repodata", "repomd.xml"),
   ];
   if (gpgEnabled) {
@@ -372,11 +487,12 @@ export function buildFedoraRpmRepo({
   }
 
   return {
+    skipped: false,
     outputDir: absOutputDir,
     packageName,
     version: resolvedVersion,
     gpgEnabled,
-    rpmFilenames,
+    rpmFilenames: allRpmFilenames,
   };
 }
 
@@ -428,7 +544,7 @@ function runChecks() {
   assert.ok(html.includes("KDE Discover"));
   assert.ok(html.includes("RPM-GPG-KEY-lokus"));
 
-  // 4. Error claro cuando el directorio no existe o no tiene .rpm
+  // 4. Error claro cuando el directorio no existe, no tiene .rpm, o las rutas se solapan
   const tmpEmpty = fs.mkdtempSync(path.join(os.tmpdir(), "lokus-rpm-check-"));
   try {
     assert.throws(
@@ -447,11 +563,63 @@ function runChecks() {
         }),
       /No se encontró ningún archivo \.rpm/
     );
+    assert.throws(
+      () => validarRutasNoSolapadas(tmpEmpty, tmpEmpty, "--rpm-dir", "--output-dir"),
+      /no pueden ser iguales ni contenerse mutuamente/
+    );
+    assert.throws(
+      () =>
+        validarRutasNoSolapadas(
+          path.join(tmpEmpty, "hija"),
+          tmpEmpty,
+          "--rpm-dir",
+          "--output-dir"
+        ),
+      /no pueden ser iguales ni contenerse mutuamente/
+    );
+    assert.throws(
+      () =>
+        validarRutasNoSolapadas(
+          tmpEmpty,
+          path.join(tmpEmpty, "hija"),
+          "--rpm-dir",
+          "--output-dir"
+        ),
+      /no pueden ser iguales ni contenerse mutuamente/
+    );
+    assert.doesNotThrow(() =>
+      validarRutasNoSolapadas(
+        path.join(tmpEmpty, "in"),
+        path.join(tmpEmpty, "out"),
+        "--rpm-dir",
+        "--output-dir"
+      )
+    );
+
+    // 5. Normalización de extensión, semver y bloqueo de retroceso con --skip-if-older
+    assert.equal(normalizarNombreRpm("Lokus-6.1.0-1.x86_64.RPM"), "Lokus-6.1.0-1.x86_64.rpm");
+    assert.equal(compararSemver("v6.2.0", "6.1.0"), 1);
+    assert.equal(compararSemver("6.10.0", "6.2.0"), 1);
+    assert.equal(compararSemver("6.1.0", "6.1.0"), 0);
+    assert.equal(compararSemver("6.0.9", "6.1.0"), -1);
+
+    const outProtegido = path.join(tmpEmpty, "protegido");
+    fs.mkdirSync(outProtegido, { recursive: true });
+    fs.writeFileSync(path.join(outProtegido, "marcador.txt"), "intacto", "utf8");
+    const skippedRes = buildFedoraRpmRepo({
+      rpmDir: path.join(tmpEmpty, "in"),
+      outputDir: outProtegido,
+      version: "6.1.0",
+      existingVersion: "6.2.0",
+      skipIfOlder: true,
+    });
+    assert.equal(skippedRes.skipped, true);
+    assert.equal(fs.readFileSync(path.join(outProtegido, "marcador.txt"), "utf8"), "intacto");
   } finally {
     fs.rmSync(tmpEmpty, { recursive: true, force: true });
   }
 
-  console.log("OK: build-fedora-rpm-repo.mjs checks passed (4 grupos de aserciones).");
+  console.log("OK: build-fedora-rpm-repo.mjs checks passed (5 grupos de aserciones).");
 }
 
 function parseArgs(argv) {
@@ -460,12 +628,18 @@ function parseArgs(argv) {
     outputDir: "_site-rpm-repo",
     baseUrl: DEFAULT_BASE_URL,
     version: "",
+    existingRpmDir: "",
+    existingVersion: "",
+    skipIfOlder: false,
+    maxPreservedRpms: 3,
     check: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--check") {
       opts.check = true;
+    } else if (arg === "--skip-if-older") {
+      opts.skipIfOlder = true;
     } else if (arg === "--rpm-dir" && argv[i + 1]) {
       opts.rpmDir = argv[++i];
     } else if (arg === "--output-dir" && argv[i + 1]) {
@@ -474,6 +648,15 @@ function parseArgs(argv) {
       opts.baseUrl = argv[++i];
     } else if (arg === "--version" && argv[i + 1]) {
       opts.version = argv[++i];
+    } else if (arg === "--existing-rpm-dir" && argv[i + 1]) {
+      opts.existingRpmDir = argv[++i];
+    } else if (arg === "--existing-version" && argv[i + 1]) {
+      opts.existingVersion = argv[++i];
+    } else if (arg === "--max-preserved-rpms" && argv[i + 1]) {
+      const parsed = Number(argv[++i]);
+      if (Number.isInteger(parsed) && parsed >= 0) {
+        opts.maxPreservedRpms = parsed;
+      }
     }
   }
   return opts;
@@ -488,7 +671,7 @@ if (isMain) {
     runChecks();
   } else {
     if (!opts.rpmDir) {
-      console.error("Uso: node scripts/build-fedora-rpm-repo.mjs --rpm-dir <dir> [--output-dir <dir>] [--base-url <url>] [--version <v>]");
+      console.error("Uso: node scripts/build-fedora-rpm-repo.mjs --rpm-dir <dir> [--output-dir <dir>] [--base-url <url>] [--version <v>] [--existing-rpm-dir <dir>] [--existing-version <v>] [--skip-if-older]");
       process.exit(1);
     }
     const baseUrlEfectiva = opts.baseUrl.trim() || DEFAULT_BASE_URL;
@@ -497,9 +680,20 @@ if (isMain) {
       outputDir: opts.outputDir,
       baseUrl: baseUrlEfectiva,
       version: opts.version,
+      existingRpmDir: opts.existingRpmDir,
+      existingVersion: opts.existingVersion,
+      skipIfOlder: opts.skipIfOlder,
+      maxPreservedRpms: opts.maxPreservedRpms,
     });
-    console.log(
-      `Repositorio RPM Fedora generado en ${result.outputDir} (paquete=${result.packageName}, version=${result.version}, gpg=${result.gpgEnabled}, rpms=${result.rpmFilenames.join(", ")})`
-    );
+    if (process.env.GITHUB_OUTPUT) {
+      fs.appendFileSync(process.env.GITHUB_OUTPUT, `skipped=${result.skipped ? "true" : "false"}\n`);
+    }
+    if (result.skipped) {
+      console.log(`Despliegue omitido: ${result.reason}`);
+    } else {
+      console.log(
+        `Repositorio RPM Fedora generado en ${result.outputDir} (paquete=${result.packageName}, version=${result.version}, gpg=${result.gpgEnabled}, rpms=${result.rpmFilenames.join(", ")})`
+      );
+    }
   }
 }

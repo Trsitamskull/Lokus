@@ -249,7 +249,44 @@ jobs:
         id: pages
         uses: actions/configure-pages@v5
 
+      - name: Recuperar paquetes previos de GitHub Pages
+        id: prev_repo
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          mkdir -p prev-rpm-repo
+          base="${BASE_URL%/}"
+          if [ -z "$base" ]; then
+            base="https://trsitamskull.github.io/Lokus"
+          fi
+          existing_version=""
+          if curl -fsSL "$base/repo-manifest.json" -o prev-manifest.json; then
+            existing_version=$(node -e '
+              const fs = require("fs");
+              try {
+                const m = JSON.parse(fs.readFileSync("prev-manifest.json", "utf8"));
+                if (typeof m.version === "string") process.stdout.write(m.version.trim());
+              } catch {}
+            ')
+            mapfile -t PREV_RPMS < <(node -e '
+              const fs = require("fs");
+              try {
+                const m = JSON.parse(fs.readFileSync("prev-manifest.json", "utf8"));
+                for (const name of (Array.isArray(m.rpms) ? m.rpms.slice(0, 3) : [])) {
+                  if (typeof name === "string" && /^[A-Za-z0-9._-]+\.rpm$/.test(name)) {
+                    console.log(name);
+                  }
+                }
+              } catch {}
+            ')
+            for rpm in "${PREV_RPMS[@]}"; do
+              curl -fsSL "$base/rpm/$rpm" -o "prev-rpm-repo/$rpm" || rm -f "prev-rpm-repo/$rpm"
+            done
+          fi
+          echo "existing_version=$existing_version" >> "$GITHUB_OUTPUT"
+
       - name: Construir repositorio DNF/RPM para Fedora
+        id: build_repo
         env:
           LOKUS_RPM_GPG_PRIVATE_KEY: ${{ secrets.LOKUS_RPM_GPG_PRIVATE_KEY }}
           LOKUS_RPM_GPG_PASSPHRASE: ${{ secrets.LOKUS_RPM_GPG_PASSPHRASE }}
@@ -257,13 +294,18 @@ jobs:
           node scripts/build-fedora-rpm-repo.mjs \
             --rpm-dir dist-linux-bundles \
             --output-dir _site-rpm-repo \
-            --base-url "${{ steps.pages.outputs.base_url }}"
+            --base-url "${{ steps.pages.outputs.base_url }}" \
+            --existing-rpm-dir prev-rpm-repo \
+            --existing-version "${{ steps.prev_repo.outputs.existing_version }}" \
+            --skip-if-older
 
       - name: Subir artefacto de GitHub Pages
+        if: steps.build_repo.outputs.skipped != 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: _site-rpm-repo
 
       - name: Desplegar repositorio RPM en GitHub Pages
         id: deployment
+        if: steps.build_repo.outputs.skipped != 'true'
         uses: actions/deploy-pages@v4
