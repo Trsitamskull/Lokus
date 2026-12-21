@@ -247,7 +247,7 @@ jobs:
 
       - name: Configurar GitHub Pages
         id: pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       - name: Recuperar paquetes previos de GitHub Pages
         id: prev_repo
