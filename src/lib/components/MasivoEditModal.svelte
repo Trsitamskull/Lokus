@@ -23,6 +23,7 @@
     tiposGuardados = [],
     registros = [],
     guardando = false,
+    onGuardarSoloEdicion = null,
     onGuardar = null,
     onConfirmarDuplicado = null,
     onCerrar = null,
@@ -54,6 +55,7 @@
   let horaResetTick = $state(0);
   let timePickerEl = $state(null);
   let intentoEnviar = $state(false);
+  let accionEnCurso = $state(""); // "" | "guardar" | "enviar"
   let tieneFuenteDistintaModal = $derived(
     Boolean(
       caso?.fuente_documento &&
@@ -236,6 +238,33 @@
     };
   }
 
+  async function manejarGuardarSoloCambios() {
+    if (!caso || guardando) return;
+    errorLocal = "";
+    intentoEnviar = true;
+    if (errorFecha) {
+      document.getElementById("masivo-fecha")?.focus();
+      return;
+    }
+    if (timePickerEl?.obtenerError(true)) {
+      timePickerEl.focusHora();
+      return;
+    }
+    const datosFinales = construirDatosFinales();
+    accionEnCurso = "guardar";
+    try {
+      await onGuardarSoloEdicion?.({
+        caso,
+        datosFinales,
+        comentarioUsuario: comentarioUsuario.trim(),
+      });
+    } catch (e) {
+      errorLocal = String(e || "");
+    } finally {
+      accionEnCurso = "";
+    }
+  }
+
   async function manejarSubmit(permitirDuplicado = false) {
     if (!caso || guardando) return;
     errorLocal = "";
@@ -257,6 +286,7 @@
       errorLocal = "Selecciona el motivo de aplazamiento.";
       return;
     }
+    accionEnCurso = modo === "editar_enviado" ? "guardar" : "enviar";
     try {
       await onGuardar?.({
         caso,
@@ -275,6 +305,8 @@
       } else {
         errorLocal = msg;
       }
+    } finally {
+      accionEnCurso = "";
     }
   }
 </script>
@@ -604,7 +636,7 @@
                 disabled={guardando}
                 onclick={() => manejarSubmit(true)}
               >
-                Guardar de todas formas
+                {modo === "enviar" ? "Enviar de todas formas" : "Guardar de todas formas"}
               </button>
             </div>
           </div>
@@ -616,18 +648,33 @@
       <button type="button" class="btn btn-subtle" onclick={() => onCerrar?.()}>
         Cancelar
       </button>
-      <button
-        type="button"
-        class="btn btn-solid"
-        disabled={guardando}
-        onclick={() => manejarSubmit(false)}
-      >
-        {guardando
-          ? "Guardando..."
-          : modo === "editar_enviado"
-            ? "Guardar cambios"
-            : "Guardar y enviar"}
-      </button>
+      {#if modo === "enviar" && onGuardarSoloEdicion}
+        <button
+          type="button"
+          class="btn btn-subtle"
+          disabled={guardando}
+          onclick={manejarGuardarSoloCambios}
+        >
+          {guardando && accionEnCurso === "guardar" ? "Guardando..." : "Guardar cambios"}
+        </button>
+        <button
+          type="button"
+          class="btn btn-solid"
+          disabled={guardando}
+          onclick={() => manejarSubmit(false)}
+        >
+          {guardando && accionEnCurso === "enviar" ? "Enviando..." : "Enviar"}
+        </button>
+      {:else}
+        <button
+          type="button"
+          class="btn btn-solid"
+          disabled={guardando}
+          onclick={() => manejarSubmit(false)}
+        >
+          {guardando ? "Guardando..." : "Guardar cambios"}
+        </button>
+      {/if}
     </div>
   {/if}
 </dialog>

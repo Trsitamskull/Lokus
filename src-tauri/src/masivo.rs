@@ -39,7 +39,8 @@ use crate::excel::{
 };
 use crate::models::{
     buscar_posible_duplicado, equiv_cui, extraer_numeros_radicado, normalizar_texto_sin_tildes,
-    validar_audiencia, AudienciaInput, DuplicadoDetectado, RegistroAudiencia, TotalesExcel,
+    validar_audiencia, validar_fecha_hora_opcional, AudienciaInput, DuplicadoDetectado,
+    RegistroAudiencia, TotalesExcel,
 };
 
 const MAX_CONCURRENCIA_MASIVO: usize = 4;
@@ -5194,6 +5195,104 @@ pub fn enviar_caso_masivo(
     )
 }
 
+fn guardar_edicion_caso_masivo_interno(
+    ruta_lote: &Path,
+    ruta_planilla_override: Option<&Path>,
+    caso_id: &str,
+    datos_finales: AudienciaInput,
+    comentario_usuario: Option<String>,
+) -> Result<LoteMasivo, String> {
+    validar_fecha_hora_opcional(&datos_finales.fecha, &datos_finales.hora)?;
+    let _guard = BLOQUEO_LOTE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut lote = cargar_lote_en(ruta_lote)
+        .ok_or_else(|| "No hay un lote masivo activo.".to_string())?;
+    let idx = lote
+        .casos
+        .iter()
+        .position(|c| c.id == caso_id)
+        .ok_or_else(|| "No se encontró el caso dentro del lote activo.".to_string())?;
+    if lote.casos[idx].estado == "enviado" {
+        return Err("Este caso ya fue enviado a la planilla.".to_string());
+    }
+
+    let archivo_dest = if !lote.casos[idx].archivo_destino.trim().is_empty() {
+        lote.casos[idx].archivo_destino.clone()
+    } else {
+        lote.archivo_destino.clone()
+    };
+
+    let existentes = if let Some(ruta_pl) = ruta_planilla_override {
+        leer_archivo_en(ruta_pl).map(|(r, _, _)| r).unwrap_or_default()
+    } else {
+        leer_archivo_completo(&archivo_dest)
+            .map(|(r, _, _)| r)
+            .unwrap_or_default()
+    };
+    let duplicado_planilla = if !datos_finales.radicado.trim().is_empty() {
+        buscar_posible_duplicado(&existentes, &datos_finales, None)
+    } else {
+        None
+    };
+    let listo_para_enviar = validar_audiencia(&datos_finales, true).is_ok();
+
+    if let Some(c) = lote.casos.get_mut(idx) {
+        if c.prediccion_original.is_none() {
+            c.prediccion_original = c.prediccion.clone();
+        }
+        c.prediccion = Some(datos_finales);
+        c.comentario_usuario = comentario_usuario
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        c.posible_duplicado = duplicado_planilla;
+        c.error_msg = None;
+        if listo_para_enviar {
+            c.estado = "por_revisar".to_string();
+            c.posible_falta_info = false;
+            c.pregunta_falta_info.clear();
+            c.campos_dudosos.clear();
+        } else {
+            c.estado = "falta_info".to_string();
+            c.posible_falta_info = true;
+        }
+    }
+
+    ordenar_y_contar_lote(&mut lote);
+    guardar_lote_en(ruta_lote, &lote)?;
+    Ok(lote)
+}
+
+pub fn guardar_edicion_caso_masivo_en(
+    ruta_lote: &Path,
+    ruta_planilla: &Path,
+    caso_id: &str,
+    datos_finales: AudienciaInput,
+    comentario_usuario: Option<String>,
+) -> Result<LoteMasivo, String> {
+    guardar_edicion_caso_masivo_interno(
+        ruta_lote,
+        Some(ruta_planilla),
+        caso_id,
+        datos_finales,
+        comentario_usuario,
+    )
+}
+
+pub fn guardar_edicion_caso_masivo(
+    caso_id: &str,
+    datos_finales: AudienciaInput,
+    comentario_usuario: Option<String>,
+) -> Result<LoteMasivo, String> {
+    guardar_edicion_caso_masivo_interno(
+        &ruta_lote_activo(),
+        None,
+        caso_id,
+        datos_finales,
+        comentario_usuario,
+    )
+}
+
 fn rechazar_caso_masivo_interno(
     ruta_lote: &Path,
     ruta_memoria_override: Option<&Path>,
@@ -6503,6 +6602,110 @@ mod tests {
         assert!(err_dup.contains("ya fue resuelto"));
 
         let _ = fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn test_guardar_edicion_caso_masivo_no_envia_y_preserva_original_para_rl() {
+        let dir = std::env::temp_dir().join(format!(
+            "lokus_test_guardar_edicion_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_millis()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let _cleanup = TempStressDir(dir.clone());
+        let ruta_planilla = dir.join("planilla.xlsx");
+        crate::excel::crear_copia_plantilla_en(&ruta_planilla, Some("Dra. Ana Demo")).unwrap();
+        let ruta_lote = dir.join("lote.json");
+        let ruta_mem = dir.join("mem.json");
+
+        let pred_orig = AudienciaInput {
+            radicado: "JUAN EJEMPLO - 200016001075202600111".into(),
+            tipo: "Audiencia de acusación".into(),
+            fecha: "10/11/2026".into(),
+            hora: "09:00".into(),
+            juzgado: "J2PCA".into(),
+            realizada: "SI".into(),
+            motivo: String::new(),
+            observaciones: "Original IA".into(),
+        };
+        let lote = LoteMasivo {
+            id: "lote-edit".into(),
+            creado: "2026-12-22T10:00:00Z".into(),
+            archivo_destino: "planilla.xlsx".into(),
+            defensor: "Dra. Ana Demo".into(),
+            fuente_nombre: "doc.docx".into(),
+            total_casos: 1,
+            procesados: 1,
+            ediciones_desde_ultima_reevaluacion: 0,
+            casos: vec![CasoMasivo {
+                id: "c-1".into(),
+                indice: 0,
+                texto_original: "J2PCA acusación 10/11/2026 09:00".into(),
+                estado: "falta_info".into(),
+                prediccion: Some(pred_orig.clone()),
+                prediccion_original: Some(pred_orig.clone()),
+                posible_falta_info: true,
+                pregunta_falta_info: "¿Confirmar despacho?".into(),
+                ..Default::default()
+            }],
+        };
+        guardar_lote_en(&ruta_lote, &lote).unwrap();
+
+        let editado = AudienciaInput {
+            juzgado: "Juzgado 2 Penal del Circuito".into(),
+            realizada: "NO".into(),
+            motivo: "Fiscalía".into(),
+            observaciones: "Editado por usuario".into(),
+            ..pred_orig.clone()
+        };
+
+        let post_guardar = guardar_edicion_caso_masivo_en(
+            &ruta_lote,
+            &ruta_planilla,
+            "c-1",
+            editado.clone(),
+            Some("J2PCA es Juzgado 2 Penal del Circuito".into()),
+        )
+        .unwrap();
+        assert_eq!(post_guardar.casos[0].estado, "por_revisar");
+        assert!(!post_guardar.casos[0].posible_falta_info);
+        assert_eq!(
+            post_guardar.casos[0].prediccion.as_ref().unwrap().juzgado,
+            "Juzgado 2 Penal del Circuito"
+        );
+        assert_eq!(
+            post_guardar.casos[0].prediccion_original.as_ref().unwrap().juzgado,
+            "J2PCA"
+        );
+        assert_eq!(
+            post_guardar.casos[0].comentario_usuario,
+            "J2PCA es Juzgado 2 Penal del Circuito"
+        );
+        let (regs_antes, _, _) = leer_archivo_en(&ruta_planilla).unwrap();
+        assert!(regs_antes.is_empty(), "Guardar cambios NO debe escribir en Excel todavía");
+
+        let res_envio = enviar_caso_masivo_en(
+            &ruta_lote,
+            &ruta_planilla,
+            &ruta_mem,
+            "c-1",
+            editado.clone(),
+            Some("J2PCA es Juzgado 2 Penal del Circuito".into()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(res_envio.lote.casos[0].estado, "enviado");
+        let (regs_despues, _, _) = leer_archivo_en(&ruta_planilla).unwrap();
+        assert_eq!(regs_despues.len(), 1);
+        assert_eq!(regs_despues[0].juzgado, "Juzgado 2 Penal del Circuito");
+        assert_eq!(regs_despues[0].realizada, "NO");
+        assert_eq!(regs_despues[0].motivo, "Fiscalía");
+
+        let mem = crate::aprendizaje::cargar_memoria_en(&ruta_mem);
+        assert!(
+            !mem.correcciones.is_empty(),
+            "Al enviar después de guardar cambios, IA debe aprender del delta contra prediccion_original"
+        );
     }
 
     #[test]

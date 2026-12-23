@@ -1462,6 +1462,31 @@ export function iniciarModoDemo(searchOrParams) {
           });
           return estado.loteMasivo;
         }
+        case "cmd_guardar_edicion_caso_masivo": {
+          if (!estado.loteMasivo) throw "No hay lote masivo activo.";
+          const datos = args.datosFinales || {};
+          const radOk = Boolean(String(datos.radicado || "").trim());
+          const realVal = String(datos.realizada || "SI").trim().toUpperCase();
+          const motOk = realVal !== "NO" || Boolean(String(datos.motivo || "").trim());
+          const listo = radOk && (realVal === "SI" || realVal === "NO") && motOk;
+          estado.loteMasivo = {
+            ...estado.loteMasivo,
+            casos: estado.loteMasivo.casos.map((c) => {
+              if (c.id !== args.casoId) return c;
+              return {
+                ...c,
+                prediccion_original: c.prediccion_original || c.prediccion || null,
+                prediccion: { ...datos },
+                comentario_usuario: String(args.comentarioUsuario || "").trim(),
+                estado: listo ? "por_revisar" : "falta_info",
+                posible_falta_info: !listo,
+                pregunta_falta_info: listo ? "" : c.pregunta_falta_info || "",
+                campos_dudosos: listo ? [] : c.campos_dudosos || [],
+              };
+            }),
+          };
+          return estado.loteMasivo;
+        }
         case "cmd_enviar_caso_masivo": {
           if (!estado.loteMasivo) throw "No hay lote masivo activo.";
           const casoObj = estado.loteMasivo.casos.find((c) => c.id === args.casoId);
