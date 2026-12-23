@@ -668,14 +668,33 @@ pub fn extraer_numeros_radicado(texto: &str) -> Vec<String> {
             actual.push(ch);
             i += 1;
         } else if matches!(ch, '-' | '.' | '/') && !actual.is_empty() {
-            // Saltar espacios opcionales tras el separador si continúa otro dígito
+            // Saltar espacios opcionales tras el separador (y hasta un salto de línea tras '-')
+            // si continúa otro dígito. Evita fusionar dos celulares colombianos (3xxxxxxxxx - 3xxxxxxxxx).
             let mut j = i + 1;
-            while j < chars.len() && matches!(chars[j], ' ' | '\t') {
-                j += 1;
+            let mut salto_linea = false;
+            while j < chars.len() {
+                if matches!(chars[j], ' ' | '\t') {
+                    j += 1;
+                } else if ch == '-' && !salto_linea && chars[j] == '\n' && actual.len() >= 4 {
+                    salto_linea = true;
+                    j += 1;
+                } else {
+                    break;
+                }
             }
             if j < chars.len() && chars[j].is_ascii_digit() {
-                i = j;
-                continue;
+                let mut sig_len = 0usize;
+                while j + sig_len < chars.len() && chars[j + sig_len].is_ascii_digit() {
+                    sig_len += 1;
+                }
+                let es_par_celulares = actual.len() == 10
+                    && actual.starts_with('3')
+                    && sig_len == 10
+                    && chars[j] == '3';
+                if !es_par_celulares && (!salto_linea || actual.len() >= 4) {
+                    i = j;
+                    continue;
+                }
             }
             if actual.len() >= 6 && !numeros.contains(&actual) {
                 numeros.push(actual.clone());
@@ -689,13 +708,32 @@ pub fn extraer_numeros_radicado(texto: &str) -> Vec<String> {
                 j += 1;
             }
             if j < chars.len() && matches!(chars[j], '-' | '.' | '/') {
+                let sep = chars[j];
                 let mut k = j + 1;
-                while k < chars.len() && matches!(chars[k], ' ' | '\t') {
-                    k += 1;
+                let mut salto_linea = false;
+                while k < chars.len() {
+                    if matches!(chars[k], ' ' | '\t') {
+                        k += 1;
+                    } else if sep == '-' && !salto_linea && chars[k] == '\n' && actual.len() >= 4 {
+                        salto_linea = true;
+                        k += 1;
+                    } else {
+                        break;
+                    }
                 }
                 if k < chars.len() && chars[k].is_ascii_digit() {
-                    i = k;
-                    continue;
+                    let mut sig_len = 0usize;
+                    while k + sig_len < chars.len() && chars[k + sig_len].is_ascii_digit() {
+                        sig_len += 1;
+                    }
+                    let es_par_celulares = actual.len() == 10
+                        && actual.starts_with('3')
+                        && sig_len == 10
+                        && chars[k] == '3';
+                    if !es_par_celulares && (!salto_linea || actual.len() >= 4) {
+                        i = k;
+                        continue;
+                    }
                 }
             }
             if actual.len() >= 6 && !numeros.contains(&actual) {
@@ -797,6 +835,14 @@ pub(crate) fn extraer_cuis_compuestos_con_spans(texto: &str) -> Vec<(usize, usiz
             }
             let lk = ek - sk;
             if !(2..=16).contains(&lk) || acc.len() + lk > 23 {
+                break;
+            }
+            if seg_lens.len() == 1
+                && seg_lens[0] == 10
+                && lk == 10
+                && acc.starts_with('3')
+                && texto[sk..ek].starts_with('3')
+            {
                 break;
             }
             acc.push_str(&texto[sk..ek]);
@@ -1087,9 +1133,9 @@ pub fn validar_audiencia(datos: &AudienciaInput, _permitir_hora_vacia: bool) -> 
     // Validar fecha DD/MM/AAAA entre 2018 y 2050 cuando se ingresa (opcional si se deja vacía)
     let fecha_str = datos.fecha.trim();
     if !fecha_str.is_empty() {
-        let fecha = NaiveDate::parse_from_str(fecha_str, "%d/%m/%Y")
+        let fecha_p = NaiveDate::parse_from_str(fecha_str, "%d/%m/%Y")
             .map_err(|_| format!("Formato de fecha inválido: {}. Use DD/MM/AAAA", fecha_str))?;
-        let year = fecha.format("%Y").to_string().parse::<i32>().unwrap_or(0);
+        let year = fecha_p.format("%Y").to_string().parse::<i32>().unwrap_or(0);
         if !(2018..=2050).contains(&year) {
             return Err(format!(
                 "La fecha debe estar entre los años 2018 y 2050: {}",
@@ -1101,8 +1147,12 @@ pub fn validar_audiencia(datos: &AudienciaInput, _permitir_hora_vacia: bool) -> 
     // Validar hora HH:MM cuando se ingresa (opcional si se deja vacía)
     let hora_str = datos.hora.trim();
     if !hora_str.is_empty() {
-        NaiveTime::parse_from_str(hora_str, "%H:%M")
-            .map_err(|_| format!("Formato de hora inválido: {}. Use HH:MM (00:00 - 23:59)", hora_str))?;
+        NaiveTime::parse_from_str(hora_str, "%H:%M").map_err(|_| {
+            format!(
+                "Formato de hora inválido: {}. Use HH:MM (00:00 - 23:59)",
+                hora_str
+            )
+        })?;
     }
 
     // Validar motivo si NO se realizó
@@ -1500,5 +1550,25 @@ mod tests {
             "20001 60 01075-2020-50871-00",
             "2000160 01075 2020 50871 00"
         ));
+
+        // Dos celulares colombianos de 10 dígitos unidos por guion NO deben fusionarse en un falso CUI de 20 dígitos
+        let tels = extraer_numeros_radicado("wasaps 3245350671 - 3012905829 acta");
+        assert!(
+            tels.iter().all(|n| n.len() == 10),
+            "No debe fusionar dos celulares de 10 dígitos: {tels:?}"
+        );
+        assert!(extraer_cuis_compuestos_con_spans("wasaps 3245350671 - 3012905829 acta").is_empty());
+
+        // Radicado corto partido por un salto de línea simple tras guion sí debe unirse
+        let partido = extraer_numeros_radicado("INICIA JUICIO - 2019-\n00206.- 2 CTO");
+        assert!(
+            partido.contains(&"201900206".to_string()),
+            "Debe unir radicado corto partido por salto de línea: {partido:?}"
+        );
+        let partido2 = extraer_numeros_radicado("CONCIERTO.-2020-\n00351.- F 6");
+        assert!(
+            partido2.contains(&"202000351".to_string()),
+            "Debe unir radicado 2020-\\n00351: {partido2:?}"
+        );
     }
 }

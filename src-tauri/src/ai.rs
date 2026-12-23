@@ -388,6 +388,14 @@ fn inferir_motivos(texto_original: &str) -> (String, Vec<String>) {
         ("fracsa por estar el despacho", "Juez"),
         ("fracasa por estar el despacho", "Juez"),
         ("ambos despachos en audiencia", "Juez"),
+        ("ambos despachos en otra audiencia", "Juez"),
+        ("juez en capacitacion", "Juez"),
+        ("juez en ca'pacitacion", "Juez"),
+        ("juez en ca´pacitacion", "Juez"),
+        ("juez de permiso", "Juez"),
+        ("juez de ermiso", "Juez"),
+        ("jueces en cese de actividades", "Juez"),
+        ("cese de actividades", "Juez"),
         ("error en la agenda", "Juez"),
         ("no notificaron al procesado", "Juez"),
         ("no han podido notificar al procesado", "Juez"),
@@ -397,6 +405,18 @@ fn inferir_motivos(texto_original: &str) -> (String, Vec<String>) {
         // Fiscalía
         ("la fiscal no se conecto", "Fiscalía"),
         ("fiscal no se conecto", "Fiscalía"),
+        ("no haber fiscal designado", "Fiscalía"),
+        ("fiscal de permiso", "Fiscalía"),
+        ("estar fiscal de permiso", "Fiscalía"),
+        ("estar el fiscal de permiso", "Fiscalía"),
+        ("fiscal en otra audiencia", "Fiscalía"),
+        ("estar flia en otra audiencia", "Fiscalía"),
+        ("flia en otra audiencia", "Fiscalía"),
+        ("solicitud de flia", "Fiscalía"),
+        ("solicitud de la flia", "Fiscalía"),
+        ("no conexion de flia", "Fiscalía"),
+        ("flia no se conecto", "Fiscalía"),
+        ("por apelacion de flia", "Fiscalía"),
         ("fiscal fue reemplazad", "Fiscalía"),
         ("fiscal fue reemplazdao", "Fiscalía"),
         ("no conocer la carpeta", "Fiscalía"),
@@ -1415,6 +1435,7 @@ REGLAS DE EXTRACCIÓN (PREFIJO BASE; SI UN HECHO, PLAYBOOK O CRITERIO DEL DEFENS
    - Por defecto, salvo que el defensor indique otro criterio: suele ser `"se_realizo": "NO"` cuando indica aplazamiento/suspensión/reprogramación/fracaso, y `"SI"` (`"motivo": ""`) cuando indica realización con normalidad, emisión de fallo o práctica efectiva de prueba aunque luego se fije continuación.
    - Si "se_realizo" es "NO", usa EXCLUSIVAMENTE uno de estos 8 valores en "motivo" (nunca frases descriptivas): Juez, Fiscalía, Defensor Público, Defensor Confianza, Usuario, INPEC, Víctima, ICBF.
    - Si concurren una causa principal (ej. Fiscalía no se conectó) y una reacción del defensor ("por eso solicité reprogramar"), el "motivo" principal por defecto es la causa externa ("Fiscalía") y la reacción va a "observaciones".
+   - En abreviaciones telegráficas judiciales colombianas, "FLIA" significa "Fiscalía" (NO "familia"); "F <N>" / "F <N> EZADA" indica la Fiscalía número <N> (no es el juzgado).
 6. JUZGADOS Y ABREVIACIONES:
    - PROHIBIDO INVENTAR JUZGADO: si el texto no menciona explícitamente un juzgado, tribunal, despacho numerado o sigla de despacho (ej. J3PCA, J2PM), devuelve SIEMPRE `"juzgado": ""`. Nunca copies un juzgado desde la lista de frecuentes ni desde el historial.
    - Para abreviaciones ambiguas como "CTO" / "Cto" o PCTO: si el historial o hechos del defensor enseñan una expansión específica para ese defensor, aplícala; de lo contrario conserva la abreviación original tal cual ("Juzgado 3 Cto Penal").
@@ -4265,9 +4286,9 @@ const SYSTEM_PROMPT_PREORGANIZACION_MASIVO: &str = "\
 Eres un extractor y normalizador jurídico de audiencias penales de la Defensoría del Pueblo en Colombia.\n\
 Tu única misión es leer <FRAGMENTO_DOCUMENTO>, identificar TODAS las audiencias o diligencias judiciales reales que aparecen registradas en él (sin omitir ni duplicar ninguna) y devolver un JSON {\"audiencias\": [...]}.\n\n\
 REGLAS ESTRICTAS DE FIDELIDAD:\n\
-1. Extrae SOLO audiencias concretas de <FRAGMENTO_DOCUMENTO>, respetando EXACTAMENTE el mismo orden secuencial en el que aparecen en el documento (NO reordenes por fecha ni por confianza). Ignora títulos generales, resúmenes ejecutivos, tablas de estadísticas/totales (ej. 'Total de Audiencias Agendadas', porcentajes), filas de encabezados de tabla y conclusiones. Omite también notas o filas que sean únicamente gestiones de comunicación administrativa (envío de WhatsApp, llamadas telefónicas, correos de incapacidad o envío de enlaces/actas de próximas audiencias) cuando no registren ninguna audiencia judicial celebrada o fracasada.\n\
+1. Extrae SOLO audiencias concretas de <FRAGMENTO_DOCUMENTO>, respetando EXACTAMENTE el mismo orden secuencial en el que aparecen en el documento (NO reordenes por fecha ni por confianza). Ignora títulos generales, resúmenes ejecutivos, tablas de estadísticas/totales (ej. 'Total de Audiencias Agendadas', porcentajes), filas de encabezados de tabla, conclusiones y bloques que NO son audiencias como 'BARRA ACADEMICA', encabezados sueltos 'TURNO URI' sin diligencia judicial atendida, notas editoriales del remitente (ej. 'Los turnos URI no van') y filas de listado de usuarios sin ninguna actuación ni audiencia registrada. Si el documento indica explícitamente que los turnos URI no van/no se incluyen, omite también los bloques bajo 'TURNO URI'. Omite además notas o filas que sean únicamente gestiones de comunicación administrativa (envío de WhatsApp, llamadas telefónicas, correos de incapacidad, revisión INPEC o envío de enlaces/actas de próximas audiencias) cuando no registren ninguna audiencia judicial celebrada o fracasada.\n\
 2. Si existe <CONTEXTO_ENCABEZADOS_PREVIOS>, úsalo únicamente para conocer el año, fecha de sección o columnas que heredan las filas iniciales de <FRAGMENTO_DOCUMENTO>; NUNCA extraigas casos que solo pertenezcan al contexto previo.\n\
-3. Si el fragmento agrupa varias audiencias bajo una fecha o encabezado compartido (ej. 'Miércoles 18 de Noviembre de 2026'), asigna esa fecha completa a cada audiencia de ese grupo. Cuando el título del documento o encabezado compartido indique claramente el año vigente (ej. 2026) y el registro individual solo diga día y mes (ej. '30 octubre'), incluye ese año completo junto al día y mes tanto en 'fecha_orden' como en 'texto_normalizado'. Si ni el registro ni el documento indican el año, aplica la regla de <FECHA_ACTUAL_SISTEMA> usando el año actual del sistema (y en enero, diciembre corresponde al año inmediatamente anterior).\n\
+3. Si el fragmento agrupa varias audiencias bajo una fecha o encabezado compartido (ej. 'Miércoles 18 de Noviembre de 2026' o 'DICIEMBRE 3.-'), asigna esa fecha completa a cada audiencia de ese grupo hasta que aparezca otra fecha de encabezado. Cuando el título del documento o encabezado compartido indique claramente el año vigente (ej. 2026) y el registro individual solo diga día y mes (ej. '30 octubre'), incluye ese año completo junto al día y mes tanto en 'fecha_orden' como en 'texto_normalizado'. Si ni el registro ni el documento indican el año, aplica la regla de <FECHA_ACTUAL_SISTEMA> usando el año actual del sistema (y en enero, diciembre corresponde al año inmediatamente anterior).\n\
 4. Redacta 'texto_normalizado' de manera narrativa en un único párrafo independiente respetando EXACTAMENTE este orden de información:\n\
    (1) Número de radicado (y nombre/nombres del procesado y delito si aparecen),\n\
    (2) Fecha,\n\
@@ -4277,8 +4298,9 @@ REGLAS ESTRICTAS DE FIDELIDAD:\n\
    (6) Observaciones: motivo de la realización, inasistencia, suspensión o aplazamiento, circunstancias relevantes y nueva fecha, si está registrada.\n\
    Forma de redacción:\n\
    'Dentro del radicado [número] [nombre/nombres y/o delito], con fecha [fecha], ante el [juzgado o despacho], a las [hora], se llevó a cabo la audiencia de [tipo de audiencia], la cual fue [realizada/no realizada]. Como observación, [descripción narrativa de lo ocurrido, motivo, nueva fecha y demás información relevante].'\n\
+   Si el registro NO trae número de radicado, NO escribas 'radicado no indicado' ni 'radicado sin número': inicia con 'Dentro del proceso seguido contra [nombre/nombres]...' (revisa con especial cuidado radicados cortos tipo AAAA-NNNNN como 2025-00349, 2019-00206 o 2025 - 00005, incluso partidos por salto de línea, para no omitirlos). De igual forma, si falta la hora, la fecha o el despacho, omite ese tramo de la frase sin escribir muletillas como 'a la hora no indicada', 'en fecha no indicada' ni 'ante despacho no indicado'.\n\
    Adapta la redacción a los datos realmente disponibles sin inventar ni completar información ausente, conservando todos los detalles relevantes de las observaciones.\n\
-5. PROHIBIDO expandir, adivinar o traducir siglas/abreviaciones de juzgados (ej. J2PCA, JPMSA, CTO, MPAL, FC, F.C., Promiscuo): cópialas LITERALMENTE tal como aparecen. Copia EXACTOS los números de radicado/CUI, nombres y horas.\n\
+5. PROHIBIDO expandir, adivinar o traducir siglas/abreviaciones de juzgados (ej. J2PCA, JPMSA, CTO, MPAL, FC, F.C., EZADO, Promiscuo): cópialas LITERALMENTE tal como aparecen. En jerga telegráfica de defensores ten presente sin alterar las siglas del despacho: 'PTORIA'/'PTRORIA'/'PRETORIA' = audiencia preparatoria; 'JUICICO' = juicio oral; 'FLIA' = Fiscalía (jamás 'familia', ej. 'POR ESTAR FLIA EN OTRA AUDIENCIA' o 'POR APELACION DE FLIA' se refiere a la Fiscalía); 'F <N>' / 'F <N> EZADA' = Fiscalía <N> (no confundir con el juzgado, que viene como '<N> CTO', '<N> CTO EZADO', 'SALA PENAL T SUPERIOR', '<N> AMBULANTE C DE G', etc.). Copia EXACTOS los números de radicado/CUI, nombres y horas.\n\
 6. 'fecha_orden': YYYY-MM-DD (vacío \"\" si falta). 'hora_orden': HH:MM 24h (vacío \"\" si falta o dice 'Por Fijar').\n\
 7. 'fuente_literal': copia fiel y concisa del registro original en <FRAGMENTO_DOCUMENTO> (con su fecha de encabezado si aplica) para auditoría humana.";
 
@@ -4427,6 +4449,18 @@ mod tests {
 
         let (m2, _) = inferir_motivos("El abogado contractual no se presentó a la audiencia");
         assert_eq!(m2, "Defensor Confianza");
+
+        let (m3, _) = inferir_motivos("FRACASA POR ESTAR FLIA EN OTRA AUDIENCIA");
+        assert_eq!(m3, "Fiscalía");
+
+        let (m4, _) = inferir_motivos("FRACASA POR ESTAR JUEZ EN CA´PACITACION");
+        assert_eq!(m4, "Juez");
+
+        let (m5, _) = inferir_motivos("FRACASA POR ESTAR LA JUEZ DE ÉRMISO");
+        assert_eq!(m5, "Juez");
+
+        let (m6, _) = inferir_motivos("FRACASA POR NO HABER FISCAL DESIGNADO");
+        assert_eq!(m6, "Fiscalía");
 
         // Causa principal (Fiscalía) debe prevalecer sobre reacción (Defensor Público)
         let (m3, sec3) =
