@@ -4432,9 +4432,16 @@ fn recuperar_audiencias_omitidas_de_ventana_con_ejemplos(
                 .iter()
                 .filter(|im| sm.toks.intersection(&im.toks).count() >= 2)
                 .count();
+            let fecha_hora_cubierta = sm.fecha.is_empty()
+                || item_metas.iter().any(|im| {
+                    sm.toks.intersection(&im.toks).count() >= 2
+                        && im.fecha == sm.fecha
+                        && (sm.hora.is_empty() || im.hora == sm.hora)
+                });
             let ya_cubierto_por_multiples = items_que_aportan >= 2
                 && todos_cuis_cubiertos
                 && todos_cortos_cubiertos
+                && fecha_hora_cubierta
                 && !sm.toks.is_empty()
                 && tokens_cubiertos >= 4
                 && tokens_cubiertos * 100 >= sm.toks.len() * 70;
@@ -4685,6 +4692,10 @@ pub async fn preorganizar_y_segmentar_casos_con_settings_y_ejemplos(
             r"(?i)^\s*((?:enero|feber(?:er)?o|febrero|m\s*arzo|abril|mayo|junio|julio|agosto|sept\s*iembre|setiembre|oct\s*ubre|nov\s*iembre|dic\s*iembre)\s+\d{1,2})\s*\.-",
         )
         .ok();
+        let re_inicio_fecha_propia = Regex::new(
+            r"(?i)^\s*(?:\d{1,2}\s*[-/]\s*\d{1,2}|(?:el\s+d[ií]a\s+)?\d{1,2}\s+de\s+(?:enero|feber(?:er)?o|febrero|m\s*arzo|abril|mayo|junio|julio|agosto|sept\s*iembre|setiembre|oct\s*ubre|nov\s*iembre|dic\s*iembre))",
+        )
+        .ok();
         let mut en_seccion_uri = false;
         let mut out_off = Vec::new();
         for frag in segmentar_casos_determinista(trimmed) {
@@ -4692,7 +4703,17 @@ pub async fn preorganizar_y_segmentar_casos_con_settings_y_ejemplos(
                 en_seccion_uri = true;
                 continue;
             }
-            if re_compacta_pref.as_ref().is_some_and(|re| re.is_match(&frag)) {
+            let abre_nueva_fecha = re_compacta_pref.as_ref().is_some_and(|re| re.is_match(&frag))
+                || es_encabezado_fecha_seccion(&frag)
+                || (re_inicio_fecha_propia
+                    .as_ref()
+                    .is_some_and(|re| re.is_match(&frag))
+                    && !normalizar_fecha_iso_con_referencia(
+                        recortar_antes_de_observacion(&frag),
+                        hoy,
+                    )
+                    .is_empty());
+            if abre_nueva_fecha {
                 en_seccion_uri = false;
             }
             if excluye_uri && en_seccion_uri {
@@ -10464,6 +10485,60 @@ ATENDI.- USUARIO SINTETICO UNO.- DELITO.- F 33.- 102 AMBULANTE DE C DE G.- 20001
             res_uri_mixta.iter().all(|it| !it.texto_normalizado.contains("EJEMPLO FINAL URI")),
             "La ventana mixta debe excluir EJEMPLO FINAL URI: {res_uri_mixta:?}"
         );
+
+        // Regresión P1 Greptile #1: si hay 3 continuaciones del mismo juicio en fechas distintas
+        // y el LLM omite la del 18/11, ya_cubierto_por_multiples NO debe descartarla.
+        let v_tres_fechas = VentanaDocumento {
+            texto: "NOVIEMBRE 4.- CONTINUA JUICIO PERSONA MISMO PROCESO.- 2024-00777.- 3 CTO.- SE REPROGRAMO.\n\n\
+                    NOVIEMBRE 11.- CONTINUA JUICIO PERSONA MISMO PROCESO.- 2024-00777.- 3 CTO.- SE REPROGRAMO.\n\n\
+                    NOVIEMBRE 18.- CONTINUA JUICIO PERSONA MISMO PROCESO.- 2024-00777.- 3 CTO.- SE REPROGRAMO."
+                .into(),
+            contexto_encabezados: None,
+        };
+        let llm_solo_dos = vec![
+            AudienciaPreorganizada {
+                fecha_orden: "2026-11-04".into(),
+                hora_orden: String::new(),
+                texto_normalizado: "Dentro del radicado 2024-00777 PERSONA MISMO PROCESO, con fecha 4 de noviembre de 2026, ante el 3 CTO, continuación de juicio no realizada.".into(),
+                fuente_literal: "NOVIEMBRE 4.- CONTINUA JUICIO PERSONA MISMO PROCESO.- 2024-00777.- 3 CTO.- SE REPROGRAMO.".into(),
+            },
+            AudienciaPreorganizada {
+                fecha_orden: "2026-11-11".into(),
+                hora_orden: String::new(),
+                texto_normalizado: "Dentro del radicado 2024-00777 PERSONA MISMO PROCESO, con fecha 11 de noviembre de 2026, ante el 3 CTO, continuación de juicio no realizada.".into(),
+                fuente_literal: "NOVIEMBRE 11.- CONTINUA JUICIO PERSONA MISMO PROCESO.- 2024-00777.- 3 CTO.- SE REPROGRAMO.".into(),
+            },
+        ];
+        let rec_tres = recuperar_audiencias_omitidas_de_ventana_con_ejemplos(
+            llm_solo_dos,
+            &v_tres_fechas,
+            hoy,
+            &[],
+        );
+        assert_eq!(
+            rec_tres.len(),
+            3,
+            "Debe conservar la tercera audiencia del 2026-11-18 aunque comparta radicado y texto: {rec_tres:#?}"
+        );
+        assert!(rec_tres.iter().any(|it| it.fecha_orden == "2026-11-18"));
+
+        // Regresión P1 Greptile #2: sin API Key, una nueva fecha en formato DD/MM/AAAA
+        // debe cerrar la sección TURNO URI excluida y conservar las audiencias posteriores.
+        let doc_off_uri = "Los turnos URI no van.\n\n\
+                           NOVIEMBRE 15.- TURNO URI\n\n\
+                           ATENDI.- CAPTURA URI EJEMPLO.- 2000160010862026-00991.- LEGALIZACION.\n\n\
+                           18/11/2026 Audiencia de juicio oral contra Persona Alfa, realizada.";
+        let res_off_uri = rt.block_on(preorganizar_y_segmentar_casos_con_settings(
+            doc_off_uri,
+            None,
+            None,
+        ));
+        assert_eq!(
+            res_off_uri.len(),
+            1,
+            "Debe excluir TURNO URI y conservar la audiencia del 18/11/2026: {res_off_uri:?}"
+        );
+        assert!(res_off_uri[0].texto_normalizado.contains("Persona Alfa"));
     }
 
     #[tokio::test]
