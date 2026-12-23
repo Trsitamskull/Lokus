@@ -75,6 +75,7 @@ pub struct CasoMasivo {
     pub pregunta_falta_info: String,
     pub posible_duplicado: Option<DuplicadoDetectado>,
     pub comentario_usuario: String,
+    pub editado_manualmente: bool,
     pub huella_excel: Option<String>,
     pub archivo_destino: String,
     pub error_msg: Option<String>,
@@ -4854,7 +4855,11 @@ async fn ejecutar_workers_interno(
         .enumerate()
         .filter(|(_, c)| {
             if reevaluar_pendientes {
-                matches!(c.estado.as_str(), "por_revisar" | "falta_info" | "pendiente" | "error")
+                !c.editado_manualmente
+                    && matches!(
+                        c.estado.as_str(),
+                        "por_revisar" | "falta_info" | "pendiente" | "error"
+                    )
             } else {
                 matches!(c.estado.as_str(), "pendiente" | "error" | "procesando")
             }
@@ -5057,6 +5062,7 @@ fn enviar_caso_masivo_interno(
         heur_apl,
         pred_loc,
         defensor_opt,
+        comentario_efectivo,
         hubo_cambio_o_comentario,
         ya_registrado,
     ) = {
@@ -5066,12 +5072,20 @@ fn enviar_caso_masivo_interno(
             .clone()
             .or_else(|| c.prediccion.clone())
             .unwrap_or_else(|| datos_finales.clone());
-        let com_limpio = comentario_usuario
+        let com_efectivo = comentario_usuario
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("");
-        let cambio = pred_base != datos_finales || !com_limpio.is_empty();
+            .map(str::to_string)
+            .or_else(|| {
+                let prev = c.comentario_usuario.trim();
+                if prev.is_empty() {
+                    None
+                } else {
+                    Some(prev.to_string())
+                }
+            });
+        let cambio = pred_base != datos_finales || com_efectivo.is_some();
         let def_opt = if lote.defensor.trim().is_empty() {
             None
         } else {
@@ -5085,6 +5099,7 @@ fn enviar_caso_masivo_interno(
             c.heuristicas_aplicadas.clone(),
             c.prediccion_local.clone(),
             def_opt,
+            com_efectivo,
             cambio,
             c.aprendizaje_registrado,
         )
@@ -5105,7 +5120,7 @@ fn enviar_caso_masivo_interno(
                 pred_loc.as_ref(),
                 raw_llm.as_ref(),
                 &heur_apl,
-                comentario_usuario.as_deref(),
+                comentario_efectivo.as_deref(),
             );
         } else {
             let _ = registrar_resultado_ia_rl(
@@ -5117,7 +5132,7 @@ fn enviar_caso_masivo_interno(
                 pred_loc.as_ref(),
                 raw_llm.as_ref(),
                 &heur_apl,
-                comentario_usuario.as_deref(),
+                comentario_efectivo.as_deref(),
             );
         }
     }
@@ -5132,7 +5147,7 @@ fn enviar_caso_masivo_interno(
         c.huella_excel = Some(huella);
         c.posible_duplicado = None;
         c.error_msg = None;
-        if let Some(com) = comentario_usuario {
+        if let Some(com) = comentario_efectivo {
             let trimmed = com.trim().to_string();
             if !trimmed.is_empty() {
                 c.comentario_usuario = trimmed;
@@ -5240,6 +5255,7 @@ fn guardar_edicion_caso_masivo_interno(
             c.prediccion_original = c.prediccion.clone();
         }
         c.prediccion = Some(datos_finales);
+        c.editado_manualmente = true;
         c.comentario_usuario = comentario_usuario
             .as_deref()
             .map(str::trim)
@@ -6668,6 +6684,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(post_guardar.casos[0].estado, "por_revisar");
+        assert!(post_guardar.casos[0].editado_manualmente);
         assert!(!post_guardar.casos[0].posible_falta_info);
         assert_eq!(
             post_guardar.casos[0].prediccion.as_ref().unwrap().juzgado,
@@ -6684,17 +6701,45 @@ mod tests {
         let (regs_antes, _, _) = leer_archivo_en(&ruta_planilla).unwrap();
         assert!(regs_antes.is_empty(), "Guardar cambios NO debe escribir en Excel todavía");
 
+        // Re-evaluar pendientes NO debe sobrescribir el caso editado manualmente
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = Arc::new(crate::ai::preparar_contexto_extraccion_con_estado(
+            crate::aprendizaje::MemoriaAprendizaje::default(),
+            AppSettings::default(),
+            crate::models::IndicePriorsExcel::default(),
+            Some("Dra. Ana Demo"),
+            None,
+            false,
+        ));
+        let post_reeval = rt
+            .block_on(ejecutar_workers_aislado_en(&ruta_lote, &ruta_planilla, ctx, true))
+            .unwrap();
+        assert_eq!(
+            post_reeval.casos[0].prediccion.as_ref().unwrap().juzgado,
+            "Juzgado 2 Penal del Circuito",
+            "Re-evaluar pendientes debe respetar los cambios guardados manualmente"
+        );
+        assert_eq!(
+            post_reeval.casos[0].prediccion_original.as_ref().unwrap().juzgado,
+            "J2PCA"
+        );
+
+        // Simular envío masivo (sin comentario explícito): debe conservar y aprender el comentario guardado
         let res_envio = enviar_caso_masivo_en(
             &ruta_lote,
             &ruta_planilla,
             &ruta_mem,
             "c-1",
             editado.clone(),
-            Some("J2PCA es Juzgado 2 Penal del Circuito".into()),
+            None,
             false,
         )
         .unwrap();
         assert_eq!(res_envio.lote.casos[0].estado, "enviado");
+        assert_eq!(
+            res_envio.lote.casos[0].comentario_usuario,
+            "J2PCA es Juzgado 2 Penal del Circuito"
+        );
         let (regs_despues, _, _) = leer_archivo_en(&ruta_planilla).unwrap();
         assert_eq!(regs_despues.len(), 1);
         assert_eq!(regs_despues[0].juzgado, "Juzgado 2 Penal del Circuito");
@@ -6705,6 +6750,11 @@ mod tests {
         assert!(
             !mem.correcciones.is_empty(),
             "Al enviar después de guardar cambios, IA debe aprender del delta contra prediccion_original"
+        );
+        assert_eq!(
+            mem.correcciones[0].nota_usuario,
+            "J2PCA es Juzgado 2 Penal del Circuito",
+            "El comentario guardado debe llegar al aprendizaje aunque el envío pase None"
         );
     }
 
