@@ -2288,6 +2288,23 @@
     }
   }
 
+  async function guardarEdicionCasoMasivo({
+    caso,
+    datosFinales,
+    comentarioUsuario = null,
+  }) {
+    const res = await invoke("cmd_guardar_edicion_caso_masivo", {
+      casoId: caso.id,
+      datosFinales,
+      comentarioUsuario: comentarioUsuario || null,
+    });
+    if (res) {
+      loteMasivo = res;
+    }
+    mostrarToast(`Cambios guardados en el caso #${caso.indice + 1}`, "success", 2400);
+    return res;
+  }
+
   async function enviarCasoMasivo({
     caso,
     datosFinales,
@@ -3644,6 +3661,7 @@
           progresoPreparacion={progresoPreparacionMasivo}
           onCambiarArchivoDestino={cargarCapacidadPlanilla}
           onPrepararYProcesar={prepararYProcesarMasivo}
+          onGuardarEdicionCaso={guardarEdicionCasoMasivo}
           onEnviarCaso={enviarCasoMasivo}
           onEnviarSeguros={enviarSegurosMasivo}
           onRechazarCaso={rechazarCasoMasivo}

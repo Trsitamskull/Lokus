@@ -827,6 +827,18 @@ async fn cmd_obtener_lote_masivo_activo() -> Result<Option<masivo::LoteMasivo>, 
 }
 
 #[tauri::command]
+async fn cmd_guardar_edicion_caso_masivo(
+    caso_id: String,
+    datos_finales: AudienciaInput,
+    comentario_usuario: Option<String>,
+) -> Result<masivo::LoteMasivo, String> {
+    ejecutar_en_hilo_io(move || {
+        masivo::guardar_edicion_caso_masivo(&caso_id, datos_finales, comentario_usuario)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn cmd_enviar_caso_masivo(
     caso_id: String,
     datos_finales: AudienciaInput,
@@ -1082,6 +1094,7 @@ pub fn run() {
             cmd_preparar_lote_masivo,
             cmd_procesar_lote_masivo,
             cmd_obtener_lote_masivo_activo,
+            cmd_guardar_edicion_caso_masivo,
             cmd_enviar_caso_masivo,
             cmd_rechazar_caso_masivo,
             cmd_confirmar_duplicado_masivo,

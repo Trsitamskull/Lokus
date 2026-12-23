@@ -378,6 +378,7 @@ function mockTauriInit(opts = {}) {
     configurarCompletitudCampoIa: [],
     reiniciarMemoriaAmbito: [],
     masivoPreparar: [],
+    masivoGuardarEdicion: [],
     masivoEnviar: [],
     masivoRechazar: [],
     masivoConfirmarDuplicado: [],
@@ -1778,6 +1779,32 @@ function mockTauriInit(opts = {}) {
             procesados: casosGenerados.length,
             ediciones_desde_ultima_reevaluacion: 0,
             casos: casosGenerados,
+          };
+          return loteMasivoMock;
+        }
+        case "cmd_guardar_edicion_caso_masivo": {
+          window.__LOKUS_TEST_CALLS__.masivoGuardarEdicion.push(args);
+          const datos = args.datosFinales || {};
+          const radOk = Boolean(String(datos.radicado || "").trim());
+          const realVal = String(datos.realizada || "SI").trim().toUpperCase();
+          const motOk = realVal !== "NO" || Boolean(String(datos.motivo || "").trim());
+          const listo = radOk && (realVal === "SI" || realVal === "NO") && motOk;
+          loteMasivoMock = {
+            ...loteMasivoMock,
+            casos: loteMasivoMock.casos.map((c) =>
+              c.id === args.casoId
+                ? {
+                    ...c,
+                    prediccion_original: c.prediccion_original || c.prediccion || null,
+                    prediccion: { ...datos },
+                    comentario_usuario: String(args.comentarioUsuario || "").trim(),
+                    estado: listo ? "por_revisar" : "falta_info",
+                    posible_falta_info: !listo,
+                    pregunta_falta_info: listo ? "" : c.pregunta_falta_info || "",
+                    campos_dudosos: listo ? [] : c.campos_dudosos || [],
+                  }
+                : c
+            ),
           };
           return loteMasivoMock;
         }
@@ -3818,7 +3845,9 @@ test.describe("Lokus UI smoke checks", () => {
     await expect(editDialog).toBeVisible();
     await expect(editDialog.getByText(/Posible audiencia duplicada/i)).toBeVisible();
     await expect(editDialog.getByRole("button", { name: "Sí, duplicado" })).toBeVisible();
-    await expect(editDialog.getByRole("button", { name: "Guardar de todas formas" })).toBeVisible();
+    await expect(editDialog.getByRole("button", { name: "Guardar cambios", exact: true })).toBeVisible();
+    await expect(editDialog.getByRole("button", { name: "Enviar", exact: true })).toBeVisible();
+    await expect(editDialog.getByRole("button", { name: "Enviar de todas formas" })).toBeVisible();
 
     // Verificar que los nuevos catálogos base incorporados aparecen disponibles en el modal
     await editDialog.locator("#masivo-tipo").click();
@@ -3845,8 +3874,8 @@ test.describe("Lokus UI smoke checks", () => {
     await editDialog.getByRole("button", { name: "Guardar nuevo juzgado en mi lista" }).click();
     await expect(editDialog.locator("#masivo-juzgado")).toContainText("Juzgado 99 Penal Masivo");
 
-    // Confirmar guardado como duplicado
-    await editDialog.getByRole("button", { name: "Guardar de todas formas" }).click();
+    // Confirmar envío como duplicado
+    await editDialog.getByRole("button", { name: "Enviar de todas formas" }).click();
     await expect(editDialog).toBeHidden();
     await expect(page.locator(".masivo-cap-pill")).toContainText("2/100");
 
@@ -3858,6 +3887,76 @@ test.describe("Lokus UI smoke checks", () => {
     expect(enviosCaso2[1].permitirDuplicado).toBe(true);
     expect(enviosCaso2[1].datosFinales.tipo).toBe("Audiencia de control masivo");
     expect(enviosCaso2[1].datosFinales.juzgado).toBe("Juzgado 99 Penal Masivo");
+
+    expect(errors).toEqual([]);
+  });
+
+  test("Procesos Masivos separa Guardar cambios y Enviar dentro de MasivoEditModal", async ({
+    page,
+  }) => {
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(msg.text());
+    });
+
+    await page.addInitScript(mockTauriInit, { configured: true });
+    await page.goto("/");
+
+    await page.getByRole("tab", { name: /Procesos Masivos/i }).click();
+    await page
+      .getByLabel("Texto con múltiples audiencias")
+      .fill("Caso 1...\n\nCaso 2...\n\nCaso 3...");
+    await page.getByRole("button", { name: "Analizar lote" }).click();
+
+    const tarjetas = page.locator(".masivo-case-card");
+    await expect(tarjetas).toHaveCount(3);
+    await expect(page.locator(".masivo-cap-pill")).toContainText("1/100");
+
+    // 1. Editar caso #1 y pulsar "Guardar cambios" (NO envía a Excel todavía)
+    await tarjetas.nth(0).getByRole("button", { name: "Editar" }).click();
+    const editDialog = page.locator("dialog[open]");
+    await expect(editDialog.getByRole("button", { name: "Guardar cambios", exact: true })).toBeVisible();
+    await expect(editDialog.getByRole("button", { name: "Enviar", exact: true })).toBeVisible();
+    await editDialog.getByLabel("Observaciones").fill("Observación guardada sin enviar");
+    await editDialog.getByLabel(/Comentario para la IA/i).fill("Nota guardada");
+    await editDialog.getByRole("button", { name: "Guardar cambios", exact: true }).click();
+    await expect(editDialog).toBeHidden();
+
+    // Sigue en Por revisar y la capacidad de Excel NO cambió
+    await expect(tarjetas).toHaveCount(3);
+    await expect(page.locator(".masivo-cap-pill")).toContainText("1/100");
+    await expect(tarjetas.nth(0)).toContainText("Observación guardada sin enviar");
+
+    // Al pulsar Enviar en la tarjeta se envía con lo previamente guardado
+    await tarjetas.nth(0).getByRole("button", { name: "Enviar" }).click();
+    await expect(tarjetas).toHaveCount(2);
+    await expect(page.locator(".masivo-cap-pill")).toContainText("2/100");
+
+    // 2. Editar caso #3 desde modal y pulsar "Enviar" directamente con los cambios hechos allí
+    await tarjetas.nth(1).getByRole("button", { name: "Editar y enviar" }).click();
+    await editDialog.locator("#masivo-radicado").fill("CARLOS EDITADO - 200016001075202600999");
+    await editDialog.getByLabel("Observaciones").fill("Enviado con cambios desde modal");
+    await editDialog.getByRole("button", { name: "Enviar", exact: true }).click();
+    await expect(editDialog).toBeHidden();
+    await expect(page.locator(".masivo-cap-pill")).toContainText("3/100");
+
+    const calls = await page.evaluate(() => window.__LOKUS_TEST_CALLS__);
+    expect(calls.masivoGuardarEdicion).toHaveLength(1);
+    expect(calls.masivoGuardarEdicion[0].datosFinales.observaciones).toBe(
+      "Observación guardada sin enviar"
+    );
+    expect(calls.masivoEnviar).toHaveLength(2);
+    expect(calls.masivoEnviar[0].datosFinales.observaciones).toBe(
+      "Observación guardada sin enviar"
+    );
+    expect(calls.masivoEnviar[0].comentarioUsuario).toBe("Nota guardada");
+    expect(calls.masivoEnviar[1].datosFinales.radicado).toBe(
+      "CARLOS EDITADO - 200016001075202600999"
+    );
+    expect(calls.masivoEnviar[1].datosFinales.observaciones).toBe(
+      "Enviado con cambios desde modal"
+    );
 
     expect(errors).toEqual([]);
   });

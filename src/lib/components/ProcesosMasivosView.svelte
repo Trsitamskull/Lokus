@@ -37,6 +37,7 @@
     progresoPreparacion = null,
     onCambiarArchivoDestino = null,
     onPrepararYProcesar = null,
+    onGuardarEdicionCaso = null,
     onEnviarCaso = null,
     onEnviarSeguros = null,
     onRechazarCaso = null,
@@ -504,6 +505,26 @@
         casoEnEdicion = null;
         dupModalInicial = null;
       }
+    } finally {
+      enviandoId = "";
+    }
+  }
+
+  async function manejarGuardarSoloEdicionModal({ caso, datosFinales, comentarioUsuario }) {
+    if (!caso || bloqueoEnvio) return;
+    enviandoId = caso.id;
+    try {
+      await onGuardarEdicionCaso?.({
+        caso,
+        datosFinales,
+        comentarioUsuario,
+      });
+      comentariosTexto = {
+        ...comentariosTexto,
+        [caso.id]: comentarioUsuario || "",
+      };
+      casoEnEdicion = null;
+      dupModalInicial = null;
     } finally {
       enviandoId = "";
     }
@@ -1334,6 +1355,7 @@
   {tiposGuardados}
   {registros}
   guardando={bloqueoEnvio}
+  onGuardarSoloEdicion={manejarGuardarSoloEdicionModal}
   onGuardar={manejarGuardarModal}
   onConfirmarDuplicado={(casoModal, com) => manejarConfirmarDuplicado(casoModal, com)}
   onCerrar={() => {

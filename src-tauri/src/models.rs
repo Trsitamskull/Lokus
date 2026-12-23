@@ -1121,17 +1121,9 @@ pub fn buscar_posible_duplicado(
     None
 }
 
-pub fn validar_audiencia(datos: &AudienciaInput, _permitir_hora_vacia: bool) -> Result<(), String> {
-    if datos.radicado.trim().is_empty() {
-        return Err("El campo 'Radicado del proceso' es obligatorio".to_string());
-    }
-    let realizada = datos.realizada.trim().to_uppercase();
-    if realizada != "SI" && realizada != "NO" {
-        return Err("Debe seleccionar si la audiencia se realizó o no (SI/NO)".to_string());
-    }
-
+pub fn validar_fecha_hora_opcional(fecha: &str, hora: &str) -> Result<(), String> {
     // Validar fecha DD/MM/AAAA entre 2018 y 2050 cuando se ingresa (opcional si se deja vacía)
-    let fecha_str = datos.fecha.trim();
+    let fecha_str = fecha.trim();
     if !fecha_str.is_empty() {
         let fecha_p = NaiveDate::parse_from_str(fecha_str, "%d/%m/%Y")
             .map_err(|_| format!("Formato de fecha inválido: {}. Use DD/MM/AAAA", fecha_str))?;
@@ -1145,7 +1137,7 @@ pub fn validar_audiencia(datos: &AudienciaInput, _permitir_hora_vacia: bool) -> 
     }
 
     // Validar hora HH:MM cuando se ingresa (opcional si se deja vacía)
-    let hora_str = datos.hora.trim();
+    let hora_str = hora.trim();
     if !hora_str.is_empty() {
         NaiveTime::parse_from_str(hora_str, "%H:%M").map_err(|_| {
             format!(
@@ -1154,6 +1146,20 @@ pub fn validar_audiencia(datos: &AudienciaInput, _permitir_hora_vacia: bool) -> 
             )
         })?;
     }
+
+    Ok(())
+}
+
+pub fn validar_audiencia(datos: &AudienciaInput, _permitir_hora_vacia: bool) -> Result<(), String> {
+    if datos.radicado.trim().is_empty() {
+        return Err("El campo 'Radicado del proceso' es obligatorio".to_string());
+    }
+    let realizada = datos.realizada.trim().to_uppercase();
+    if realizada != "SI" && realizada != "NO" {
+        return Err("Debe seleccionar si la audiencia se realizó o no (SI/NO)".to_string());
+    }
+
+    validar_fecha_hora_opcional(&datos.fecha, &datos.hora)?;
 
     // Validar motivo si NO se realizó
     if realizada == "NO" && mapear_motivo_a_indice(&datos.motivo).is_none() {
