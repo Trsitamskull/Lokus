@@ -1,5 +1,17 @@
 # Historial de Versiones (Lokus)
 
+## [7.1.0] - 2026-12-22
+
+### Procesos Masivos — Segmentación, filtros y edición
+- **Lectura más limpia de textos telegráficos y listados reales (PR #47):**
+  - Regla positiva estricta para encabezados de fecha, evitando partir audiencias cuando aparecen fechas dentro del relato o de una reprogramación.
+  - Exclusión propagada de bloques `TURNO URI` cuando el documento indica que no se incluyen, filtro positivo de `BARRA ACADEMICA`, notas editoriales, filas vacías/administrativas y cruces `Rad. Matriz:`, y cierre automático de la exclusión al llegar una fecha nueva (`DD/MM/AAAA`) incluso sin clave de IA.
+  - Deduplicación 1-a-1 mejorada que protege audiencias distintas del mismo proceso en fechas u horas diferentes.
+  - Mejor manejo de radicados y jerga de defensores: no fusiona pares de celulares (`3xxxxxxxxx - 3xxxxxxxxx`), une radicados cortos partidos en dos líneas (`2019-\n00206`), reconoce `PTORIA`/`PTRORIA`/`PRETORIA`, `JUICICO` y `FLIA` (**Fiscalía**), y evita muletillas como *"radicado no indicado"* o *"a la hora no indicada"*.
+- **Botones separados «Guardar cambios» y «Enviar» en el modal de edición (PR #48):**
+  - Permite guardar correcciones y comentarios en una tarjeta pendiente **sin enviarla todavía al Excel**, conservando la predicción original para el aprendizaje de la IA.
+  - **Re-evaluar pendientes** respeta ahora las tarjetas editadas manualmente (`editado_manualmente`), y el **envío masivo** conserva y entrega al aprendizaje el comentario guardado previamente en la tarjeta.
+
 ## [7.0.0] - 2026-12-14
 
 ### Actualizaciones automáticas multiplataforma (Linux Fedora y Android)

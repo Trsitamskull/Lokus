@@ -23,7 +23,7 @@ Este documento constituye la memoria persistente, la especificación operativa y
 
 | Categoría | Especificación del proyecto |
 | :--- | :--- |
-| **Nombre de la aplicación** | **Lokus — Gestor de Audiencias Judiciales** (`v7.0.0` en rama `main` / `v2.0` en rama `legacy-python`) |
+| **Nombre de la aplicación** | **Lokus — Gestor de Audiencias Judiciales** (`v7.1.0` en rama `main` / `v2.0` en rama `legacy-python`) |
 | **Pila tecnológica activa (`rust-tauri`)** | **Backend:** Rust 2021 + Tauri v2 (`umya-spreadsheet`, `reqwest` con `rustls-tls`, `tokio`, `serde`, `chrono`, `regex`, `pdf-extract`, `zip`, `quick-xml`, `base64`, `flate2`)<br>**Frontend:** Svelte 5 (Runes: `$state`, `$derived`, `$effect`, `$props`, `$bindable`) + Vite 6 + CSS Variables nativas (puerto dev `5173`) |
 | **Pila tecnológica legado (`legacy-python`)** | Python 3 + `flet==1.1.2` (`flet-desktop==1.1.2`, `flet-cli==1.1.2`) + `openpyxl==3.1.2` + `openai==1.98.0` |
 | **Proveedores de IA soportados** | **OpenAI** (`gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-4.1-mini`, `gpt-4o-mini`) y **Google Gemini** (`gemini-2.5-flash`) para pre-organización y autocompletado de formulario |
@@ -146,7 +146,7 @@ Cuando el desarrollador deje comentarios `// TODO (AI): ...` o marque una funci�
 ## 8. Higiene en Control de Versiones (Git, Pull Requests y Bots de GitHub)
 
 1. **Ramas del repositorio:**
-   - `main`: Rama pública principal alineada con los releases estables (`v7.0.0`, Rust + Tauri v2 + Svelte 5).
+   - `main`: Rama pública principal alineada con los releases estables (`v7.1.0`, Rust + Tauri v2 + Svelte 5).
    - `rust-tauri`: Rama histórica de migración Rust + Tauri v2 + Svelte 5.
    - `main`: Rama pública principal alineada con los releases estables.
    - `legacy-python` (y tag `v2.0-python-flet`): Respaldo congelado de la versión en Python + Flet 1.1.2.

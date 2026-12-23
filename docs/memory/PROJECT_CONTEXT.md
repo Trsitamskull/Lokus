@@ -1,10 +1,10 @@
-# Contexto Operativo del Proyecto — Lokus (`v7.0.0`)
+# Contexto Operativo del Proyecto — Lokus (`v7.1.0`)
 
 > Resumen mínimo de estado invariable. Para el mapa de documentos vivos, ver [`INDEX.md`](INDEX.md).
 
 ## 1. Qué es Lokus y Pila Activa
 - **Aplicación:** Lokus — Gestor de Audiencias Judiciales (Defensoría del Pueblo, Colombia).
-- **Rama activa:** `main` (`v7.0.0`). Legado congelado en `legacy-python`.
+- **Rama activa:** `main` (`v7.1.0`). Legado congelado en `legacy-python`.
 - **Stack:**
   - **Backend:** Rust 2021 + Tauri v2 (`umya-spreadsheet`, `reqwest` + `rustls-tls`, `tokio`, `serde`, `chrono`, `regex`, `pdf-extract`, `zip`, `quick-xml`, `base64`, `flate2`).
   - **Frontend:** Svelte 5 (Runes `$state`, `$derived`, `$effect`, `$props`, `$bindable`) + Vite 6 + CSS Variables nativas + `@container` + `@lucide/svelte` (escritorio Linux/Windows/macOS y Android).

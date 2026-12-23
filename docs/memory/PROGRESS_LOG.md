@@ -1,6 +1,12 @@
 # Bitácora de Progreso — Lokus (`docs/memory/`)
 
-> Registro cronológico inverso de cambios verificados (`v7.0.0`, cubriendo autoaprendizaje IA, sincronización Drive sin duplicados, actualizaciones automáticas, UI/Android, seguridad, CI/release y pruebas).
+> Registro cronológico inverso de cambios verificados (`v7.1.0`, cubriendo autoaprendizaje IA, sincronización Drive sin duplicados, actualizaciones automáticas, UI/Android, seguridad, CI/release y pruebas).
+
+---
+
+## `2026-12-22` — Publicación Release `v7.1.0`
+- **Versión:** `7.0.0` → `7.1.0` en `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` (`lokus-audiencias`), `src-tauri/tauri.conf.json`, `src/lib/demo/demoRuntime.js`, `CHANGELOG.md`, `AGENTS.md`, `docs/memory/PROJECT_CONTEXT.md` y `docs/DISTRIBUCION_Y_RELEASE.md`.
+- **Contenido integrado en `v7.1.0`:** **PR #47** (gramática positiva de fechas, propagación/cierre `TURNO URI`, filtros positivos `BARRA ACADEMICA`/`Rad. Matriz:`/filas vacías, anti-duplicados 1-a-1 con resguardo de fecha/hora, celulares vs radicados y jerga `FLIA` = Fiscalía) y **PR #48** (botones separados `Guardar cambios` y `Enviar` en `MasivoEditModal`, marca `editado_manualmente` al reevaluar y conservación de comentarios en envío masivo).
 
 ---
 
