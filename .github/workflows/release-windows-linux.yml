@@ -134,7 +134,7 @@ jobs:
         run: node scripts/extract-release-notes.mjs --output-file release_notes.md --github-output "$GITHUB_OUTPUT"
 
       - name: Build Tauri Desktop App & Publish to GitHub Releases
-        uses: tauri-apps/tauri-action@v1.0.0
+        uses: tauri-apps/tauri-action@v1.0.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LOKUS_GOOGLE_CLIENT_ID: ${{ secrets.LOKUS_GOOGLE_CLIENT_ID_DESKTOP }}
